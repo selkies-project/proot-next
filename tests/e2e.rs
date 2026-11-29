@@ -399,6 +399,61 @@ fn execs_carry_arguments_and_environment_entries_longer_than_a_path() {
     assert_eq!(stdout(&o), "8192\n8193", "{}", String::from_utf8_lossy(&o.stderr));
 }
 
+/// A read-only binding refuses writes through a descriptor's `/proc` link as it does by path,
+/// and a hard link to a file of it made elsewhere. What has a writable path too, and what has
+/// none, is left to the kernel.
+#[test]
+fn a_read_only_binding_holds_through_proc_links_and_hard_links() {
+    let d = tmpdir("ro-fd");
+    for dir in ["ro", "rw"] {
+        std::fs::create_dir(d.join(dir)).unwrap();
+        std::fs::write(d.join(dir).join("f"), "kept").unwrap();
+    }
+    let script = r#"
+import os, errno
+def t(f):
+    try: f(); return 'ok'
+    except OSError as e: return errno.errorcode[e.errno]
+def changes(base):
+    fd = os.open(base + '/f', os.O_RDONLY); link = '/proc/self/fd/%d' % fd
+    return [t(lambda: os.close(os.open(link, os.O_WRONLY | os.O_TRUNC))), t(lambda: os.truncate(link, 0)),
+            t(lambda: os.chmod(link, 0o600)), t(lambda: os.utime(link, (1, 1))),
+            t(lambda: os.link(base + '/f', '/rw/linked'))]
+print(*changes('/ro'))
+print(t(lambda: os.close(os.open('/proc/self/fd/%d' % os.open('/ro/f', os.O_RDONLY), os.O_RDONLY))))
+print(t(lambda: os.chmod('/proc/self/fd/%d' % os.open('/alias/f', os.O_RDONLY), 0o644)))
+print(*changes('/rw'))
+m = os.memfd_create('m')
+print(t(lambda: os.fchmod(m, 0o600)), t(lambda: os.close(os.open('/proc/self/fd/%d' % m, os.O_RDWR))), t(lambda: os.fchmod(999, 0)))
+"#;
+    let (ro, rw) = (d.join("ro"), d.join("rw"));
+    let bwrap = d.join("bwrap");
+    std::os::unix::fs::symlink(proot(), &bwrap).unwrap();
+    let mut c = Command::new(&bwrap);
+    for p in ["/usr", "/etc"] {
+        c.args(["--ro-bind", p, p]);
+    }
+    for (to, link) in [("usr/bin", "/bin"), ("usr/lib", "/lib"), ("usr/lib64", "/lib64")] {
+        c.args(["--symlink", to, link]);
+    }
+    let o = c
+        .args(["--proc", "/proc", "--dev", "/dev"])
+        .arg("--ro-bind")
+        .args([ro.as_os_str(), "/ro".as_ref()])
+        .arg("--bind")
+        .args([rw.as_os_str(), "/rw".as_ref()])
+        .arg("--ro-bind")
+        .args([rw.as_os_str(), "/alias".as_ref()])
+        .args(["python3", "-c", script])
+        .output()
+        .unwrap();
+    let refused = "EROFS EROFS EROFS EROFS EXDEV";
+    let expected = format!("{refused}\nok\nok\nok ok ok ok ok\nok ok EBADF");
+    assert_eq!(stdout(&o), expected, "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(std::fs::read(ro.join("f")).unwrap(), b"kept");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 #[test]
 fn bwrap_mode_builds_a_container() {
     let d = tmpdir("bwrap");

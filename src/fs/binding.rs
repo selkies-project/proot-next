@@ -341,6 +341,36 @@ impl Fs {
         self.bindings.iter().find(|b| is_prefix(&b.guest, guest))
     }
 
+    /// Whether the guest sees the object at `host`, and only under read-only bindings.
+    ///
+    /// A descriptor does not say which guest path it was opened by. Where one of the object's
+    /// paths is writable, what is asked of the descriptor can be done there.
+    ///
+    /// # Arguments
+    /// * `host` - Absolute host path, as `/proc/<pid>/fd` gives it.
+    pub fn read_only_everywhere(&self, host: &[u8]) -> bool {
+        let root: &[u8] = if self.root.is_empty() { b"/" } else { &self.root };
+        if is_prefix(root, host) {
+            let rest = rest_after(root, host);
+            let guest = if rest.is_empty() { b"/" } else { rest };
+            if self.binding_for_guest(guest).is_none() {
+                return false;
+            }
+        }
+        let mut seen = false;
+        for binding in self.bindings.iter().filter(|b| is_prefix(&b.host, host)) {
+            let guest = join_prefix(&binding.guest, rest_after(&binding.host, host));
+            let visible = self
+                .binding_for_guest(&guest)
+                .is_some_and(|b| std::ptr::eq(b, binding));
+            if visible && !binding.read_only {
+                return false;
+            }
+            seen |= visible;
+        }
+        seen
+    }
+
     /// Finds the binding whose host prefix covers `host`, preferring the longest.
     ///
     /// # Arguments
@@ -466,6 +496,49 @@ mod tests {
             });
         }
         Fs::new(&c)
+    }
+
+    /// An object is read-only where no guest path of it is writable, and only then.
+    #[test]
+    fn an_object_is_read_only_where_every_path_of_it_is() {
+        let view = |binds: &[(&str, &str, bool)]| {
+            let mut c = Config {
+                root: b"/fresh".to_vec(),
+                ..Config::default()
+            };
+            for (host, guest, read_only) in binds {
+                c.bindings.push(Binding {
+                    host: host.as_bytes().to_vec(),
+                    guest: guest.as_bytes().to_vec(),
+                    read_only: *read_only,
+                });
+            }
+            Fs::new(&c)
+        };
+        let ro = |fs: &Fs, host: &str| fs.read_only_everywhere(host.as_bytes());
+
+        let plain = view(&[("/h/ro", "/data", true), ("/h/rw", "/rw", false)]);
+        assert!(ro(&plain, "/h/ro") && ro(&plain, "/h/ro/f"));
+        assert!(!ro(&plain, "/h/rw/f"));
+        assert!(!ro(&plain, "/h/roots"), "not below the binding");
+        assert!(!ro(&plain, "/fresh/f"), "in the root");
+        for host in ["/elsewhere/f", "pipe:[12]", "/memfd:m (deleted)"] {
+            assert!(!ro(&plain, host), "{host} is under no binding");
+        }
+
+        // A home that is writable, part of it shown read-only elsewhere.
+        let alias = view(&[("/home/u", "/home/u", false), ("/home/u/x", "/x", true)]);
+        assert!(!ro(&alias, "/home/u/x/f"), "writable as /home/u/x/f");
+        // The same part covered at its own place: no writable path is left.
+        let covered = view(&[("/home/u", "/home/u", false), ("/home/u/x", "/home/u/x", true)]);
+        assert!(ro(&covered, "/home/u/x/f"));
+        assert!(!ro(&covered, "/home/u/f"));
+        // A writable directory within a read-only one.
+        let within = view(&[("/h", "/h", true), ("/h/rw", "/h/rw", false)]);
+        assert!(ro(&within, "/h/f") && !ro(&within, "/h/rw/f"));
+        // A read-only root with one writable place.
+        let root = view(&[("/", "/", true), ("/tmp", "/tmp", false)]);
+        assert!(ro(&root, "/etc/passwd") && !ro(&root, "/tmp/f"));
     }
 
     #[test]

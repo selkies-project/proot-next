@@ -169,10 +169,29 @@ impl<'a> Req<'a> {
         }
     }
 
-    /// Refuses with `EROFS` when the resolved path lies under a read-only binding.
+    /// Refuses with `EROFS` when the resolved path lies under a read-only binding, or is a
+    /// `/proc` descriptor link to an object that does.
     pub fn check_writable(&self, resolved: &Resolved) -> Result<()> {
         match self.fs().binding_for_guest(&resolved.guest) {
             Some(b) if b.read_only => Err(libc::EROFS),
+            _ if resolved.is_proc_fd_link() => self.check_link_writable(&resolved.host),
+            _ => Ok(()),
+        }
+    }
+
+    /// [`Req::check_writable`] for the object the tracee's descriptor `fd` is open on.
+    pub fn check_fd_writable(&self, fd: i32) -> Result<()> {
+        self.check_link_writable(format!("/proc/{}/fd/{fd}", self.pid).as_bytes())
+    }
+
+    /// The check on the object a `/proc` descriptor link leads to. One with no path, such as a
+    /// pipe or a memfd, is under no binding.
+    fn check_link_writable(&self, link: &[u8]) -> Result<()> {
+        if !self.fs().bindings.iter().any(|b| b.read_only) {
+            return Ok(());
+        }
+        match crate::fs::translate::read_link(link) {
+            Ok(host) if self.fs().read_only_everywhere(&host) => Err(libc::EROFS),
             _ => Ok(()),
         }
     }
@@ -1359,6 +1378,15 @@ fn do_link(r: &Req, olddirfd: i32, old: &[u8], newdirfd: i32, new: &[u8], flags:
     let to = r.translate(newdirfd, new, false)?;
     r.valid()?;
     r.check_writable(&to)?;
+    // A read-only binding is a mount of its own, which no link leaves: what it
+    // holds would be writable by the new name.
+    let held = match &from {
+        Some(from) => r.check_writable(from),
+        None => r.check_fd_writable(olddirfd),
+    };
+    if held.is_err() {
+        return Err(libc::EXDEV);
+    }
     let (dfo, co, host_flags) = match &from {
         None => (
             libc::AT_FDCWD,
