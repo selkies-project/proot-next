@@ -635,6 +635,10 @@ fn do_sockaddr(r: &Req, sockfd: i32, addr: u64, len: usize, connect: bool) -> Re
     }
     let sun_len = (2 + host.len() + 1) as libc::socklen_t;
     let sun_ptr = &sun as *const libc::sockaddr_un as *const libc::sockaddr;
+    // What was read is the caller's only while its call still waits.
+    r.valid().inspect_err(|_| unsafe {
+        libc::close(new);
+    })?;
     let rc = unsafe {
         if connect {
             libc::connect(new, sun_ptr, sun_len)
