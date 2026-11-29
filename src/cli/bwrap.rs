@@ -377,7 +377,7 @@ fn apply_ops(
                 set_mode(&p, op.perms.unwrap_or(0o755));
             }
             "--symlink" => {
-                let link = under_root_path(root, a(1));
+                let link = entry_under_root(root, a(1));
                 if let Some(parent) = link.parent() {
                     let _ = fs::create_dir_all(parent);
                 }
@@ -570,22 +570,54 @@ fn ensure_mount_point(root: &Path, dest: &[u8], is_dir: bool) {
 }
 
 /// Where the guest path `guest` lies in the fresh root. A `..` goes no higher than the root,
-/// as in a root of its own, and a path without a leading slash starts there too.
+/// as in a root of its own, a path without a leading slash starts there too, and a symlink
+/// made there is followed within it, as the guest follows it: the host's kernel would take
+/// an absolute one out of the root.
 fn under_root_path(root: &Path, guest: &[u8]) -> PathBuf {
-    let mut inside = PathBuf::new();
-    for part in Path::new(os(guest)).components() {
-        match part {
-            std::path::Component::Normal(name) => inside.push(name),
-            std::path::Component::ParentDir => {
-                inside.pop();
+    /// As many links as the kernel follows in a lookup.
+    const MAX_LINKS: usize = 40;
+    let parts = |path: &Path| -> Vec<std::ffi::OsString> {
+        let named = path.components().filter_map(|part| match part {
+            std::path::Component::Normal(_) | std::path::Component::ParentDir => {
+                Some(part.as_os_str().to_os_string())
             }
-            _ => {}
+            _ => None,
+        });
+        named.rev().collect()
+    };
+    let mut ahead = parts(Path::new(os(guest)));
+    let mut inside = PathBuf::new();
+    let mut links = 0;
+    while let Some(part) = ahead.pop() {
+        if part == ".." {
+            inside.pop();
+            continue;
+        }
+        let at = inside.join(part);
+        match fs::read_link(root.join(&at)) {
+            Ok(target) if links < MAX_LINKS => {
+                links += 1;
+                if target.is_absolute() {
+                    inside = PathBuf::new();
+                }
+                ahead.extend(parts(&target));
+            }
+            _ => inside = at,
         }
     }
     if inside.as_os_str().is_empty() {
         return root.to_path_buf();
     }
     root.join(inside)
+}
+
+/// [`under_root_path`] of the entry `guest` itself, which is not followed where it is a symlink.
+fn entry_under_root(root: &Path, guest: &[u8]) -> PathBuf {
+    let path = Path::new(os(guest));
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => under_root_path(root, parent.as_os_str().as_bytes()).join(name),
+        _ => under_root_path(root, guest),
+    }
 }
 
 fn under_root(root: &Path, guest: &[u8]) -> Vec<u8> {
@@ -758,6 +790,31 @@ mod tests {
             };
             assert_eq!(under_root_path(root, guest.as_bytes()), want, "{guest}");
         }
+    }
+
+    #[test]
+    fn links_are_followed_within_the_fresh_root() {
+        use std::os::unix::fs::symlink;
+        let top = std::env::temp_dir().join(format!("bwrap-links-{}", std::process::id()));
+        let root = top.join("root");
+        fs::create_dir_all(root.join("usr/lib")).unwrap();
+        fs::create_dir_all(top.join("outside")).unwrap();
+        symlink(top.join("outside"), root.join("h")).unwrap();
+        symlink("usr/lib", root.join("lib")).unwrap();
+        symlink("/usr", root.join("abs")).unwrap();
+        symlink("../../../..", root.join("up")).unwrap();
+        symlink("loop", root.join("loop")).unwrap();
+        let at = |guest: &str| under_root_path(&root, guest.as_bytes());
+        assert_eq!(at("/lib/x"), root.join("usr/lib/x"));
+        assert_eq!(at("/abs/lib/x"), root.join("usr/lib/x"));
+        assert_eq!(at("/lib/../x"), root.join("usr/x"));
+        assert_eq!(at("/up/x"), root.join("x"));
+        assert!(at("/h/x").starts_with(&root));
+        assert_ne!(at("/h/x"), root.join("h/x"), "through the link");
+        assert!(at("/loop/x").starts_with(&root));
+        assert_eq!(entry_under_root(&root, b"/lib"), root.join("lib"));
+        assert_eq!(entry_under_root(&root, b"/abs/lib"), root.join("usr/lib"));
+        fs::remove_dir_all(top).unwrap();
     }
 
     #[test]
