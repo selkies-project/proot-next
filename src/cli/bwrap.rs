@@ -569,12 +569,23 @@ fn ensure_mount_point(root: &Path, dest: &[u8], is_dir: bool) {
     }
 }
 
+/// Where the guest path `guest` lies in the fresh root. A `..` goes no higher than the root,
+/// as in a root of its own, and a path without a leading slash starts there too.
 fn under_root_path(root: &Path, guest: &[u8]) -> PathBuf {
-    let g = trim_slashes(guest.to_vec());
-    if g == b"/" {
+    let mut inside = PathBuf::new();
+    for part in Path::new(os(guest)).components() {
+        match part {
+            std::path::Component::Normal(name) => inside.push(name),
+            std::path::Component::ParentDir => {
+                inside.pop();
+            }
+            _ => {}
+        }
+    }
+    if inside.as_os_str().is_empty() {
         return root.to_path_buf();
     }
-    root.join(os(&g[1..]))
+    root.join(inside)
 }
 
 fn under_root(root: &Path, guest: &[u8]) -> Vec<u8> {
@@ -726,6 +737,27 @@ mod tests {
         assert_eq!(fs::read_link(root.join("lib")).unwrap(), Path::new("usr/lib"));
         assert_eq!(cfg.cleanup_dirs, vec![cfg.root.clone()]);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn destinations_stay_inside_the_fresh_root() {
+        let root = Path::new("/tmp/fresh-root");
+        for (guest, inside) in [
+            ("/", ""),
+            ("/..", ""),
+            ("/../../outside", "outside"),
+            ("/run/../x", "x"),
+            ("/a/../../b", "b"),
+            ("//scratch//dir/", "scratch/dir"),
+            ("relative/x", "relative/x"),
+        ] {
+            let want = if inside.is_empty() {
+                root.to_path_buf()
+            } else {
+                root.join(inside)
+            };
+            assert_eq!(under_root_path(root, guest.as_bytes()), want, "{guest}");
+        }
     }
 
     #[test]
