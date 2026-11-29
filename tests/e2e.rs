@@ -123,6 +123,39 @@ fn tracer_is_hidden_from_proc_status() {
     assert_eq!(stdout(&o), "TracerPid:\t0");
 }
 
+/// GNU tar opens the directories it unpacks into with a restricted `openat2` and `O_PATH`, and
+/// has no fallback for `ENOSYS`. Where a caller has one, `ENOSYS` still sends it there.
+#[test]
+fn a_restricted_openat2_opens_a_directory_by_path_alone() {
+    let d = tmpdir("openat2-path");
+    std::fs::create_dir_all(d.join("in/sub")).unwrap();
+    std::fs::write(d.join("in/sub/f"), "hi").unwrap();
+    let script = r#"
+import ctypes, os, struct, errno
+libc = ctypes.CDLL(None, use_errno=True)
+top = os.open('/pn-in', os.O_RDONLY | os.O_DIRECTORY)
+def openat2(name, flags, resolve):
+    how = struct.pack('QQQ', flags, 0, resolve)
+    fd = libc.syscall(437, top, name, how, 24)
+    return fd if fd >= 0 else errno.errorcode[ctypes.get_errno()]
+BENEATH = 8
+fd = openat2(b'sub', os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC, BENEATH)
+print(os.read(os.open('f', os.O_RDONLY, dir_fd=fd), 2).decode(), os.get_inheritable(fd))
+print(openat2(b'..', os.O_PATH | os.O_DIRECTORY, BENEATH))
+print(openat2(b'sub/f', os.O_PATH, BENEATH), openat2(b'sub', os.O_PATH | os.O_DIRECTORY, 0))
+"#;
+    let bind = format!("{}:/pn-in", d.join("in").display());
+    let o = run(&["-r", "/", "-b", &bind, "python3", "-c", script]);
+    let out = stdout(&o);
+    assert_eq!(
+        out,
+        "hi False\nEXDEV\nENOSYS ENOSYS",
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 #[test]
 fn proc_fd_links_reopen_the_object() {
     // Chromium makes read-only shared memory handles by re-opening /proc/self/fd/N on a memfd.

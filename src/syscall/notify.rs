@@ -790,13 +790,21 @@ fn do_openat2(r: &Req) -> Result<Outcome> {
     if size > 0 {
         how[..size].copy_from_slice(&r.read(r.arg(2), size)?);
     }
-    let flags = r
+    let mut flags = r
         .abi
         .open_flags_to_host(u64::from_ne_bytes(how[0..8].try_into().unwrap()) as i64);
+    let mut stands_in = false;
     if flags & libc::O_PATH as i64 != 0 {
         // An O_PATH descriptor cannot be injected; ENOSYS makes callers fall
-        // back to openat(2), which the filter routes to the ptrace tier.
-        return Err(libc::ENOSYS);
+        // back to openat(2), which the filter routes to the ptrace tier. A
+        // restricted lookup has no openat(2) to fall back to, so a directory
+        // is opened for reading instead, which names what is below it as well.
+        let restricted = how[16..24] != [0; 8];
+        if !restricted || flags & libc::O_DIRECTORY as i64 == 0 {
+            return Err(libc::ENOSYS);
+        }
+        stands_in = true;
+        flags &= !(libc::O_PATH as i64);
     }
     let o_excl_create = flags & libc::O_CREAT as i64 != 0 && flags & libc::O_EXCL as i64 != 0;
     let deref = flags & libc::O_NOFOLLOW as i64 == 0 && !o_excl_create;
@@ -818,6 +826,8 @@ fn do_openat2(r: &Req) -> Result<Outcome> {
         let fd = match check(unsafe {
             libc::syscall(libc::SYS_openat2, dfd, c.as_ptr(), how.as_ptr(), 24usize)
         }) {
+            // O_PATH asks for no right to read the directory.
+            Err(libc::EACCES) if stands_in => return Err(libc::ENOSYS),
             Err(libc::ELOOP) if deref && resolved.pinned() => return Err(RETRY),
             rc => rc? as i32,
         };
