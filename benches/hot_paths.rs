@@ -4,10 +4,12 @@
 //! program, and cold, as after a `mkdir` or `rename` flushed it), through the merged-usr
 //! symlinks of a Debian rootfs, through `.` and `..`, into a binding, and to a name that does
 //! not exist yet, then the mapping of a 32-bit or aarch64 syscall number onto the handlers'
-//! numbering, and the PRoot command line a nested launch is parsed from.
+//! numbering, and the PRoot command line proot-apps starts an application with, which a nested
+//! launch is parsed from as well.
 //!
-//! The view is a throwaway rootfs and set of bound directories in a temporary directory, laid
-//! out as proot-apps runs a Debian image, so no run depends on the host's own files. Every
+//! The view is the one that command line makes, over a throwaway rootfs laid out as proot-apps'
+//! debian-trixie image and a temporary directory standing in for the host's `/`, so no run
+//! depends on the host's own files. Every
 //! path is checked once before it is timed to resolve to the object it names (a bench that
 //! measured an error's early return would read as a speedup). The walk asks the kernel for
 //! each component (`openat`, `fstatat`, `readlinkat`); CodSpeed's CPU simulation counts the
@@ -19,12 +21,12 @@
 
 use std::ffi::OsString;
 use std::hint::black_box;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 use proot_next::abi::{Abi, Variant};
 use proot_next::cli::{self, host::Host};
-use proot_next::config::{Binding, Config};
 use proot_next::fs::Fs;
 use proot_next::fs::canon::{canonicalize, resolve};
 use tempfile::TempDir;
@@ -32,19 +34,48 @@ use tempfile::TempDir;
 /// The tracee thread id the walks are made for; only `/proc/self` would read it.
 const TID: u32 = 1;
 
-/// Guest directories proot-apps binds from the host, each given its own host directory here.
-const BOUND_DIRS: &[&str] = &["/dev", "/sys", "/proc", "/tmp", "/run", "/home/user"];
+/// The rootfs directory proot-apps keeps an image in: `$HOME/proot-apps/` and the image's name.
+const ROOTFS: &str = "/home/user/proot-apps/ghcr.io_linuxserver_proot-apps_debian-trixie/";
 
-/// Guest files proot-apps binds from the host, each given its own host file here.
-const BOUND_FILES: &[&str] = &[
-    "/etc/host.conf",
-    "/etc/hosts",
-    "/etc/passwd",
-    "/etc/group",
-    "/etc/nsswitch.conf",
-    "/etc/resolv.conf",
-    "/etc/localtime",
-];
+/// The PRoot command line `proot-apps run` starts an application with in a desktop container
+/// (linuxserver/proot-apps, `proot-apps`): the container's PulseAudio defaults and fonts
+/// bound, then `-R`, which binds the recommended host paths and `$HOME`.
+///
+/// # Arguments
+/// * `rootfs` - The image's rootfs directory.
+///
+/// # Returns
+/// The arguments after `argv[0]`.
+fn proot_apps_args(rootfs: &str) -> Vec<OsString> {
+    [
+        "-b",
+        "/defaults:/defaults",
+        "-b",
+        "/usr/share/fonts:/usr/share/fonts",
+        "-b",
+        "/usr/share/fontconfig:/usr/share/fontconfig",
+        "-b",
+        "/etc/fonts:/etc/fonts",
+        "-R",
+        rootfs,
+        "/entrypoint",
+    ]
+    .iter()
+    .map(OsString::from)
+    .collect()
+}
+
+/// Bindings `-R` makes when every recommended path exists, with `$HOME` and the four bound
+/// ahead of it.
+const BINDINGS: usize = 22;
+
+/// Whether the host side of the binding at `guest` is a file rather than a directory.
+///
+/// # Arguments
+/// * `guest` - The binding's guest path.
+fn bound_file(guest: &[u8]) -> bool {
+    (guest.starts_with(b"/etc/") && guest != b"/etc/fonts") || guest.starts_with(b"/var/run/")
+}
 
 /// A view over a temporary rootfs, with the directory that holds it.
 struct Fixture {
@@ -85,9 +116,9 @@ fn below(base: &Path, guest: &str) -> Vec<u8> {
     out
 }
 
-/// Builds a Debian-like rootfs (merged `/usr`, the loader reached through an absolute
-/// symlink) and the host side of every binding in a temporary directory, and the view over
-/// them.
+/// Builds a rootfs laid out as the debian-trixie image of proot-apps (merged `/usr`, the
+/// loader reached through `/lib64` and a relative symlink), the host side of every binding
+/// the proot-apps command line makes, below a host root of its own, and the view over them.
 ///
 /// # Returns
 /// The fixture; the temporary directory lives as long as it does.
@@ -104,7 +135,7 @@ fn fixture() -> Fixture {
         gnu.clone(),
         root.join("usr/lib64"),
         root.join("usr/bin"),
-        root.join("usr/share/fonts"),
+        root.join("usr/share"),
         root.join("etc"),
         root.join("home"),
     ] {
@@ -117,39 +148,35 @@ fn fixture() -> Fixture {
     std::os::unix::fs::symlink("usr/lib64", root.join("lib64")).expect("/lib64");
     std::os::unix::fs::symlink("usr/bin", root.join("bin")).expect("/bin");
     std::os::unix::fs::symlink(
-        "/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
+        "../lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
         root.join("usr/lib64/ld-linux-x86-64.so.2"),
     )
     .expect("the loader's link");
-    let mut config = Config {
-        root: bytes(&root),
-        cwd: b"/home/user".to_vec(),
-        ..Config::default()
+    let desktop = Desktop {
+        base: bytes(&base),
+        host_root: bytes(&host),
     };
-    for guest in BOUND_DIRS {
-        let side = host.join(&guest[1..]);
-        std::fs::create_dir_all(&side).expect("a bound directory");
-        config.bindings.push(Binding {
-            host: bytes(&side),
-            guest: guest.as_bytes().to_vec(),
-            read_only: false,
-        });
-    }
-    for guest in BOUND_FILES {
-        let side = host.join(&guest[1..]);
-        std::fs::create_dir_all(side.parent().expect("a parent")).expect("a bound file's directory");
-        std::fs::write(&side, b"").expect("a bound file");
-        config.bindings.push(Binding {
-            host: bytes(&side),
-            guest: guest.as_bytes().to_vec(),
-            read_only: false,
-        });
+    let mut rootfs = bytes(&root);
+    rootfs.push(b'/');
+    let rootfs = String::from_utf8(rootfs).expect("a UTF-8 temporary directory");
+    let config = cli::parse(proot_apps_args(&rootfs), &desktop).expect("the command line parses");
+    assert_eq!(config.bindings.len(), BINDINGS, "every recommended path bound");
+    for binding in &config.bindings {
+        let side = Path::new(std::ffi::OsStr::from_bytes(&binding.host));
+        assert!(side.starts_with(&host), "bound from the scratch host root");
+        if bound_file(&binding.guest) {
+            std::fs::create_dir_all(side.parent().expect("a parent")).expect("a bound file's directory");
+            std::fs::write(side, b"").expect("a bound file");
+        } else {
+            std::fs::create_dir_all(side).expect("a bound directory");
+        }
     }
     let home = host.join("home/user");
     std::fs::create_dir_all(home.join(".config/app")).expect("the application's settings directory");
     std::fs::write(home.join(".config/app/settings.json"), b"{}").expect("the application's settings");
     let fs = Fs::new(&config);
     assert!(!fs.identity, "the view translates");
+    assert_eq!(fs.root, bytes(&root), "the rootfs is the guest root");
     Fixture {
         fs,
         root,
@@ -316,11 +343,17 @@ fn abi(c: &mut Criterion) {
     });
 }
 
-/// The process a benchmarked command line is parsed for: fixed answers instead of the
-/// supervisor's own filesystem, working directory and environment.
-struct Fixed;
+/// The process a command line is parsed for: a desktop container's user, whose host paths
+/// lie below `host_root`, with fixed answers instead of the supervisor's own filesystem,
+/// working directory and environment.
+struct Desktop {
+    /// Paths below this directory are host paths already; empty for none.
+    base: Vec<u8>,
+    /// The directory standing in for the host's `/`; empty for the host's own.
+    host_root: Vec<u8>,
+}
 
-impl Host for Fixed {
+impl Host for Desktop {
     fn exists(&self, _path: &[u8]) -> bool {
         true
     }
@@ -330,7 +363,12 @@ impl Host for Fixed {
     }
 
     fn host_path(&self, path: &[u8]) -> Vec<u8> {
-        path.to_vec()
+        if path.starts_with(&self.base) {
+            return path.to_vec();
+        }
+        let mut out = self.host_root.clone();
+        out.extend_from_slice(path);
+        out
     }
 
     fn cwd(&self) -> Vec<u8> {
@@ -357,44 +395,22 @@ impl Host for Fixed {
     }
 }
 
-/// A PRoot command line as proot-apps writes it, parsed the way a nested launch is.
+/// The PRoot command line proot-apps starts an application with, parsed the way a nested
+/// launch is.
 fn command_line(c: &mut Criterion) {
-    let args: Vec<OsString> = [
-        "-r",
-        "/home/user/.local/share/proot-apps/debian",
-        "-b",
-        "/dev",
-        "-b",
-        "/proc",
-        "-b",
-        "/sys",
-        "-b",
-        "/tmp",
-        "-b",
-        "/run",
-        "-b",
-        "/etc/resolv.conf",
-        "-b",
-        "/home/user",
-        "-b",
-        "/home/user/.local/share/proot-apps/shared:/opt/shared",
-        "-w",
-        "/home/user",
-        "--kill-on-exit",
-        "/usr/bin/app",
-        "--no-sandbox",
-    ]
-    .iter()
-    .map(OsString::from)
-    .collect();
-    let config = cli::parse(args.clone(), &Fixed).expect("the command line parses");
-    assert_eq!(config.bindings.len(), 8);
-    assert_eq!(config.bindings[7].guest, b"/opt/shared");
-    assert_eq!(config.command.len(), 2);
+    let desktop = Desktop {
+        base: Vec::new(),
+        host_root: Vec::new(),
+    };
+    let args = proot_apps_args(ROOTFS);
+    let config = cli::parse(args.clone(), &desktop).expect("the command line parses");
+    assert_eq!(config.root, ROOTFS.as_bytes());
+    assert_eq!(config.bindings.len(), BINDINGS, "every recommended path bound");
+    assert_eq!(config.command.len(), 1);
     c.bench_function("parse_proot_command_line", |b| {
         b.iter_batched(
             || args.clone(),
-            |args| cli::parse(black_box(args), &Fixed).is_ok(),
+            |args| cli::parse(black_box(args), &desktop).is_ok(),
             BatchSize::SmallInput,
         );
     });
