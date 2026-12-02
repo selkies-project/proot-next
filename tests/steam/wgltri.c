@@ -18,6 +18,7 @@ static LRESULT CALLBACK proc(HWND w, UINT m, WPARAM wp, LPARAM lp)
 int main(int argc, char **argv)
 {
     int frames = argc > 1 ? atoi(argv[1]) : 300;
+    if (frames < 1 || frames > 1000000) frames = 300;
     WNDCLASS wc = {0};
     wc.style = CS_OWNDC;
     wc.lpfnWndProc = proc;

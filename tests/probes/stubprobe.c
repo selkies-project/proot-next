@@ -52,7 +52,7 @@ static int read_back(int fd) {
     char buf[64] = {0};
     ssize_t n = read(fd, buf, sizeof buf - 1);
     close(fd);
-    return n == (ssize_t)strlen(content) && strcmp(buf, content) == 0;
+    return n == (ssize_t)(sizeof content - 1) && memcmp(buf, content, sizeof content - 1) == 0;
 }
 
 #if defined(__x86_64__)

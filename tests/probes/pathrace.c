@@ -122,8 +122,14 @@ int main(int argc, char **argv)
         perror("mkdir chain");
         return 2;
     }
+    size_t len = strlen(p);
     for (i = 1; i <= DEPTH; i++) {
-        snprintf(p + strlen(p), sizeof p - strlen(p), "/a%d", i);
+        int w = snprintf(p + len, sizeof p - len, "/a%d", i);
+        if (w < 0 || (size_t)w >= sizeof p - len) {
+            fprintf(stderr, "chain too long\n");
+            return 2;
+        }
+        len += (size_t)w;
         if (mkdir(p, 0777) && errno != EEXIST) {
             perror("mkdir");
             return 2;

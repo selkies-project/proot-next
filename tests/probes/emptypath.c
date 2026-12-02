@@ -61,8 +61,10 @@ int main(int argc, char **argv) {
     say("statx AT_EMPTY_PATH", statx(here, "", AT_EMPTY_PATH, STATX_BASIC_STATS, &sx));
     say("faccessat2 AT_EMPTY_PATH", syscall(SYS_faccessat2, here, "", F_OK, AT_EMPTY_PATH));
     unlink("link");
-    if (symlink("target", "link"))
+    if (symlink("target", "link")) {
+        close(here);
         return 3;
+    }
     snprintf(link, sizeof link, "%s/link", argv[1]);
     int lfd = open(link, O_PATH | O_NOFOLLOW);
     ssize_t n = readlinkat(lfd, "", buf, sizeof buf);
@@ -77,5 +79,8 @@ int main(int argc, char **argv) {
         say("fchmodat2 AT_EMPTY_PATH", rc);
     say("execveat AT_EMPTY_PATH of the working directory",
         syscall(SYS_execveat, AT_FDCWD, "", args, environ, AT_EMPTY_PATH));
+    close(f);
+    close(lfd);
+    close(here);
     return 0;
 }

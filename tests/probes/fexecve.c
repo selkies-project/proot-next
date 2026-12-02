@@ -31,6 +31,7 @@ int main(int argc, char **argv) {
             int fd = open(path, O_RDONLY);
             syscall(SYS_execveat, fd, "", words[i], environ, AT_EMPTY_PATH);
             printf("execveat failed: %s\n", strerror(errno));
+            close(fd);
             _exit(1);
         }
         waitpid(child, NULL, 0);

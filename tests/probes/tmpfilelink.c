@@ -23,6 +23,6 @@ int main(int argc, char **argv) {
     printf("nofollow: %s\n", r ? strerror(errno) : "ok");
     r = linkat(AT_FDCWD, link, AT_FDCWD, target, AT_SYMLINK_FOLLOW);
     int in = open(target, O_RDONLY);
-    printf("follow: %s %s\n", r ? strerror(errno) : "ok", in >= 0 && read(in, buf, 3) == 3 ? buf : "-");
+    printf("follow: %s %.3s\n", r ? strerror(errno) : "ok", in >= 0 && read(in, buf, 3) == 3 ? buf : "-");
     return 0;
 }
