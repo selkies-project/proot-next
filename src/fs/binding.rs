@@ -134,6 +134,20 @@ pub struct Fs {
 }
 
 impl Fs {
+    /// The device and inode of the object the binding whose host side is `host` holds open,
+    /// pinning it now where it is not yet; `None` where no binding has that host side or its
+    /// object cannot be opened.
+    pub fn binding_identity(&self, host: &[u8]) -> Option<(u64, u64)> {
+        let i = self.bindings.iter().position(|b| b.host == host)?;
+        let fd = self.pins[i].get()?;
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        use std::os::fd::AsRawFd;
+        if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } < 0 {
+            return None;
+        }
+        Some((st.st_dev as u64, st.st_ino as u64))
+    }
+
     /// Builds the view from the parsed configuration with its own process
     /// table and directory cache.
     ///
@@ -435,7 +449,7 @@ impl Fs {
 /// or the guest would follow the link inside its own rootfs and find nothing.
 /// Same as PRoot's `realpath` on every binding.  A relative path becomes
 /// absolute the same way.  A path that does not exist (yet) is kept as given.
-fn resolve_host(host: &[u8]) -> Vec<u8> {
+pub(crate) fn resolve_host(host: &[u8]) -> Vec<u8> {
     use std::os::unix::ffi::OsStrExt;
     let trimmed = trim_slashes(host.to_vec());
     match std::fs::canonicalize(std::ffi::OsStr::from_bytes(&trimmed)) {

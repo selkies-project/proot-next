@@ -95,6 +95,18 @@ impl Resolved {
         matches!(self.at, At::Path) && is_proc_fd_link(&self.guest)
     }
 
+    /// The device and inode of the object the walk reached, through what it pinned, without
+    /// following a final symlink: what a later use of the object is checked against.
+    pub fn identity(&self) -> Result<(u64, u64)> {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        let (dfd, c, nofollow) = self.at(true)?;
+        let flags = if nofollow { libc::AT_SYMLINK_NOFOLLOW } else { 0 };
+        if unsafe { libc::fstatat(dfd, c.as_ptr(), &mut st, flags) } < 0 {
+            return Err(errno());
+        }
+        Ok((st.st_dev as u64, st.st_ino as u64))
+    }
+
     /// `st_mode` of the object, without following a final symlink.
     pub fn mode_nofollow(&self) -> Result<u32> {
         let mut st: libc::stat = unsafe { std::mem::zeroed() };

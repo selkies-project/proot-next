@@ -119,6 +119,9 @@ struct Tracee<'a> {
     view: &'a View,
     pid: u32,
     env: Vec<(Vec<u8>, Vec<u8>)>,
+    /// Each host path [`Host::host_path`] gave, with the identity of the object the requester's
+    /// view reached for it: a nested binding is checked to hold that object (`check_sources`).
+    sources: std::cell::RefCell<Vec<(Vec<u8>, (u64, u64))>>,
 }
 
 impl Host for Tracee<'_> {
@@ -135,8 +138,11 @@ impl Host for Tracee<'_> {
     }
 
     fn host_path(&self, path: &[u8]) -> Vec<u8> {
-        if let Ok(h) = translate_path(&self.view.fs, self.pid, libc::AT_FDCWD, path, true) {
-            return h;
+        if let Ok(r) = crate::fs::translate::translate(&self.view.fs, self.pid, libc::AT_FDCWD, path, true) {
+            if let Ok(id) = r.identity() {
+                self.sources.borrow_mut().push((r.host.clone(), id));
+            }
+            return r.host;
         }
         let mut guest = if path.first() == Some(&b'/') {
             Vec::new()
@@ -230,6 +236,26 @@ fn read_bounded(path: String) -> std::io::Result<Vec<u8>> {
     }
 }
 
+/// The first binding of the nested launch whose source the requester's view reached as one
+/// object and whose host side now holds another, as a parent swapped between the two walks
+/// makes it: the source as the requester named it on the host. Each such binding's object is
+/// pinned here, so what is checked is what the nested view uses.
+fn changed_source(tracee: &Tracee, config: &Config, nested: &View) -> Option<Vec<u8>> {
+    let sources = tracee.sources.borrow();
+    for b in &config.bindings {
+        let Some((_, id)) = sources.iter().find(|(h, _)| *h == b.host) else {
+            continue;
+        };
+        let held = nested
+            .fs
+            .binding_identity(&crate::fs::binding::resolve_host(&b.host));
+        if held != Some(*id) {
+            return Some(b.host.clone());
+        }
+    }
+    None
+}
+
 /// Plans a nested launch: the command of the nested command line, run in a
 /// view composed from the requester's.
 ///
@@ -259,7 +285,12 @@ pub fn plan(
         EnvSource::Address { envp, ptr_size } => read_env(ctx, pid, envp, ptr_size)?,
         EnvSource::Given(e) => e,
     };
-    let tracee = Tracee { view, pid, env };
+    let tracee = Tracee {
+        view,
+        pid,
+        env,
+        sources: Default::default(),
+    };
     let args: Vec<OsString> = argv
         .iter()
         .skip(1)
@@ -303,6 +334,17 @@ pub fn plan(
     compose_sub_bindings(&view.fs, &mut config);
     let keep = std::env::var_os("PROOT_BWRAP_KEEP").is_some();
     let nested = Arc::new(View::new(&config, ctx.procs.clone(), ctx.cache.clone(), !keep));
+    if let Some(source) = changed_source(&tracee, &config, &nested) {
+        return message(
+            1,
+            format!(
+                "{}: Can't bind {}: it changed while it was bound\n",
+                if config.bwrap_mode { "bwrap" } else { "proot" },
+                String::from_utf8_lossy(&source)
+            ),
+            false,
+        );
+    }
     note!(
         ctx,
         1,
@@ -623,6 +665,49 @@ fn read_env(ctx: &Ctx, pid: u32, envp: u64, ptr_size: usize) -> Result<Vec<(Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A nested binding whose source was swapped for another directory between the requester's
+    /// walk and the nested view's is found, and one left alone is not.
+    #[test]
+    fn a_source_swapped_after_the_requesters_walk_is_found() {
+        let t = std::env::temp_dir().join(format!("proot-nested-swap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&t);
+        for d in ["inside", "outside"] {
+            std::fs::create_dir_all(t.join(d)).unwrap();
+        }
+        let procs = Arc::new(crate::procs::ProcTable::new(true));
+        let cache = Arc::new(crate::fs::binding::DirCache::new());
+        let outer = View::new(&Config::default(), procs.clone(), cache.clone(), false);
+        let nested_with = |host: Vec<u8>| {
+            let config = Config {
+                bindings: vec![Binding {
+                    host,
+                    guest: b"/nested".to_vec(),
+                    read_only: false,
+                }],
+                ..Config::default()
+            };
+            (View::new(&config, procs.clone(), cache.clone(), false), config)
+        };
+        let walk = |swap: bool| {
+            let tracee = Tracee {
+                view: &outer,
+                pid: std::process::id(),
+                env: Vec::new(),
+                sources: Default::default(),
+            };
+            let host = tracee.host_path(t.join("inside").as_os_str().as_bytes());
+            if swap {
+                std::fs::rename(t.join("inside"), t.join("was-inside")).unwrap();
+                std::fs::rename(t.join("outside"), t.join("inside")).unwrap();
+            }
+            let (nested, config) = nested_with(host);
+            changed_source(&tracee, &config, &nested)
+        };
+        assert_eq!(walk(false), None, "an unchanged source binds");
+        assert!(walk(true).is_some(), "a swapped source is refused");
+        let _ = std::fs::remove_dir_all(&t);
+    }
 
     #[test]
     fn detects_our_binary_by_inode_and_others_by_name() {
