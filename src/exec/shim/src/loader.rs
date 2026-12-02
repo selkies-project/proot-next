@@ -364,6 +364,27 @@ fn headers(fd: i32) -> Result<Headers, Failure> {
     })
 }
 
+/// Opens a program or an interpreter to load: without blocking, and a regular file alone, as the kernel's
+/// `execve` takes one, so a FIFO named as either is refused with `EACCES` instead of holding the open, and with it
+/// the supervisor serving the open, until a writer comes.
+///
+/// # Returns
+/// The descriptor, or a negative errno.
+pub fn open_regular(path: *const c_char) -> i32 {
+    unsafe {
+        let fd = libc::open(path, libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NONBLOCK);
+        if fd < 0 {
+            return -*libc::__errno_location();
+        }
+        let mut st: libc::stat = core::mem::zeroed();
+        if libc::fstat(fd, &mut st) != 0 || st.st_mode & libc::S_IFMT != libc::S_IFREG {
+            libc::close(fd);
+            return -libc::EACCES;
+        }
+        fd
+    }
+}
+
 /// Rounds down to a page.
 ///
 /// # Arguments
@@ -692,12 +713,9 @@ pub fn run(
     }
     close(fd);
     let (start, base) = if interp_hdr.is_some() {
-        let ifd = unsafe { libc::open(interp.as_ptr() as *const c_char, libc::O_RDONLY | libc::O_CLOEXEC) };
+        let ifd = open_regular(interp.as_ptr() as *const c_char);
         if ifd < 0 {
-            return fail(
-                unsafe { *libc::__errno_location() },
-                b"cannot open its interpreter",
-            );
+            return fail(-ifd, b"cannot open its interpreter");
         }
         let loaded = headers(ifd).and_then(|ih| map(ifd, &ih, false));
         close(ifd);

@@ -439,7 +439,9 @@ fn check_executable(plan: &exec::ExecPlan) -> Result<()> {
     if unsafe { libc::stat(c.as_ptr(), &mut st) } < 0 {
         return Err(errno());
     }
-    if st.st_mode & libc::S_IFMT == libc::S_IFDIR {
+    // The kernel executes a regular file alone; anything else, a FIFO among them, is
+    // refused here before any of it is read.
+    if st.st_mode & libc::S_IFMT != libc::S_IFREG {
         return Err(libc::EACCES);
     }
     if unsafe { libc::access(c.as_ptr(), libc::X_OK) } < 0 {
@@ -451,6 +453,23 @@ fn check_executable(plan: &exec::ExecPlan) -> Result<()> {
     Ok(())
 }
 
+/// The first 256 bytes of the regular file at `host`, the most a `binfmt_misc` magic is
+/// compared against, read without blocking and without reading the rest.
+fn binfmt_head(host: &[u8]) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(std::ffi::OsStr::from_bytes(host))?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::from_raw_os_error(libc::EACCES));
+    }
+    let mut head = Vec::new();
+    file.take(256).read_to_end(&mut head)?;
+    Ok(head)
+}
+
 /// Whether a registered `binfmt_misc` handler would run a file we do not
 /// recognize, by the same magic or extension test the kernel applies.
 ///
@@ -460,12 +479,7 @@ fn binfmt_misc_matches(host: &[u8]) -> bool {
     let Ok(entries) = std::fs::read_dir("/proc/sys/fs/binfmt_misc") else {
         return false;
     };
-    let head = std::fs::read(std::ffi::OsStr::from_bytes(host))
-        .map(|mut d| {
-            d.truncate(256);
-            d
-        })
-        .unwrap_or_default();
+    let head = binfmt_head(host).unwrap_or_default();
     let name = host.rsplit(|&b| b == b'/').next().unwrap_or(host);
     for entry in entries.flatten() {
         if entry.file_name() == "register" || entry.file_name() == "status" {

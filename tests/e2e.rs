@@ -2162,3 +2162,29 @@ fn no_ptrace_refuses_a_segment_larger_in_the_file_than_in_memory() {
         "{out}\n{err}"
     );
 }
+
+/// Executing a FIFO is refused as the kernel refuses it, without the supervisor waiting on the FIFO for a writer.
+#[test]
+fn exec_of_a_fifo_is_refused_without_waiting_for_a_writer() {
+    let d = tmpdir("np-fifo");
+    let bind = format!("{}:/pn-q", d.display());
+    for no_ptrace in [false, true] {
+        let mut command = Command::new("timeout");
+        command.arg("20").arg(proot());
+        if no_ptrace {
+            command.env("PROOT_NO_PTRACE", "1");
+        }
+        let o = command
+            .args(["-r", "/", "-b", &bind, "/bin/sh", "-c"])
+            .arg("mkfifo /pn-q/f; chmod +x /pn-q/f; /pn-q/f; echo status $?")
+            .stdin(Stdio::null())
+            .output()
+            .expect("spawn proot");
+        let out = stdout(&o);
+        assert!(
+            out.contains("status 126"),
+            "no_ptrace={no_ptrace}: {out}\n{}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+    }
+}

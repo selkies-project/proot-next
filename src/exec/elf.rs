@@ -144,13 +144,21 @@ pub fn classify(head: &[u8], read_at: &mut dyn FnMut(u64, usize) -> Result<Vec<u
 /// * `host_path` - Host path of the candidate executable.
 ///
 /// # Errors
-/// Errno from `open`/`read`; `EACCES` for a directory, `ENOENT` for a missing file.
+/// Errno from `open`/`read`; `EACCES` for anything but a regular file, as the kernel's
+/// `execve` answers, `ENOENT` for a missing file.
 pub fn classify_file(host_path: &[u8]) -> Result<FileKind> {
     use std::io::{Read, Seek, SeekFrom};
     use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::OpenOptionsExt;
     let path = std::path::Path::new(std::ffi::OsStr::from_bytes(host_path));
-    let mut f = std::fs::File::open(path).map_err(|e| e.raw_os_error().unwrap_or(libc::EIO))?;
-    if f.metadata().map(|m| m.is_dir()).unwrap_or(false) {
+    // Not blocking, and only a regular file is read: a FIFO or a device would hold the open
+    // or the read, and with it the worker serving every tracee, as long as its writer liked.
+    let mut f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| e.raw_os_error().unwrap_or(libc::EIO))?;
+    if !f.metadata().map(|m| m.is_file()).unwrap_or(false) {
         return Err(libc::EACCES);
     }
     let mut head = vec![0u8; 4096];

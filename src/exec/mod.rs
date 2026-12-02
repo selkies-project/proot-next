@@ -648,15 +648,44 @@ pub fn set_alias_dir(dir: std::path::PathBuf) {
 /// * `host_interp` - Host path of the dynamic loader.
 fn loader_supports_argv0(host_interp: &[u8]) -> bool {
     static CACHE: Mutex<Option<HashMap<Vec<u8>, bool>>> = Mutex::new(None);
-    let mut guard = CACHE.lock().unwrap();
-    let cache = guard.get_or_insert_with(HashMap::new);
-    if let Some(&v) = cache.get(host_interp) {
+    if let Some(&v) = CACHE
+        .lock()
+        .unwrap()
+        .get_or_insert_with(HashMap::new)
+        .get(host_interp)
+    {
         return v;
     }
-    let data = std::fs::read(std::ffi::OsStr::from_bytes(host_interp)).unwrap_or_default();
+    // Read without the cache held, without blocking, a regular file alone, and at most
+    // `LOADER_MAX`: a loader is well under that, and a FIFO or an endless file named as
+    // the interpreter would otherwise hold the read and every exec waiting on the cache.
+    let data = read_loader(host_interp).unwrap_or_default();
     let supported = data.windows(8).any(|w| w == b"--argv0\0") || data.windows(7).any(|w| w == b"\0argv0\0");
-    cache.insert(host_interp.to_vec(), supported);
+    CACHE
+        .lock()
+        .unwrap()
+        .get_or_insert_with(HashMap::new)
+        .insert(host_interp.to_vec(), supported);
     supported
+}
+
+/// The most of a dynamic loader `loader_supports_argv0` reads.
+const LOADER_MAX: u64 = 16 << 20;
+
+/// The first `LOADER_MAX` bytes of the regular file at `path`, opened without blocking.
+fn read_loader(path: &[u8]) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(std::ffi::OsStr::from_bytes(path))?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::from_raw_os_error(libc::EACCES));
+    }
+    let mut data = Vec::new();
+    file.take(LOADER_MAX).read_to_end(&mut data)?;
+    Ok(data)
 }
 
 #[cfg(test)]

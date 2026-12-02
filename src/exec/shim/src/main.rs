@@ -207,7 +207,7 @@ unsafe fn load(argc: i32, argv: *const *const c_char, envp: *const *const c_char
     unsafe {
         let prog = *argv.add(1);
         let path = core::slice::from_raw_parts(prog.cast::<u8>(), libc::strlen(prog));
-        let fd = open(prog, libc::O_RDONLY | libc::O_CLOEXEC);
+        let fd = loader::open_regular(prog);
         if fd < 0 {
             return cannot(path, b"execute", -fd);
         }
@@ -768,7 +768,7 @@ extern "C" fn main(argc: i32, argv: *const *const c_char, envp: *const *const c_
             if !plan.comm.is_null() {
                 libc::prctl(libc::PR_SET_NAME, plan.comm, 0, 0, 0);
             }
-            let fd = open(plan.path, libc::O_RDONLY | libc::O_CLOEXEC);
+            let fd = loader::open_regular(plan.path);
             if fd < 0 {
                 return cannot(path, b"execute", -fd);
             }
