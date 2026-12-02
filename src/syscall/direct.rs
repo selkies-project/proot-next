@@ -785,6 +785,18 @@ pub fn do_open_path(r: &Req, dirfd: i32, path: &[u8], path_addr: u64, flags: i64
     let nofollow = flags & libc::O_NOFOLLOW as i64 != 0;
     let resolved = r.translate(dirfd, path, !nofollow)?;
     if r.ctx.trap_mode() {
+        // Pointed at the object the walk reached, or at its name in the directory the walk
+        // pinned where a final symlink is not followed, not at a path the kernel walks again.
+        let pinned = if nofollow {
+            resolved.pinned_parent()
+        } else {
+            resolved.pinned_object()
+        };
+        if let Some((fd, target)) = pinned {
+            let outcome = rewrite_staged(r, path_addr, &target)?;
+            r.ctx.hold(r.pid as i32, fd);
+            return Ok(outcome);
+        }
         return rewrite_staged(r, path_addr, &resolved.host);
     }
     let cloexec = flags & libc::O_CLOEXEC as i64 != 0;
@@ -815,9 +827,22 @@ pub fn do_open_path(r: &Req, dirfd: i32, path: &[u8], path_addr: u64, flags: i64
         }
         return Err(libc::EACCES);
     }
-    let form = if nofollow { Form::Dir } else { Form::File };
     let mut orig = path.to_vec();
     orig.push(0);
+    // An alias of the object the walk reached, or of the directory it pinned the name in where
+    // a final symlink is not followed, which the kernel opens without walking a parent again;
+    // a path pinned to nothing keeps the alias of its text.
+    let form = if nofollow { Form::Dir } else { Form::File };
+    let pinned = if nofollow {
+        resolved.pinned_parent()
+    } else {
+        resolved.pinned_object()
+    };
+    if let Some((fd, target)) = pinned {
+        let outcome = transient_rewrite(r, path_addr, &orig, &target, form)?;
+        r.ctx.hold(r.pid as i32, fd);
+        return Ok(outcome);
+    }
     transient_rewrite(r, path_addr, &orig, &resolved.host, form)
 }
 

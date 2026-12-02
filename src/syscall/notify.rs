@@ -221,6 +221,8 @@ impl<'a> Req<'a> {
 /// * `listener` - Listener descriptor to answer on.
 /// * `req` - The notification as received.
 pub fn handle(ctx: &Ctx, listener: i32, req: &SeccompNotif) {
+    // A thread's notification comes after its previous call, which what it held was for.
+    ctx.release(req.pid as i32);
     let Some(abi) = Abi::from_audit(req.data.arch) else {
         reply(listener, req.id, Err(libc::ENOSYS));
         return;

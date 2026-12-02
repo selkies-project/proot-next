@@ -98,6 +98,9 @@ pub struct Ctx {
     /// Set once any process has a view of its own; until then every lookup
     /// answers the root view without touching the process table.
     nested: AtomicBool,
+    /// Objects a thread's rewritten call names through `/proc/<supervisor>/fd`, held open
+    /// until the thread's next stop or notification, by when that call was made.
+    held: Mutex<std::collections::HashMap<i32, Vec<Arc<std::os::fd::OwnedFd>>>>,
 }
 
 impl Ctx {
@@ -119,6 +122,20 @@ impl Ctx {
             no_ptrace,
             mailbox: None,
             nested: AtomicBool::new(false),
+            held: Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    /// Holds `fd` open for the call thread `tid` is about to make.
+    pub fn hold(&self, tid: i32, fd: Arc<std::os::fd::OwnedFd>) {
+        self.held.lock().unwrap().entry(tid).or_default().push(fd);
+    }
+
+    /// Lets go of what thread `tid`'s previous call held: it stopped again, so that call is made.
+    pub fn release(&self, tid: i32) {
+        let mut held = self.held.lock().unwrap();
+        if !held.is_empty() {
+            held.remove(&tid);
         }
     }
 
@@ -205,6 +222,7 @@ impl Ctx {
 
     /// Forgets a process or thread that exited.
     pub fn forget(&self, pid: i32) {
+        self.release(pid);
         self.procs.forget(pid);
     }
 

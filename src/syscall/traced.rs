@@ -22,6 +22,7 @@ use crate::tracee::regs::Regs;
 /// * `regs` - Registers at the stop; edits are committed by the caller.
 pub fn handle(ctx: &Ctx, regs: &mut Regs) {
     let pid = regs.pid();
+    ctx.release(pid);
     if let Some(pending) = ctx.procs.shim_pending(ctx.tgid(pid)) {
         let tgid = ctx.tgid(pid);
         if shim::running(pid as u32) {
@@ -58,17 +59,17 @@ pub fn handle(ctx: &Ctx, regs: &mut Regs) {
     };
     let r = match nr {
         EXECVE | EXECVEAT => crate::exec::handle_execve(ctx, regs),
-        CHDIR | CHROOT => rewrite_path_arg(ctx, fs, regs, 0, true),
+        CHDIR | CHROOT => rewrite_path_to_object(ctx, fs, regs, 0),
         CONNECT | BIND => rewrite_sockaddr(ctx, fs, regs, nr == CONNECT),
         // Only O_PATH opens arrive here (the filter inspects the flags): their
         // descriptors cannot be injected, so the filename is rewritten in place.
         OPEN => {
             let deref = regs.abi().open_flags_to_host(regs.arg(1) as i64) & libc::O_NOFOLLOW as i64 == 0;
-            rewrite_path_arg_at(ctx, fs, regs, None, 0, deref)
+            rewrite_open_path(ctx, fs, regs, None, 0, 1, deref)
         }
         OPENAT => {
             let deref = regs.abi().open_flags_to_host(regs.arg(2) as i64) & libc::O_NOFOLLOW as i64 == 0;
-            rewrite_path_arg_at(ctx, fs, regs, Some(0), 1, deref)
+            rewrite_open_path(ctx, fs, regs, Some(0), 1, 2, deref)
         }
         INOTIFY_ADD_WATCH => rewrite_path_arg(ctx, fs, regs, 1, true),
         _ => Ok(()),
@@ -134,6 +135,58 @@ pub fn rewrite_path_arg_at(
             regs.set_arg(i, libc::AT_FDCWD as u64);
         }
     }
+    Ok(())
+}
+
+/// An `O_PATH` open, pointed at the object the view's walk reached through
+/// `/proc/<supervisor>/fd/<n>` (see `Resolved::pinned_object`), so the kernel walks no
+/// parent of it again; `O_NOFOLLOW` is dropped, as it would open the magic link itself,
+/// and the object is no symlink. A path pinned to nothing is rewritten as text.
+fn rewrite_open_path(
+    ctx: &Ctx,
+    fs: &Fs,
+    regs: &mut Regs,
+    dirfd_index: Option<usize>,
+    path_index: usize,
+    flags_index: usize,
+    deref_final: bool,
+) -> Result<()> {
+    let pid = regs.pid() as u32;
+    let dirfd = dirfd_index.map(|i| regs.arg(i) as i32).unwrap_or(libc::AT_FDCWD);
+    let path = ctx.mem.read_cstr(pid, regs.arg(path_index))?;
+    if path.is_empty() {
+        return Ok(());
+    }
+    let resolved = crate::fs::translate::translate(fs, pid, dirfd, &path, deref_final)?;
+    let Some((fd, object)) = resolved.pinned_object() else {
+        return rewrite_path_arg_at(ctx, fs, regs, dirfd_index, path_index, deref_final);
+    };
+    let addr = push_cstr(ctx, regs, &object)?;
+    ctx.hold(pid as i32, fd);
+    regs.set_arg(path_index, addr);
+    if let Some(i) = dirfd_index {
+        regs.set_arg(i, libc::AT_FDCWD as u64);
+    }
+    let flags = regs.arg(flags_index) & !(libc::O_NOFOLLOW as u64);
+    regs.set_arg(flags_index, flags);
+    Ok(())
+}
+
+/// `chdir`/`chroot`, pointed at the object the view's walk reached, as
+/// [`rewrite_open_path`] points an open.
+fn rewrite_path_to_object(ctx: &Ctx, fs: &Fs, regs: &mut Regs, index: usize) -> Result<()> {
+    let pid = regs.pid() as u32;
+    let path = ctx.mem.read_cstr(pid, regs.arg(index))?;
+    if path.is_empty() {
+        return Ok(());
+    }
+    let resolved = crate::fs::translate::translate(fs, pid, libc::AT_FDCWD, &path, true)?;
+    let Some((fd, object)) = resolved.pinned_object() else {
+        return rewrite_path_arg(ctx, fs, regs, index, true);
+    };
+    let addr = push_cstr(ctx, regs, &object)?;
+    ctx.hold(pid as i32, fd);
+    regs.set_arg(index, addr);
     Ok(())
 }
 

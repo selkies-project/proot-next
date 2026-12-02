@@ -2449,3 +2449,74 @@ fn an_exec_never_runs_a_program_a_swapped_parent_leads_out_of_the_view_to() {
     assert!(!seen.contains("OUTSIDE"), "a program outside the view ran");
     assert!(seen.contains("INNER"), "the program in the view still runs");
 }
+
+/// An `O_PATH` open, and a `chdir`, whose path's parent is swapped for a link out of the view between the
+/// view's walk and the call never reach the object the link leads to.
+#[test]
+fn an_o_path_open_never_reaches_what_a_swapped_parent_leads_out_of_the_view_to() {
+    if guest_stub_forced() {
+        eprintln!("skipping: the forced guest stub runs no python in a bwrap view");
+        return;
+    }
+    let d = tmpdir("opath-swap");
+    for dir in ["in", "out"] {
+        std::fs::create_dir_all(d.join(dir).join("d/sub")).unwrap();
+        std::fs::write(d.join(dir).join("d/f"), dir).unwrap();
+    }
+    use std::os::unix::fs::MetadataExt;
+    let outside = std::fs::metadata(d.join("out/d/f")).unwrap();
+    let outside_dir = std::fs::metadata(d.join("out/d/sub")).unwrap();
+    let script = format!(
+        "import os\n\
+         bad = 0\n\
+         for i in range(1500):\n\
+         \x20   try:\n\
+         \x20       fd = os.open('/pn/d/f', os.O_PATH); s = os.fstat(fd); os.close(fd)\n\
+         \x20       bad += (s.st_dev, s.st_ino) == ({}, {})\n\
+         \x20   except OSError: pass\n\
+         \x20   try:\n\
+         \x20       os.chdir('/pn/d/sub'); s = os.stat('.'); os.chdir('/')\n\
+         \x20       bad += (s.st_dev, s.st_ino) == ({}, {})\n\
+         \x20   except OSError: pass\n\
+         print('outside', bad)\n",
+        outside.dev(),
+        outside.ino(),
+        outside_dir.dev(),
+        outside_dir.ino()
+    );
+    let bwrap = d.join("bwrap");
+    std::os::unix::fs::symlink(proot(), &bwrap).unwrap();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let racer = {
+        let (d, stop) = (d.clone(), stop.clone());
+        std::thread::spawn(move || {
+            let (dir, real, out) = (d.join("in/d"), d.join("in/d.real"), d.join("out/d"));
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let _ = std::fs::rename(&dir, &real);
+                let _ = std::os::unix::fs::symlink(&out, &dir);
+                std::thread::yield_now();
+                let _ = std::fs::remove_file(&dir);
+                let _ = std::fs::rename(&real, &dir);
+                std::thread::yield_now();
+            }
+        })
+    };
+    let mut c = Command::new(&bwrap);
+    for p in ["/usr", "/etc"] {
+        c.args(["--ro-bind", p, p]);
+    }
+    for (to, link) in [("usr/bin", "/bin"), ("usr/lib", "/lib"), ("usr/lib64", "/lib64")] {
+        c.args(["--symlink", to, link]);
+    }
+    let o = c
+        .args(["--proc", "/proc", "--dev", "/dev"])
+        .arg("--bind")
+        .args([d.join("in").as_os_str(), "/pn".as_ref()])
+        .args(["python3", "-c", &script])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    racer.join().unwrap();
+    assert_eq!(stdout(&o), "outside 0", "{}", String::from_utf8_lossy(&o.stderr));
+}

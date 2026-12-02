@@ -107,6 +107,53 @@ impl Resolved {
         Ok((st.st_dev as u64, st.st_ino as u64))
     }
 
+    /// The object the walk reached, opened `O_PATH` through what it pinned, and a path the
+    /// kernel resolves to that open object alone, `/proc/<supervisor>/fd/<n>`: what a call
+    /// the tracee's kernel makes is pointed at, so no parent is walked again between the
+    /// walk and the call.  `None` for a path pinned to nothing, and for a symlink, which a
+    /// magic link to it would not stand for.  The descriptor has to stay open until the call
+    /// is made.
+    pub fn pinned_object(&self) -> Option<(Arc<OwnedFd>, Vec<u8>)> {
+        let fd = match &self.at {
+            At::Child { parent, name } => {
+                let c = cstr(name).ok()?;
+                let fd = unsafe {
+                    libc::openat(
+                        parent.as_raw_fd(),
+                        c.as_ptr(),
+                        libc::O_PATH | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+                    )
+                };
+                if fd < 0 {
+                    return None;
+                }
+                Arc::new(unsafe { OwnedFd::from_raw_fd(fd) })
+            }
+            At::Object(fd) => fd.clone(),
+            At::Path => return None,
+        };
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } < 0 || st.st_mode & libc::S_IFMT == libc::S_IFLNK {
+            return None;
+        }
+        let path = format!("/proc/{}/fd/{}", std::process::id(), fd.as_raw_fd()).into_bytes();
+        Some((fd, path))
+    }
+
+    /// The pinned directory the walk reached the object's name in, and a path the kernel
+    /// resolves through it alone, `/proc/<supervisor>/fd/<parent>/<name>`: for a call that
+    /// does not follow a final symlink, which a magic link to the object would not keep.
+    /// `None` where the object has no pinned parent.  The descriptor has to stay open until
+    /// the call is made.
+    pub fn pinned_parent(&self) -> Option<(Arc<OwnedFd>, Vec<u8>)> {
+        let At::Child { parent, name } = &self.at else {
+            return None;
+        };
+        let mut path = format!("/proc/{}/fd/{}/", std::process::id(), parent.as_raw_fd()).into_bytes();
+        path.extend_from_slice(name);
+        Some((parent.clone(), path))
+    }
+
     /// `st_mode` of the object, without following a final symlink.
     pub fn mode_nofollow(&self) -> Result<u32> {
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
