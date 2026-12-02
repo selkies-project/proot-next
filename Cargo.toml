@@ -11,6 +11,10 @@ categories = ["virtualization", "command-line-utilities"]
 description = "PRoot reimplemented in Rust: chroot, bind mounts and a bwrap front end without privileges, using seccomp user notification plus a thin ptrace layer."
 license = "MPL-2.0"
 
+[lib]
+name = "proot_next"
+path = "src/lib.rs"
+
 [[bin]]
 name = "proot"
 path = "src/main.rs"

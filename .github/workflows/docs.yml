@@ -50,13 +50,15 @@ jobs:
           npm run build
 
       - name: Build the code reference
-        # rustdoc's own index lands under the crate name; a redirect fronts it
+        # The library holds the program, the executable only its entry point: its
+        # private items are documented too, as an executable's are.  rustdoc's own
+        # index lands under the crate name; a redirect fronts it
         run: |
-          cargo doc --no-deps
+          cargo doc --no-deps --lib --document-private-items
           rm -f target/doc/.lock
           mkdir -p docs/out/rustdoc
           cp -r target/doc/. docs/out/rustdoc/
-          printf '<!DOCTYPE html>\n<meta http-equiv="refresh" content="0; url=proot/index.html">\n<a href="proot/index.html">Redirecting...</a>\n' > docs/out/rustdoc/index.html
+          printf '<!DOCTYPE html>\n<meta http-equiv="refresh" content="0; url=proot_next/index.html">\n<a href="proot_next/index.html">Redirecting...</a>\n' > docs/out/rustdoc/index.html
 
       - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:

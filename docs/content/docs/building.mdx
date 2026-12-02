@@ -95,7 +95,7 @@ GitHub Pages site. Locally:
 ```bash
 cd docs && npm install && npm run dev   # http://localhost:3000
 npm run build                           # static export in docs/out
-cargo doc --no-deps --open              # code reference
+cargo doc --no-deps --lib --document-private-items --open   # code reference
 ```
 
 No lockfile is kept. The one transitive dependency that has to stay put,

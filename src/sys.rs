@@ -137,12 +137,12 @@ pub fn make_private_dir(dir: &std::path::Path) -> std::io::Result<()> {
 }
 
 /// Logs to stderr when `verbose` is at least `level`.
-#[macro_export]
 macro_rules! note {
     ($ctx:expr, $level:expr, $($arg:tt)*) => {
         if $ctx.config.verbose >= $level { eprintln!("proot: {}", format!($($arg)*)); }
     };
 }
+pub(crate) use note;
 
 #[cfg(test)]
 mod private_dir_tests {

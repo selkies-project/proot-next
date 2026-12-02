@@ -773,7 +773,6 @@ fn read_link(host: &[u8]) -> Result<Vec<u8>> {
 ///
 /// # Returns
 /// The cleaned absolute path.
-#[allow(dead_code)]
 pub fn lexical_clean(path: &[u8]) -> Vec<u8> {
     let mut parts: Vec<&[u8]> = Vec::new();
     for comp in path.split(|&c| c == b'/') {
@@ -1032,5 +1031,11 @@ mod tests {
         for path in [&b"/proc/12/ns"[..], b"/proc/12/status", b"/proc/self/ns/pid"] {
             assert!(!is_proc_magic_link(path), "{}", String::from_utf8_lossy(path));
         }
+    }
+
+    #[test]
+    fn cleans_lexically() {
+        assert_eq!(lexical_clean(b"/a//b/./../c"), b"/a/c".to_vec());
+        assert_eq!(lexical_clean(b"/.."), b"/".to_vec());
     }
 }

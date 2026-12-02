@@ -22,7 +22,7 @@
 
 use crate::abi::{Abi, Variant};
 use crate::fs::Fs;
-use crate::fs::canon::{RETRY, Resolved, fd_path, readlinkat};
+use crate::fs::canon::{RETRY, Resolved, fd_path, lexical_clean, readlinkat};
 use crate::fs::translate::{detranslate_path, guest_cwd, guest_dirfd_path, read_link, translate};
 use crate::note;
 use crate::seccomp::notify::{reply, reply_continue, reply_fd, still_valid};
@@ -409,29 +409,6 @@ fn rewrite_proc_self(path: &[u8], pid: u32) -> Vec<u8> {
         }
     }
     path.to_vec()
-}
-
-/// Lexically cleans an absolute path (no symlink resolution).
-fn lexical_clean(path: &[u8]) -> Vec<u8> {
-    let mut parts: Vec<&[u8]> = Vec::new();
-    for comp in path.split(|&c| c == b'/') {
-        match comp {
-            b"" | b"." => {}
-            b".." => {
-                parts.pop();
-            }
-            c => parts.push(c),
-        }
-    }
-    let mut out = Vec::with_capacity(path.len() + 1);
-    for p in &parts {
-        out.push(b'/');
-        out.extend_from_slice(p);
-    }
-    if out.is_empty() {
-        out.push(b'/');
-    }
-    out
 }
 
 /// Classifies a guest path as a `/proc/<pid>/...` magic link.
@@ -1764,11 +1741,5 @@ mod tests {
         assert_eq!(proc_magic_link(b"/proc/12/cwd"), Some((12, false)));
         assert_eq!(proc_magic_link(b"/proc/12/status"), None);
         assert_eq!(proc_magic_link(b"/etc/passwd"), None);
-    }
-
-    #[test]
-    fn cleans_lexically() {
-        assert_eq!(lexical_clean(b"/a//b/./../c"), b"/a/c".to_vec());
-        assert_eq!(lexical_clean(b"/.."), b"/".to_vec());
     }
 }
