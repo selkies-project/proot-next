@@ -19,6 +19,10 @@ path = "src/lib.rs"
 name = "proot"
 path = "src/main.rs"
 
+[[bench]]
+name = "hot_paths"
+harness = false
+
 [dependencies]
 libc = "0.2"
 
@@ -28,5 +32,14 @@ lto = true
 codegen-units = 1
 debug = 1
 
+# What CI builds the benchmarks with (.github/workflows/codspeed.yml): release, with thin LTO
+# in place of fat so the build takes a fraction of the time.
+[profile.codspeed]
+inherits = "release"
+lto = "thin"
+
 [dev-dependencies]
+# Criterion's API, timed by CodSpeed's instrument under `cargo codspeed` (.github/workflows/codspeed.yml,
+# which installs the cargo-codspeed of the same version) and by Criterion under `cargo bench`.
+criterion = { package = "codspeed-criterion-compat", version = "6.0.0" }
 tempfile = "3"

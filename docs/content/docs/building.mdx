@@ -78,6 +78,23 @@ doing, whose CDI specification carries no 32-bit libraries
 The check compares each architecture's renderer in the container with the
 host's, which tells that apart from a fault of bwrap mode.
 
+### Benchmarks
+
+`benches/hot_paths.rs` times what the supervisor does for every path-taking
+syscall: the binding table's substitution, the walk of a guest path through
+the directory cache, merged-usr symlinks, `..` and a binding, a compat ABI's
+syscall numbers, and the PRoot command line. The CodSpeed workflow runs them on
+every push to `main` and every pull request under CodSpeed's instruction
+counting, and reports a pull request's change against `main`. Locally they run
+under Criterion:
+
+```bash
+cargo bench --bench hot_paths
+```
+
+The time the kernel spends in the walk's own system calls is outside what
+CodSpeed counts; `bench/run.sh` measures whole syscalls under a real tracee.
+
 ### Diagnostics while developing
 
 | Variable | Effect |

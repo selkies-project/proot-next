@@ -14,7 +14,9 @@ American English.
 The floor before reporting a change: `cargo test` (unit tests plus `tests/e2e.rs`, which drives the built binary;
 build the 32-bit probes first with `tests/probes/build.sh` and point `PROOT_TEST_ROOTFS` at a rootfs from
 `scripts/fetch-rootfs.sh ghcr.io/linuxserver/proot-apps:debian-trixie rootfs`, or those cases skip),
-`cargo clippy --all-targets -- -D warnings` and `pre-commit run --all-files`. Every failure found in a real
+`cargo clippy --all-targets -- -D warnings` and `pre-commit run --all-files`. The CodSpeed workflow times
+`benches/hot_paths.rs`, the per-syscall path translation, on every push and pull request; a new hot path gets a
+bench there, checked to succeed once before it is timed. Every failure found in a real
 application becomes a case in `tests/e2e.rs` or a probe under `tests/probes/`; a change to translation, exec or the
 tracer is also run against a desktop app through proot-apps and, when it touches bwrap mode, against Steam's
 webhelper in a selkies container. Everything here can be tested
