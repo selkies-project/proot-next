@@ -2224,9 +2224,11 @@ fn a_nested_bind_of_a_read_only_source_stays_read_only() {
     let d = tmpdir("nested-ro-same");
     std::fs::create_dir(d.join("ro")).unwrap();
     std::fs::write(d.join("ro/f"), "kept").unwrap();
-    // A copy, as the nested launch sees this directory alone, not the build's.
+    // A link to the build, whose directory the outer launch binds: a copy written here could
+    // still be open for writing in a child another test forks, and fail to run (ETXTBSY).
     let bwrap = d.join("bwrap");
-    std::fs::copy(proot(), &bwrap).unwrap();
+    std::os::unix::fs::symlink(proot(), &bwrap).unwrap();
+    let build = proot().parent().unwrap().to_path_buf();
     let inner = format!(
         "{} --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib64 /lib64 \
          --bind /ro /ro -- /bin/sh -c 'echo changed > /ro/f; echo status $?'",
@@ -2243,6 +2245,8 @@ fn a_nested_bind_of_a_read_only_source_stays_read_only() {
         .args(["--proc", "/proc", "--dev", "/dev"])
         .arg("--bind")
         .args([d.as_os_str(), d.as_os_str()])
+        .arg("--ro-bind")
+        .args([build.as_os_str(), build.as_os_str()])
         .arg("--ro-bind")
         .args([d.join("ro").as_os_str(), "/ro".as_ref()])
         .args(["/bin/sh", "-c", &inner])
