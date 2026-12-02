@@ -2213,3 +2213,47 @@ fn readers_waiting_on_bound_fifos_leave_the_supervisor_serving() {
         String::from_utf8_lossy(&o.stderr)
     );
 }
+
+/// A nested launch that binds a path the outer launch binds read-only, at the same place and
+/// read-write, still cannot write there.
+#[test]
+fn a_nested_bind_of_a_read_only_source_stays_read_only() {
+    if no_ptrace_suite() {
+        return;
+    }
+    let d = tmpdir("nested-ro-same");
+    std::fs::create_dir(d.join("ro")).unwrap();
+    std::fs::write(d.join("ro/f"), "kept").unwrap();
+    // A copy, as the nested launch sees this directory alone, not the build's.
+    let bwrap = d.join("bwrap");
+    std::fs::copy(proot(), &bwrap).unwrap();
+    let inner = format!(
+        "{} --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib64 /lib64 \
+         --bind /ro /ro -- /bin/sh -c 'echo changed > /ro/f; echo status $?'",
+        bwrap.display()
+    );
+    let mut c = Command::new(&bwrap);
+    for p in ["/usr", "/etc"] {
+        c.args(["--ro-bind", p, p]);
+    }
+    for (to, link) in [("usr/bin", "/bin"), ("usr/lib", "/lib"), ("usr/lib64", "/lib64")] {
+        c.args(["--symlink", to, link]);
+    }
+    let o = c
+        .args(["--proc", "/proc", "--dev", "/dev"])
+        .arg("--bind")
+        .args([d.as_os_str(), d.as_os_str()])
+        .arg("--ro-bind")
+        .args([d.join("ro").as_os_str(), "/ro".as_ref()])
+        .args(["/bin/sh", "-c", &inner])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let out = stdout(&o);
+    assert!(
+        out.contains("status ") && !out.contains("status 0"),
+        "{out}\n{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert_eq!(std::fs::read_to_string(d.join("ro/f")).unwrap(), "kept");
+}

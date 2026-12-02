@@ -407,6 +407,20 @@ pub fn plan(
 /// * `config` - The parsed nested launch, whose bindings already name host
 ///   paths; bindings found beneath them are appended.
 fn compose_sub_bindings(outer: &Fs, config: &mut Config) {
+    // A nested binding of a source the requester sees read-only stays read-only, however the
+    // nested command line binds it: the deepest outer binding that covers the source decides,
+    // the one bound at the source itself included.
+    for binding in config.bindings.iter_mut() {
+        let source = detranslate_path(outer, &binding.host);
+        let covering = outer
+            .bindings
+            .iter()
+            .filter(|b| is_prefix(&b.guest, &source))
+            .max_by_key(|b| b.guest.len());
+        if covering.is_some_and(|b| b.read_only) {
+            binding.read_only = true;
+        }
+    }
     let targets: Vec<(Vec<u8>, Vec<u8>, bool)> = config
         .bindings
         .iter()
