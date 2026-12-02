@@ -66,6 +66,9 @@ pub struct TraceeInfo {
     pub vfork_parent: Option<i32>,
     /// The view this process lives in; `None` for the root view.
     pub view: Option<Arc<View>>,
+    /// On a fork snapshot, the boot clock's tick of the fork, which the child's start time in
+    /// `/proc` matches: what attributes the snapshot to a child whose parent exited first.
+    pub forked_at: Option<u64>,
     /// Set when the process cleared its dumpable flag with `prctl`, which the
     /// supervisor answers without doing; an exec resets it as the kernel
     /// resets the flag.
@@ -233,6 +236,7 @@ impl ProcTable {
         let tgid = self.tgid(tid);
         let mut info = self.info(tgid);
         info.vfork_parent = if vfork { Some(tgid) } else { None };
+        info.forked_at = boot_ticks();
         self.forks
             .lock()
             .unwrap()
@@ -398,9 +402,16 @@ impl ProcTable {
             {
                 orphans.pop_front();
             }
-            match orphans.pop_front() {
-                Some((_, s)) => s,
-                None => self.defaults.read().unwrap().clone(),
+            match orphan_for(&orphans, start_ticks(tgid)) {
+                Attribution::Snapshot(i) => orphans.remove(i).map(|(_, s)| s).unwrap_or_default(),
+                Attribution::None => self.defaults.read().unwrap().clone(),
+                Attribution::Ambiguous => {
+                    // Forks of different views a child could be any of: it gets none of them,
+                    // as another branch's view would let it reach what its own does not.
+                    drop(orphans);
+                    unsafe { libc::kill(tgid, libc::SIGKILL) };
+                    return;
+                }
             }
         };
         let pending = state.pending.is_some();
@@ -537,6 +548,82 @@ impl TryInsert for HashMap<i32, TraceeInfo> {
 ///
 /// # Arguments
 /// * `tid` - Thread id.
+/// Which orphaned fork snapshot a process whose parent exited first takes.
+#[derive(Debug, PartialEq)]
+enum Attribution {
+    /// The snapshot at this index of the orphan list.
+    Snapshot(usize),
+    /// None is left: the process takes the defaults.
+    None,
+    /// Snapshots of different views could each be its parent's.
+    Ambiguous,
+}
+
+/// Ticks of the boot clock the fork snapshot and the child's start time may differ by: the
+/// child starts within the fork, a tick boundary between the two moving it by one.
+const FORK_SLACK_TICKS: u64 = 2;
+
+/// Picks the orphan snapshot of the fork that made a process started at `start` (boot ticks):
+/// the snapshots of forks at that moment, the oldest of them where they all name one view.
+/// Without a start time to go by, the orphans are its candidates as a whole.
+fn orphan_for(orphans: &VecDeque<(Instant, TraceeInfo)>, start: Option<u64>) -> Attribution {
+    let candidates: Vec<usize> = orphans
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, s))| match (start, s.forked_at) {
+            (Some(start), Some(at)) => start.abs_diff(at) <= FORK_SLACK_TICKS,
+            _ => true,
+        })
+        .map(|(i, _)| i)
+        .collect();
+    let Some(&first) = candidates.first() else {
+        return if orphans.is_empty()
+            || orphans
+                .iter()
+                .all(|(_, s)| same_view(&s.view, &orphans[0].1.view))
+        {
+            orphans
+                .front()
+                .map_or(Attribution::None, |_| Attribution::Snapshot(0))
+        } else {
+            Attribution::Ambiguous
+        };
+    };
+    if candidates
+        .iter()
+        .all(|&i| same_view(&orphans[i].1.view, &orphans[first].1.view))
+    {
+        Attribution::Snapshot(first)
+    } else {
+        Attribution::Ambiguous
+    }
+}
+
+/// Whether two processes' views are one.
+fn same_view(a: &Option<Arc<View>>, b: &Option<Arc<View>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+/// The boot clock now, in the clock ticks `/proc/<pid>/stat` counts a start time in.
+fn boot_ticks() -> Option<u64> {
+    let mut ts: libc::timespec = unsafe { std::mem::zeroed() };
+    if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) } != 0 {
+        return None;
+    }
+    let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as u64;
+    Some(ts.tv_sec as u64 * hz + ts.tv_nsec as u64 * hz / 1_000_000_000)
+}
+
+/// The start time of process `pid`, in boot clock ticks.
+fn start_ticks(pid: i32) -> Option<u64> {
+    let s = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    s[s.rfind(')')? + 2..].split(' ').nth(19)?.parse().ok()
+}
+
 pub fn read_status(tid: i32) -> Option<(i32, i32)> {
     let s = std::fs::read_to_string(format!("/proc/{tid}/status")).ok()?;
     let (mut tgid, mut ppid) = (None, None);
@@ -590,6 +677,53 @@ mod tests {
         t.forget(me);
         let orphan = t.orphans.lock().unwrap().front().cloned();
         assert_eq!(orphan.and_then(|(_, s)| s.cwd), Some(b"/start".to_vec()));
+    }
+
+    /// An orphan takes the snapshot of the fork its start time matches, any of several of one
+    /// view, and none where forks of different views could each have made it.
+    #[test]
+    fn orphans_are_attributed_by_fork_time_and_never_across_views() {
+        let procs = Arc::new(ProcTable::new(true));
+        let cache = Arc::new(crate::fs::binding::DirCache::new());
+        let config = crate::config::Config::default();
+        let a = Some(Arc::new(View::new(&config, procs.clone(), cache.clone(), false)));
+        let b = Some(Arc::new(View::new(&config, procs, cache, false)));
+        let snap = |view: &Option<Arc<View>>, at: u64| {
+            (
+                Instant::now(),
+                TraceeInfo {
+                    view: view.clone(),
+                    forked_at: Some(at),
+                    ..Default::default()
+                },
+            )
+        };
+        let q: VecDeque<_> = [snap(&a, 100), snap(&b, 500)].into();
+        assert_eq!(
+            orphan_for(&q, Some(501)),
+            Attribution::Snapshot(1),
+            "the fork it started at"
+        );
+        assert_eq!(orphan_for(&q, Some(100)), Attribution::Snapshot(0));
+        let q: VecDeque<_> = [snap(&a, 100), snap(&b, 101)].into();
+        assert_eq!(
+            orphan_for(&q, Some(100)),
+            Attribution::Ambiguous,
+            "two views at one moment"
+        );
+        let q: VecDeque<_> = [snap(&a, 100), snap(&a, 101)].into();
+        assert_eq!(
+            orphan_for(&q, Some(101)),
+            Attribution::Snapshot(0),
+            "one view: the oldest"
+        );
+        assert_eq!(orphan_for(&VecDeque::new(), Some(5)), Attribution::None);
+        let q: VecDeque<_> = [snap(&a, 100), snap(&b, 900)].into();
+        assert_eq!(
+            orphan_for(&q, Some(5000)),
+            Attribution::Ambiguous,
+            "no fork at its start, and two views"
+        );
     }
 
     #[test]
