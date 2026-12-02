@@ -617,11 +617,13 @@ fn do_sockaddr(r: &Req, sockfd: i32, addr: u64, len: usize, connect: bool) -> Re
     let end = sa[2..].iter().position(|&b| b == 0).map(|p| p + 2).unwrap_or(len);
     let path = sa[2..end].to_vec();
     let resolved = r.translate(libc::AT_FDCWD, &path, connect)?;
-    if resolved.host == path {
-        return Ok(Outcome::Continue);
-    }
+    // A bind makes the socket's file: refused beneath a read-only binding, however the path
+    // is reached, the host's own included.
     if !connect {
         r.check_writable(&resolved)?;
+    }
+    if resolved.host == path {
+        return Ok(Outcome::Continue);
     }
     let host = resolved.parent_path()?.into_bytes();
     if host.len() >= 108 {

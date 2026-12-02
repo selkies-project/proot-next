@@ -2257,3 +2257,55 @@ fn a_nested_bind_of_a_read_only_source_stays_read_only() {
     );
     assert_eq!(std::fs::read_to_string(d.join("ro/f")).unwrap(), "kept");
 }
+
+/// A unix socket is not bound beneath a read-only binding, on either tier, whether the binding moves the
+/// path or names the host's own.
+#[test]
+fn a_unix_socket_is_not_bound_beneath_a_read_only_binding() {
+    let d = tmpdir("ro-bind-sock");
+    std::fs::create_dir(d.join("ro")).unwrap();
+    let script = r#"
+import socket, errno, sys
+for p in sys.argv[1:]:
+    s = socket.socket(socket.AF_UNIX)
+    try: s.bind(p); print('bound')
+    except OSError as e: print(errno.errorcode[e.errno])
+"#;
+    let same = d.join("ro");
+    for no_ptrace in [false, true] {
+        let bwrap = d.join("bwrap");
+        if !bwrap.exists() {
+            std::os::unix::fs::symlink(proot(), &bwrap).unwrap();
+        }
+        let mut c = Command::new(&bwrap);
+        if no_ptrace {
+            c.env("PROOT_NO_PTRACE", "1");
+        }
+        for p in ["/usr", "/etc"] {
+            c.args(["--ro-bind", p, p]);
+        }
+        for (to, link) in [("usr/bin", "/bin"), ("usr/lib", "/lib"), ("usr/lib64", "/lib64")] {
+            c.args(["--symlink", to, link]);
+        }
+        let o = c
+            .args(["--proc", "/proc", "--dev", "/dev"])
+            .arg("--ro-bind")
+            .args([same.as_os_str(), "/ro".as_ref()])
+            .arg("--ro-bind")
+            .args([same.as_os_str(), same.as_os_str()])
+            .args(["python3", "-c", script, "/ro/a", &format!("{}/b", same.display())])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(
+            stdout(&o),
+            "EROFS\nEROFS",
+            "no_ptrace={no_ptrace}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        assert!(
+            std::fs::read_dir(&same).unwrap().next().is_none(),
+            "no_ptrace={no_ptrace}: nothing made"
+        );
+    }
+}
