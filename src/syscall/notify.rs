@@ -582,9 +582,15 @@ fn do_open(r: &Req, dirfd: i32, path: &[u8], path_addr: u64, flags: i64, mode: i
         if flags & WRITE_INTENT != 0 {
             r.check_writable(&resolved)?;
         }
-        if resolved.host == path && is_fifo(&resolved) {
-            // Identity path: let the tracee block on the FIFO itself rather than us.
-            return Ok(Outcome::Continue);
+        if is_fifo(&resolved) && flags & libc::O_NONBLOCK as i64 == 0 {
+            // The tracee waits on the FIFO for the other end itself, never this worker: on its
+            // own path where that is the host's, else through an alias of the host's.
+            if resolved.host == path {
+                return Ok(Outcome::Continue);
+            }
+            if let Ok(outcome) = direct::open_fifo_in_tracee(r, path, path_addr, &resolved.host, !deref) {
+                return Ok(outcome);
+            }
         }
         let (dfd, c, nofollow) = resolved.at(!deref)?;
         let host_flags =
@@ -813,6 +819,17 @@ fn do_openat2(r: &Req) -> Result<Outcome> {
         r.valid()?;
         if flags & WRITE_INTENT != 0 {
             r.check_writable(&resolved)?;
+        }
+        // As `do_open`: the tracee, not this worker, waits on a FIFO for its other end. A lookup
+        // the caller restricted keeps its own path, which an alias would take outside it.
+        let resolve = u64::from_ne_bytes(how[16..24].try_into().unwrap());
+        if is_fifo(&resolved) && flags & libc::O_NONBLOCK as i64 == 0 && resolve == 0 && !stands_in {
+            if resolved.host == path {
+                return Ok(Outcome::Continue);
+            }
+            if let Ok(outcome) = direct::open_fifo_in_tracee(r, &path, r.arg(1), &resolved.host, !deref) {
+                return Ok(outcome);
+            }
         }
         let (dfd, c, nofollow) = resolved.at(!deref)?;
         let mut how = how;

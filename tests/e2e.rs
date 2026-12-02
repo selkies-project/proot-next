@@ -2188,3 +2188,28 @@ fn exec_of_a_fifo_is_refused_without_waiting_for_a_writer() {
         );
     }
 }
+
+/// A FIFO behind a binding is waited on by the tracee that opens it, not by the supervisor: with every
+/// notification worker's worth of readers waiting on FIFOs, another tracee's syscalls are still served.
+#[test]
+fn readers_waiting_on_bound_fifos_leave_the_supervisor_serving() {
+    let d = tmpdir("np-fifo-wait");
+    let bind = format!("{}:/pn-w", d.display());
+    let script = "for i in 1 2 3 4 5 6; do mkfifo /pn-w/f$i; (cat /pn-w/f$i > /dev/null &); done; \
+                  sleep 0.5; ls /pn-w | wc -l; for i in 1 2 3 4 5 6; do echo x > /pn-w/f$i; done; echo done";
+    let o = Command::new("timeout")
+        .arg("20")
+        .arg(proot())
+        .env("PROOT_NO_PTRACE", "1")
+        .args(["-r", "/", "-b", &bind, "/bin/sh", "-c", script])
+        .stdin(Stdio::null())
+        .output()
+        .expect("spawn proot");
+    let out = stdout(&o);
+    assert_eq!(
+        out.trim(),
+        "6\ndone",
+        "{out}\n{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+}

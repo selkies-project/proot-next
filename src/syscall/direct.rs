@@ -737,6 +737,30 @@ fn do_inotify_add_watch(r: &Req) -> Result<Outcome> {
     transient_rewrite(r, r.arg(1), &orig, &resolved.host, form)
 }
 
+/// Opens a FIFO in the tracee rather than in the supervisor: the tracee's path is rewritten to
+/// a transient alias of `host`, so the kernel opens it in the tracee, which waits there for the
+/// other end as it would without proot, and no worker serving every tracee waits with it.
+///
+/// # Arguments
+/// * `r` - The notification.
+/// * `path` - Path as the tracee passed it.
+/// * `path_addr` - Where that string lives in the tracee.
+/// * `host` - The FIFO's host path.
+/// * `nofollow` - Whether the open does not follow a final symlink, which an alias to the
+///   parent then keeps.
+pub fn open_fifo_in_tracee(
+    r: &Req,
+    path: &[u8],
+    path_addr: u64,
+    host: &[u8],
+    nofollow: bool,
+) -> Result<Outcome> {
+    let mut orig = path.to_vec();
+    orig.push(0);
+    let form = if nofollow { Form::Dir } else { Form::File };
+    transient_rewrite(r, path_addr, &orig, host, form)
+}
+
 /// An `O_PATH` open without ptrace.
 ///
 /// Such descriptors cannot be injected, so directories and readable files
