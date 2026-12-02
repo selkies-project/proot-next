@@ -96,10 +96,102 @@ pub fn strerror(e: Errno) -> String {
     std::io::Error::from_raw_os_error(e).to_string()
 }
 
+/// Whether `dir` is a directory itself, not a link to one, that this user
+/// owns and may write to and no one else may.
+pub fn is_private_dir(dir: &std::path::Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let uid = unsafe { libc::getuid() };
+    std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir() && m.uid() == uid && m.mode() & 0o222 == 0o200)
+}
+
+/// Creates `dir` with mode `0700`, or takes the one of that name already
+/// there when it is this user's alone ([`is_private_dir`]).
+///
+/// The names these directories take are predictable, and a shared
+/// temporary directory lets anyone take a name first: a directory of
+/// another user, or a link, is refused rather than written into. So is one
+/// whose parent anyone may write to without the sticky bit, where another
+/// user could rename it away.
+///
+/// # Errors
+/// The `mkdir` error, or `PermissionDenied` for a directory that is not
+/// this user's alone.
+pub fn make_private_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    let parent_shared = dir
+        .parent()
+        .and_then(|p| std::fs::metadata(p).ok())
+        .is_some_and(|m| m.mode() & 0o002 != 0 && m.mode() & 0o1000 == 0);
+    if parent_shared || !is_private_dir(dir) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("{} is not a directory of this user's alone", dir.display()),
+        ));
+    }
+    Ok(())
+}
+
 /// Logs to stderr when `verbose` is at least `level`.
 #[macro_export]
 macro_rules! note {
     ($ctx:expr, $level:expr, $($arg:tt)*) => {
         if $ctx.config.verbose >= $level { eprintln!("proot: {}", format!($($arg)*)); }
     };
+}
+
+#[cfg(test)]
+mod private_dir_tests {
+    use super::{is_private_dir, make_private_dir};
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("pn-private-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir(&d).unwrap();
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).unwrap();
+        d
+    }
+
+    #[test]
+    fn a_new_directory_is_made_private_and_taken_again() {
+        let top = scratch("new");
+        let d = top.join("dir");
+        make_private_dir(&d).unwrap();
+        assert_eq!(std::fs::metadata(&d).unwrap().permissions().mode() & 0o777, 0o700);
+        make_private_dir(&d).unwrap();
+        assert!(is_private_dir(&d));
+        std::fs::remove_dir_all(top).unwrap();
+    }
+
+    #[test]
+    fn a_link_or_a_shared_directory_of_that_name_is_refused() {
+        let top = scratch("taken");
+        let elsewhere = top.join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::fs::set_permissions(&elsewhere, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let link = top.join("link");
+        symlink(&elsewhere, &link).unwrap();
+        assert!(make_private_dir(&link).is_err());
+        let shared = top.join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(make_private_dir(&shared).is_err());
+        std::fs::remove_dir_all(top).unwrap();
+    }
+
+    #[test]
+    fn a_parent_anyone_may_rename_in_is_refused_and_a_sticky_one_taken() {
+        let top = scratch("parent");
+        std::fs::set_permissions(&top, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(make_private_dir(&top.join("a")).is_err());
+        std::fs::set_permissions(&top, std::fs::Permissions::from_mode(0o1777)).unwrap();
+        make_private_dir(&top.join("b")).unwrap();
+        std::fs::set_permissions(&top, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::remove_dir_all(top).unwrap();
+    }
 }

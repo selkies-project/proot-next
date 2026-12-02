@@ -603,11 +603,13 @@ fn loader_alias(host_interp: &[u8], name: &[u8]) -> Option<Vec<u8>> {
     match std::fs::read_link(&link) {
         Ok(target) if target.as_os_str().as_bytes() == host_interp => {}
         Ok(_) => {
+            crate::sys::make_private_dir(&alias_dir()).ok()?;
             let _ = std::fs::remove_file(&link);
             std::fs::create_dir_all(&dir).ok()?;
             std::os::unix::fs::symlink(std::ffi::OsStr::from_bytes(host_interp), &link).ok()?;
         }
         Err(_) => {
+            crate::sys::make_private_dir(&alias_dir()).ok()?;
             std::fs::create_dir_all(&dir).ok()?;
             if let Err(e) = std::os::unix::fs::symlink(std::ffi::OsStr::from_bytes(host_interp), &link)
                 && e.kind() != std::io::ErrorKind::AlreadyExists
@@ -653,8 +655,9 @@ static ALIAS_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock:
 
 /// Directory holding the loader aliases, private to this supervisor.
 ///
-/// Created under `$XDG_RUNTIME_DIR` or the temp dir, named by our pid, and
-/// removed by the launcher when the supervisor exits.  Without ptrace the
+/// Created under `$XDG_RUNTIME_DIR` or the temp dir, named by our pid, as a
+/// directory of this user's alone (see [`crate::sys::make_private_dir`]),
+/// and removed by the launcher when the supervisor exits.  Without ptrace the
 /// same directory holds the exec shim and is every tracee's kernel cwd, see
 /// [`shim`].
 pub fn alias_dir() -> std::path::PathBuf {

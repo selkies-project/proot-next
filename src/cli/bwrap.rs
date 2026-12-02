@@ -507,25 +507,38 @@ pub fn map_op(
 
 /// Creates the private root for this launch.
 ///
-/// Lives under `$XDG_RUNTIME_DIR` when writable, else under a `0700`
-/// per-user directory in the temporary directory.
+/// Lives under `$XDG_RUNTIME_DIR` when it is this user's alone, else under
+/// a `0700` per-user directory in the temporary directory or, where that
+/// name is taken or the temporary directory is shared without the sticky
+/// bit, in `~/.cache`.
 ///
 /// # Errors
 /// [`CliError::Usage`] when no suitable directory can be created.
 fn make_root() -> Result<PathBuf, CliError> {
-    let mut base = match std::env::var_os("XDG_RUNTIME_DIR") {
-        Some(d)
-            if Path::new(&d).is_dir()
-                && fs::metadata(&d)
-                    .map(|m| m.permissions().mode() & 0o200 != 0)
-                    .unwrap_or(false) =>
-        {
-            PathBuf::from(d)
-        }
+    let mut base = match std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from) {
+        Some(d) if d.is_absolute() && crate::sys::is_private_dir(&d) => d,
         _ => {
-            let d = std::env::temp_dir().join(format!("proot-next-{}", unsafe { libc::getuid() }));
-            let _ = fs::DirBuilder::new().mode(0o700).create(&d);
-            d
+            let name = format!("proot-next-{}", unsafe { libc::getuid() });
+            let mut candidates = vec![std::env::temp_dir().join(&name)];
+            if let Some(home) = std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|h| h.is_absolute())
+            {
+                candidates.push(home.join(".cache").join(&name));
+            }
+            let mut refused = Vec::new();
+            let found = candidates
+                .into_iter()
+                .find(|d| match crate::sys::make_private_dir(d) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        refused.push(e.to_string());
+                        false
+                    }
+                });
+            found.ok_or_else(|| {
+                CliError::Usage(format!("bwrap: {}; set XDG_RUNTIME_DIR", refused.join("; ")))
+            })?
         }
     };
     base.push("bwrap");

@@ -104,7 +104,7 @@ pub fn install() -> std::result::Result<PathBuf, String> {
 /// * `dir` - Directory to install into, created if needed.
 fn install_in(dir: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    std::fs::create_dir_all(dir)?;
+    crate::sys::make_private_dir(dir)?;
     let runs = |name: &str, bytes: &[u8]| -> std::io::Result<std::process::Output> {
         let path = dir.join(name);
         std::fs::write(&path, bytes)?;
