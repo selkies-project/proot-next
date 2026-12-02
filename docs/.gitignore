@@ -5,5 +5,3 @@
 *.tsbuildinfo
 next-env.d.ts
 .env*.local
-# resolved fresh on every install; the one transitive pin lives in package.json overrides
-package-lock.json

@@ -42,10 +42,11 @@ jobs:
           NEXT_PUBLIC_BASE_PATH: ${{ steps.pages.outputs.base_path }}
           NEXT_PUBLIC_GITHUB_USER: ${{ github.repository_owner }}
           NEXT_PUBLIC_GITHUB_REPO: ${{ github.event.repository.name }}
-        # No lockfile is kept; the one transitive pin the build needs is an
-        # override in package.json.
+        # From the committed lockfile and without install scripts, so the pages
+        # published are built from the dependencies the repository names, not
+        # from whatever a registry resolves on the day.
         run: |
-          npm install --no-audit --no-fund
+          npm ci --ignore-scripts --no-audit --no-fund
           npm run build
 
       - name: Build the code reference
