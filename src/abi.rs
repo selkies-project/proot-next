@@ -207,6 +207,7 @@ pub fn aarch64_to_x86_64(nr: i64) -> Option<i64> {
         439 => FACCESSAT2,
         452 => FCHMODAT2,
         55 => FCHOWN,
+        52 => FCHMOD,
         91 => CAPSET,
         143 => SETREGID,
         144 => SETGID,
@@ -349,6 +350,7 @@ pub fn i386_to_x86_64(nr: i64) -> Option<(i64, Variant)> {
         80 => (GETGROUPS, Id16),
         81 => (SETGROUPS, Same),
         95 => (FCHOWN, Same),
+        94 => (FCHMOD, Same),
         138 => (SETFSUID, Same),
         139 => (SETFSGID, Same),
         164 => (SETRESUID, Same),
@@ -466,6 +468,7 @@ pub fn arm_to_x86_64(nr: i64) -> Option<(i64, Variant)> {
         80 => (GETGROUPS, Id16),
         81 => (SETGROUPS, Same),
         95 => (FCHOWN, Same),
+        94 => (FCHMOD, Same),
         138 => (SETFSUID, Same),
         139 => (SETFSGID, Same),
         164 => (SETRESUID, Same),
@@ -705,6 +708,15 @@ mod tests {
         );
         assert_eq!(Abi::Aarch64.to_canonical(221), Some((EXECVE, Variant::Same)));
         assert_eq!(Abi::Arm.to_canonical(5), Some((OPEN, Variant::Same)));
+    }
+
+    /// `fchmod` on an open descriptor is filtered on every ABI, so a read-only binding's check
+    /// reaches the compat forms too rather than the kernel taking them unfiltered.
+    #[test]
+    fn fchmod_is_filtered_on_every_abi() {
+        assert_eq!(Abi::I386.numbers_for(&[FCHMOD]), vec![94]);
+        assert_eq!(Abi::Arm.numbers_for(&[FCHMOD]), vec![94]);
+        assert_eq!(Abi::Aarch64.numbers_for(&[FCHMOD]), vec![52]);
     }
 
     #[test]
