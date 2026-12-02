@@ -69,6 +69,8 @@ pub struct TraceeInfo {
     /// On a fork snapshot, the boot clock's tick of the fork, which the child's start time in
     /// `/proc` matches: what attributes the snapshot to a child whose parent exited first.
     pub forked_at: Option<u64>,
+    /// What the exec under way may load, checked at its ptrace exec stop.
+    pub exec_expect: ExecExpect,
     /// Set when the process cleared its dumpable flag with `prctl`, which the
     /// supervisor answers without doing; an exec resets it as the kernel
     /// resets the flag.
@@ -282,6 +284,23 @@ impl ProcTable {
             t.exe_host = Some(host);
             t.undumpable = false;
         });
+    }
+
+    /// Records what the exec thread `tid` makes may load (see `ExecPlan::identity` and `nothing`).
+    pub fn expect_exec(&self, tid: i32, identity: Option<(u64, u64)>, nothing: bool) {
+        let expect = match identity {
+            Some(id) => ExecExpect::Object(id),
+            None if nothing => ExecExpect::Nothing,
+            None => ExecExpect::Any,
+        };
+        self.update(tid, |t| t.exec_expect = expect);
+    }
+
+    /// What the exec of the process of `tid` could load, taken.
+    pub fn take_exec_expectation(&self, tid: i32) -> ExecExpect {
+        let mut found = ExecExpect::Any;
+        self.update(tid, |t| found = std::mem::take(&mut t.exec_expect));
+        found
     }
 
     /// Whether the process of thread `tid` still reads as dumpable.
@@ -548,6 +567,18 @@ impl TryInsert for HashMap<i32, TraceeInfo> {
 ///
 /// # Arguments
 /// * `tid` - Thread id.
+/// What an exec under way may load, as its plan found it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum ExecExpect {
+    /// Whatever the kernel loads (no plan, or a format only `binfmt_misc` runs).
+    #[default]
+    Any,
+    /// The object of this device and inode.
+    Object((u64, u64)),
+    /// Nothing: the view found no program.
+    Nothing,
+}
+
 /// Which orphaned fork snapshot a process whose parent exited first takes.
 #[derive(Debug, PartialEq)]
 enum Attribution {

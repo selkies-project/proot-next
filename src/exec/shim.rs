@@ -221,6 +221,11 @@ pub fn write_record(tgid: i32, plan: &ExecPlan, trapped: Option<&Trapped>) -> Re
     };
     let mut rec = Record::default();
     rec.text(b'v', b"2");
+    // Where the path the trampoline execs is the program the view resolved itself, not a copy
+    // staged for it.
+    if let Some((dev, ino)) = plan.identity.filter(|_| plan.exec_path == plan.host_prog) {
+        rec.text(b'i', format!("{dev}:{ino}").as_bytes());
+    }
     if let Some(t) = trapped {
         rec.text(b'm', t.mailbox.to_string().as_bytes());
         rec.text(b'x', &t.execfn);

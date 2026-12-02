@@ -105,7 +105,26 @@ pub fn run(ctx: &Arc<Ctx>, root: i32) -> i32 {
             }
             libc::PTRACE_EVENT_EXEC => {
                 // Threads other than the leader vanish on exec; the leader keeps
-                // the record set by the execve handler.
+                // the record set by the execve handler.  The new image has run
+                // nothing yet: one that is not the object the view resolved for
+                // the exec, a parent swapped since, is killed here.
+                let expected = ctx.procs.take_exec_expectation(pid);
+                if expected != crate::procs::ExecExpect::Any {
+                    let loaded = std::fs::metadata(format!("/proc/{pid}/exe"))
+                        .map(|m| {
+                            use std::os::unix::fs::MetadataExt;
+                            (m.dev(), m.ino())
+                        })
+                        .ok();
+                    if expected != crate::procs::ExecExpect::Object(loaded.unwrap_or_default()) {
+                        note!(
+                            ctx,
+                            1,
+                            "pid {pid}: exec loaded another program than the one resolved; killed"
+                        );
+                        unsafe { libc::kill(pid, libc::SIGKILL) };
+                    }
+                }
             }
             libc::PTRACE_EVENT_STOP => {
                 // A new child may report its first stop before the parent's

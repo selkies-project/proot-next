@@ -2363,3 +2363,89 @@ print(t(lambda: os.utime(fd, (1, 1))),
         );
     }
 }
+
+/// An exec whose program's parent is swapped for a link out of the view, between the view's walk and the
+/// kernel's, never runs the program the link leads to, on either tier: it runs the program the view
+/// resolved, or none.
+#[test]
+fn an_exec_never_runs_a_program_a_swapped_parent_leads_out_of_the_view_to() {
+    if guest_stub_forced() {
+        eprintln!("skipping: the forced guest stub runs no static program in a bwrap view");
+        return;
+    }
+    let d = tmpdir("exec-swap");
+    for (dir, mark) in [("in", "INNER"), ("out", "OUTSIDE")] {
+        std::fs::create_dir_all(d.join(dir).join("d")).unwrap();
+        let src = d.join(format!("{dir}.c"));
+        std::fs::write(
+            &src,
+            format!(
+                "#include <unistd.h>\nint main(void){{return write(1,\"{mark}\\n\",{})<0;}}\n",
+                mark.len() + 1
+            ),
+        )
+        .unwrap();
+        let built = Command::new("cc")
+            .args(["-static", "-O2", "-o"])
+            .arg(d.join(dir).join("d/prog"))
+            .arg(&src)
+            .status();
+        if !built.is_ok_and(|s| s.success()) {
+            eprintln!("skipping: no static C toolchain");
+            return;
+        }
+    }
+    let bwrap = d.join("bwrap");
+    std::os::unix::fs::symlink(proot(), &bwrap).unwrap();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let racer = {
+        let (d, stop) = (d.clone(), stop.clone());
+        std::thread::spawn(move || {
+            let (dir, real, out) = (d.join("in/d"), d.join("in/d.real"), d.join("out/d"));
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let _ = std::fs::rename(&dir, &real);
+                let _ = std::os::unix::fs::symlink(&out, &dir);
+                std::thread::yield_now();
+                let _ = std::fs::remove_file(&dir);
+                let _ = std::fs::rename(&real, &dir);
+                std::thread::yield_now();
+            }
+        })
+    };
+    let mut seen = String::new();
+    for no_ptrace in [false, true] {
+        let mut c = Command::new(&bwrap);
+        if no_ptrace {
+            c.env("PROOT_NO_PTRACE", "1");
+        }
+        for p in ["/usr", "/etc"] {
+            c.args(["--ro-bind", p, p]);
+        }
+        for (to, link) in [("usr/bin", "/bin"), ("usr/lib", "/lib"), ("usr/lib64", "/lib64")] {
+            c.args(["--symlink", to, link]);
+        }
+        let o = c
+            .args(["--proc", "/proc", "--dev", "/dev"])
+            .arg("--bind")
+            .args([d.join("in").as_os_str(), "/pn".as_ref()])
+            .args([
+                "/bin/sh",
+                "-c",
+                "i=0; while [ $i -lt 300 ]; do /pn/d/prog 2>/dev/null; i=$((i+1)); done",
+            ])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let out = stdout(&o);
+        eprintln!(
+            "no_ptrace={no_ptrace}: inner {} outside {}",
+            out.matches("INNER").count(),
+            out.matches("OUTSIDE").count()
+        );
+        seen.push_str(&out);
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    racer.join().unwrap();
+    assert!(!seen.contains("OUTSIDE"), "a program outside the view ran");
+    assert!(seen.contains("INNER"), "the program in the view still runs");
+}

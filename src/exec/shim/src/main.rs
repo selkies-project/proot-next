@@ -327,6 +327,82 @@ fn atoi(bytes: &[u8]) -> (u64, usize) {
     (n, i)
 }
 
+/// Whether descriptor `fd` is open on the object `identity` names (`None` names any): an
+/// errno (`ESTALE`) where it is another.
+fn is_object(fd: i32, identity: Option<(u64, u64)>) -> Result<(), i32> {
+    let Some((dev, ino)) = identity else {
+        return Ok(());
+    };
+    let mut st: libc::stat = unsafe { core::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut st) } != 0 {
+        return Err(unsafe { *libc::__errno_location() });
+    }
+    if st.st_dev as u64 == dev && st.st_ino as u64 == ino {
+        Ok(())
+    } else {
+        Err(libc::ESTALE)
+    }
+}
+
+/// Executes the program at `path` by its name in its directory, opened first, once the name
+/// there is seen to be the object `identity` names; returns the errno where it is not, or the
+/// exec fails.
+unsafe fn exec_checked(
+    path: &[u8],
+    argv: *const *const c_char,
+    env: *const *const c_char,
+    identity: Option<(u64, u64)>,
+) -> i32 {
+    const MAX: usize = 4096;
+    let Some(slash) = path.iter().rposition(|&b| b == b'/') else {
+        return libc::ENOENT;
+    };
+    if path.len() >= MAX || slash + 1 == path.len() {
+        return libc::ENAMETOOLONG;
+    }
+    let mut dir = [0u8; MAX];
+    let mut name = [0u8; MAX];
+    if slash == 0 {
+        dir[0] = b'/';
+    } else {
+        dir[..slash].copy_from_slice(&path[..slash]);
+    }
+    name[..path.len() - slash - 1].copy_from_slice(&path[slash + 1..]);
+    unsafe {
+        let dfd = libc::open(
+            dir.as_ptr() as *const c_char,
+            libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        );
+        if dfd < 0 {
+            return *libc::__errno_location();
+        }
+        let mut st: libc::stat = core::mem::zeroed();
+        if libc::fstatat(
+            dfd,
+            name.as_ptr() as *const c_char,
+            &mut st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        ) != 0
+        {
+            return *libc::__errno_location();
+        }
+        if let Some((dev, ino)) = identity
+            && (st.st_dev as u64 != dev || st.st_ino as u64 != ino)
+        {
+            return libc::ESTALE;
+        }
+        libc::syscall(
+            libc::SYS_execveat,
+            dfd,
+            name.as_ptr() as *const c_char,
+            argv,
+            env,
+            libc::AT_SYMLINK_NOFOLLOW,
+        );
+        *libc::__errno_location()
+    }
+}
+
 /// What the record asked for.
 struct Plan {
     /// `p`: the program to exec.
@@ -370,6 +446,8 @@ struct Plan {
     keep_argv0: bool,
     /// `w`: the program is 32-bit.
     narrow: bool,
+    /// `i`: the device and inode the program has to be, as the supervisor's view resolved it.
+    identity: Option<(u64, u64)>,
     /// More arguments or environment entries than fit.
     overflow: bool,
 }
@@ -520,6 +598,7 @@ extern "C" fn main(argc: i32, argv: *const *const c_char, envp: *const *const c_
             njson: 0,
             exit: None,
             mailbox: -1,
+            identity: None,
             execfn: core::ptr::null(),
             comm: core::ptr::null(),
             keep_argv0: false,
@@ -578,6 +657,12 @@ extern "C" fn main(argc: i32, argv: *const *const c_char, envp: *const *const c_
                 }
                 b'p' => plan.path = text,
                 b'm' => plan.mailbox = atoi(value).0 as i32,
+                b'i' => {
+                    let (dev, n) = atoi(value);
+                    if value.get(n) == Some(&b':') {
+                        plan.identity = Some((dev, atoi(&value[n + 1..]).0));
+                    }
+                }
                 b'x' => plan.execfn = text,
                 b'n' => plan.comm = text,
                 b'k' => plan.keep_argv0 = true,
@@ -772,8 +857,18 @@ extern "C" fn main(argc: i32, argv: *const *const c_char, envp: *const *const c_
             if fd < 0 {
                 return cannot(path, b"execute", -fd);
             }
+            if let Err(e) = is_object(fd, plan.identity) {
+                return cannot(path, b"execute", e);
+            }
             let f = loader::run(fd, plan.argc, out.cast_const(), env, envp, plan.execfn);
             return load_failed(path, f);
+        }
+        if plan.identity.is_some() {
+            // The object the supervisor's view resolved, and nothing a parent swapped since puts
+            // at that path: its directory is opened and the program checked in it, then executed
+            // by its name in that same directory, which the kernel names it by as a path exec does.
+            let e = exec_checked(path, out.cast_const(), env, plan.identity);
+            return cannot(path, b"execute", e);
         }
         libc::execve(plan.path, out.cast_const(), env);
         cannot(path, b"execute", *libc::__errno_location())

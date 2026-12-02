@@ -39,7 +39,7 @@ pub mod nested;
 pub mod shebang;
 pub mod shim;
 
-use crate::fs::translate::{detranslate_path, guest_dirfd_path, translate_path};
+use crate::fs::translate::{detranslate_path, guest_dirfd_path, translate};
 use crate::procs::PendingExec;
 use crate::state::{Ctx, View};
 use crate::sys::Result;
@@ -92,6 +92,15 @@ pub struct ExecPlan {
     /// exec, the inner command's for a nested launch, empty for a plan that
     /// only prints a message.  What the kernel reports as `AT_EXECFN`.
     pub user_path: Vec<u8>,
+    /// The device and inode of the object the requester's view reached for `exec_path`, where
+    /// the kernel walks that path again on the host to exec it: the exec is checked to load that
+    /// object (at the ptrace exec stop, or by the exec shim before it execs), so a parent swapped
+    /// between the two walks runs nothing.  `None` where the shim's loader opens the program
+    /// through the view.
+    pub identity: Option<(u64, u64)>,
+    /// The view found no program at the path: an exec the kernel then makes all the same, by a
+    /// path that leads elsewhere since, is not let run.
+    pub nothing: bool,
 }
 
 /// What the trampoline does inside the tracee before exec'ing the plan.
@@ -139,6 +148,8 @@ impl ExecPlan {
             understood: true,
             trampoline: Some(trampoline),
             user_path: Vec::new(),
+            identity: None,
+            nothing: false,
         }
     }
 }
@@ -233,7 +244,9 @@ pub fn plan_in(
     let tail = argv.len() - 1;
 
     // 1. Program path, then #! expansion.
-    let mut host_prog = translate_path(fs, pid, dirfd, user_path, deref_final)?;
+    let resolved = translate(fs, pid, dirfd, user_path, deref_final)?;
+    let mut prog_identity = resolved.identity().ok();
+    let mut host_prog = resolved.host;
     let mut argv0_user = user_path.to_vec();
     let mut kind = elf::classify_file(&host_prog);
     let mut depth = 0;
@@ -252,7 +265,9 @@ pub fn plan_in(
         new_argv.extend(argv.drain(1..));
         argv = new_argv;
         argv0_user = sb.interp.clone();
-        host_prog = translate_path(fs, pid, libc::AT_FDCWD, &sb.interp, true)?;
+        let resolved = translate(fs, pid, libc::AT_FDCWD, &sb.interp, true)?;
+        prog_identity = resolved.identity().ok();
+        host_prog = resolved.host;
         kind = elf::classify_file(&host_prog);
     }
 
@@ -271,6 +286,8 @@ pub fn plan_in(
     let mut changed = depth > 0 || argv_was_null;
     let native = matches!(&kind, Ok(FileKind::Elf64(info)) if info.machine == HOST_MACHINE);
     let loader = shim::loader_path().filter(|_| native && !fs.identity && !ctx.trap_mode());
+    let mut identity = None;
+    let mut nothing = false;
     let (exec_path, new_argv): (Vec<u8>, Vec<Vec<u8>>) = match kind {
         Ok(FileKind::Elf64(info)) | Ok(FileKind::Elf32(info)) => match (info.interp, loader) {
             (Some(_), Some(loader)) => {
@@ -287,7 +304,9 @@ pub fn plan_in(
                 (alias, v)
             }
             (Some(interp), None) if !fs.identity && !ctx.trap_mode() => {
-                let host_interp = translate_path(fs, pid, libc::AT_FDCWD, &interp, true)?;
+                let interp = translate(fs, pid, libc::AT_FDCWD, &interp, true)?;
+                identity = interp.identity().ok();
+                let host_interp = interp.host;
                 let mut v = vec![host_interp.clone()];
                 let argv0_supported = loader_supports_argv0(&host_interp);
                 if argv0_supported {
@@ -308,10 +327,21 @@ pub fn plan_in(
                 v[0] = exec_as.clone();
                 (exec_as, v)
             }
-            // Static, or identity translation where the interpreter resolves as is.
-            _ => (host_prog.clone(), argv),
+            // Static, or identity translation where the interpreter resolves as is: an ELF the
+            // kernel loads from the host path, checked to be the object the view resolved.
+            _ => {
+                identity = prog_identity;
+                (host_prog.clone(), argv)
+            }
         },
-        // Not something we understand (or unreadable): let the kernel decide.
+        // Not something we understand (or unreadable): let the kernel decide, held to what the
+        // view found: the program it resolved, if unreadable, or nothing at all.  A format only
+        // `binfmt_misc` runs is left unchecked, its handler being what the kernel loads.
+        Err(_) => {
+            identity = prog_identity;
+            nothing = prog_identity.is_none();
+            (host_prog.clone(), argv)
+        }
         _ => (host_prog.clone(), argv),
     };
     if exec_path != user_path {
@@ -327,6 +357,8 @@ pub fn plan_in(
         understood,
         trampoline: None,
         user_path: user_path.to_vec(),
+        identity,
+        nothing,
     })
 }
 
@@ -346,6 +378,8 @@ pub fn plan_in(
 /// the translated path is left for the kernel to judge.
 pub fn handle_execve(ctx: &Ctx, regs: &mut Regs) -> Result<()> {
     let pid = regs.pid() as u32;
+    // What an earlier exec that failed expected is not this one's.
+    ctx.procs.expect_exec(pid as i32, None, false);
     let abi = regs.abi();
     let is_at = matches!(abi.to_canonical(regs.sysnum()), Some((EXECVEAT, _)));
     let ptr_size = abi.ptr_size();
@@ -376,6 +410,11 @@ pub fn handle_execve(ctx: &Ctx, regs: &mut Regs) -> Result<()> {
     };
     let plan = plan(ctx, pid, dirfd, &user_path, argv, deref_final, env)?;
     ctx.set_exe(pid as i32, plan.guest_prog.clone(), plan.host_prog.clone());
+    // Checked at the exec stop where the kernel loads the plan's program itself; through the
+    // trampoline, which the kernel loads first, the trampoline checks it.
+    if plan.trampoline.is_none() {
+        ctx.procs.expect_exec(pid as i32, plan.identity, plan.nothing);
+    }
 
     // 3. Materialize path and argv in the tracee, unless nothing changed.
     if !is_at && !plan.changed {
