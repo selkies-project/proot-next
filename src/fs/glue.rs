@@ -176,11 +176,11 @@ mod tests {
     use super::*;
     use crate::config::Config;
 
-    fn scratch(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("proot-glue-{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&d);
-        fs::create_dir_all(&d).unwrap();
-        d
+    fn scratch(name: &str) -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .prefix(&format!("proot-glue-{name}-"))
+            .tempdir()
+            .unwrap()
     }
 
     fn bytes(p: &std::path::Path) -> Vec<u8> {
@@ -205,7 +205,8 @@ mod tests {
 
     #[test]
     fn creates_file_and_directory_mount_points_and_removes_them() {
-        let d = scratch("basic");
+        let tmp = scratch("basic");
+        let d = tmp.path().to_path_buf();
         let root = d.join("root");
         fs::create_dir_all(root.join("etc/vk")).unwrap();
         fs::write(d.join("icd.json"), b"{}").unwrap();
@@ -225,12 +226,12 @@ mod tests {
         assert!(!root.join("etc/vk/icd.json").exists());
         assert!(!root.join("opt").exists());
         assert!(root.join("etc/vk").is_dir());
-        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]
     fn leaves_existing_paths_symlinks_and_read_only_parents_alone() {
-        let d = scratch("guards");
+        let tmp = scratch("guards");
+        let d = tmp.path().to_path_buf();
         let root = d.join("root");
         let outside = d.join("outside");
         fs::create_dir_all(root.join("etc")).unwrap();
@@ -267,12 +268,12 @@ mod tests {
         assert_eq!(fs::read(root.join("etc/hosts")).unwrap(), b"real");
         remove(&made);
         assert!(!root.join("tmp").exists());
-        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]
     fn adopts_an_orphan_left_by_a_killed_supervisor() {
-        let d = scratch("orphan");
+        let tmp = scratch("orphan");
+        let d = tmp.path().to_path_buf();
         let root = d.join("root");
         fs::create_dir_all(root.join("etc")).unwrap();
         fs::write(d.join("f"), b"x").unwrap();
@@ -287,7 +288,6 @@ mod tests {
         let first = create(&fs_view);
         if first.is_empty() || !marked(&root.join("etc/new")) {
             eprintln!("skipping: no user extended attributes on {}", d.display());
-            let _ = fs::remove_dir_all(&d);
             return;
         }
         let second = create(&fs_view);
@@ -295,12 +295,12 @@ mod tests {
         remove(&second);
         assert!(!root.join("etc/new").exists());
         assert!(root.join("etc/shipped").exists());
-        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]
     fn keeps_a_placeholder_that_was_written_to() {
-        let d = scratch("written");
+        let tmp = scratch("written");
+        let d = tmp.path().to_path_buf();
         let p = d.join("file");
         fs::write(&p, b"data").unwrap();
         remove(&[Placeholder {
@@ -308,6 +308,5 @@ mod tests {
             dir: false,
         }]);
         assert!(p.exists());
-        let _ = fs::remove_dir_all(&d);
     }
 }

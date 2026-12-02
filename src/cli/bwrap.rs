@@ -700,7 +700,8 @@ mod tests {
     fn args_that_name_their_own_descriptor_end() {
         use std::io::Write;
         use std::os::fd::AsRawFd;
-        let path = std::env::temp_dir().join(format!("proot-args-self-{}", std::process::id()));
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("args");
         let mut f = std::fs::File::create(&path).unwrap();
         let fd = f.as_raw_fd();
         write!(f, "--args\0{fd}\0").unwrap();
@@ -736,7 +737,6 @@ mod tests {
         }
         let parsed = parse_ops(v(&["--args", &fd, "--", "/bin/true"]), &Reopens);
         drop(f);
-        let _ = std::fs::remove_file(&path);
         assert!(matches!(parsed, Err(CliError::Usage(m)) if m.contains("maximum number of arguments")));
     }
 
@@ -866,7 +866,8 @@ mod tests {
     #[test]
     fn links_are_followed_within_the_fresh_root() {
         use std::os::unix::fs::symlink;
-        let top = std::env::temp_dir().join(format!("bwrap-links-{}", std::process::id()));
+        let tmp = tempfile::tempdir().unwrap();
+        let top = tmp.path().to_path_buf();
         let root = top.join("root");
         fs::create_dir_all(root.join("usr/lib")).unwrap();
         fs::create_dir_all(top.join("outside")).unwrap();
@@ -885,7 +886,6 @@ mod tests {
         assert!(at("/loop/x").starts_with(&root));
         assert_eq!(entry_under_root(&root, b"/lib"), root.join("lib"));
         assert_eq!(entry_under_root(&root, b"/abs/lib"), root.join("usr/lib"));
-        fs::remove_dir_all(top).unwrap();
     }
 
     #[test]
