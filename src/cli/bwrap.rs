@@ -230,6 +230,9 @@ fn var(env: &[CString], name: &[u8]) -> Option<Vec<u8>> {
     })
 }
 
+/// The most arguments a command line takes, `--args` included, as bubblewrap's `MAX_ARGS`.
+const MAX_ARGS: usize = 9000;
+
 /// Splits the command line into operations and the command.
 ///
 /// `--args FD` is spliced in place as bubblewrap does, and `--perms` is
@@ -248,6 +251,9 @@ pub fn parse_ops(mut args: Vec<Vec<u8>>, host: &dyn Host) -> Result<(Vec<Op>, Ve
     let mut ops = Vec::new();
     let mut perms: Option<u32> = None;
     let mut i = 0;
+    // Arguments taken in all, spliced ones included, held to bubblewrap's own bound, which
+    // also ends an `--args` whose arguments name its own descriptor again.
+    let mut parsed = args.len();
     while i < args.len() {
         let arg = args[i].clone();
         if arg == b"--" {
@@ -268,6 +274,12 @@ pub fn parse_ops(mut args: Vec<Vec<u8>>, host: &dyn Host) -> Result<(Vec<Op>, Ve
                 .filter(|s| !s.is_empty())
                 .map(|s| s.to_vec())
                 .collect();
+            parsed += spliced.len();
+            if parsed > MAX_ARGS {
+                return Err(CliError::Usage(format!(
+                    "bwrap: Exceeded maximum number of arguments {MAX_ARGS}"
+                )));
+            }
             args.splice(i..i + 2, spliced);
             continue;
         }
@@ -667,6 +679,52 @@ mod tests {
 
     fn v(s: &[&str]) -> Vec<Vec<u8>> {
         s.iter().map(|x| x.as_bytes().to_vec()).collect()
+    }
+
+    /// An `--args` whose arguments name its own descriptor again ends at bubblewrap's bound,
+    /// rather than being read without end.
+    #[test]
+    fn args_that_name_their_own_descriptor_end() {
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+        let path = std::env::temp_dir().join(format!("proot-args-self-{}", std::process::id()));
+        let mut f = std::fs::File::create(&path).unwrap();
+        let fd = f.as_raw_fd();
+        write!(f, "--args\0{fd}\0").unwrap();
+        let fd = fd.to_string();
+        // Reads a descriptor from its start each time, as a nested launch's tracee does
+        // through `/proc/<pid>/fd`.
+        struct Reopens;
+        impl crate::cli::host::Host for Reopens {
+            fn exists(&self, path: &[u8]) -> bool {
+                Local.exists(path)
+            }
+            fn is_dir(&self, path: &[u8]) -> bool {
+                Local.is_dir(path)
+            }
+            fn host_path(&self, path: &[u8]) -> Vec<u8> {
+                Local.host_path(path)
+            }
+            fn cwd(&self) -> Vec<u8> {
+                Local.cwd()
+            }
+            fn var(&self, name: &[u8]) -> Option<Vec<u8>> {
+                Local.var(name)
+            }
+            fn vars(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
+                Local.vars()
+            }
+            fn read_fd(&self, fd: i32) -> std::io::Result<Vec<u8>> {
+                std::fs::read(format!("/proc/self/fd/{fd}"))
+            }
+            fn fd_path(&self, fd: i32) -> std::io::Result<Vec<u8>> {
+                Local.fd_path(fd)
+            }
+        }
+        let parsed = parse_ops(v(&["--args", &fd, "--", "/bin/true"]), &Reopens);
+        drop(f);
+        let _ = std::fs::remove_file(&path);
+        assert!(matches!(parsed, Err(CliError::Usage(m)) if m.contains("maximum number of arguments")));
     }
 
     #[test]

@@ -166,7 +166,7 @@ impl Host for Tracee<'_> {
         if fd < 0 {
             return Err(std::io::Error::from_raw_os_error(libc::EBADF));
         }
-        std::fs::read(format!("/proc/{}/fd/{fd}", self.pid))
+        read_bounded(format!("/proc/{}/fd/{fd}", self.pid))
     }
 
     fn fd_path(&self, fd: i32) -> std::io::Result<Vec<u8>> {
@@ -176,6 +176,57 @@ impl Host for Tracee<'_> {
             return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR));
         }
         Ok(link)
+    }
+}
+
+/// The most a descriptor a nested command line names is read for (`--args`, `--file`, the
+/// seccomp programs), and how long a read may wait for more.
+const FD_READ_MAX: usize = 16 << 20;
+const FD_READ_STALL: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Reads what `path`, a requester's descriptor, holds to its end: without blocking on the open,
+/// waiting at most `FD_READ_STALL` for each further byte, and at most `FD_READ_MAX` in all. The
+/// parse runs on the worker that serves every tracee, which a pipe whose writer never writes or
+/// never closes, or one that never ends, would otherwise hold.
+fn read_bounded(path: String) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    let mut data = Vec::new();
+    let mut chunk = [0u8; 65536];
+    loop {
+        match file.read(&mut chunk) {
+            Ok(0) => return Ok(data),
+            Ok(n) => {
+                if data.len() + n > FD_READ_MAX {
+                    return Err(std::io::Error::from_raw_os_error(libc::E2BIG));
+                }
+                data.extend_from_slice(&chunk[..n]);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                let mut pfd = libc::pollfd {
+                    fd: file.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let ms = FD_READ_STALL.as_millis() as i32;
+                match unsafe { libc::poll(&mut pfd, 1, ms) } {
+                    0 => return Err(std::io::Error::from_raw_os_error(libc::ETIMEDOUT)),
+                    n if n < 0
+                        && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted =>
+                    {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    _ => {}
+                }
+            }
+            Err(e) => return Err(e),
+        }
     }
 }
 
