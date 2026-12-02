@@ -2127,3 +2127,38 @@ fn guest_stub_gates_pass_wines_filter() {
         String::from_utf8_lossy(&o.stderr)
     );
 }
+
+/// A program whose loadable segment is larger in the file than in memory is refused by the exec shim, as the
+/// kernel refuses it, rather than mapped past the reservation its memory size makes.
+#[test]
+fn no_ptrace_refuses_a_segment_larger_in_the_file_than_in_memory() {
+    let d = tmpdir("np-filesz");
+    let mut elf = std::fs::read("/bin/true").unwrap();
+    let u64_at = |b: &[u8], at: usize| u64::from_le_bytes(b[at..at + 8].try_into().unwrap());
+    let phoff = u64_at(&elf, 32) as usize;
+    let phnum = u16::from_le_bytes(elf[56..58].try_into().unwrap()) as usize;
+    let load = (0..phnum)
+        .map(|i| phoff + i * 56)
+        .find(|&p| u32::from_le_bytes(elf[p..p + 4].try_into().unwrap()) == 1)
+        .unwrap();
+    let memsz = u64_at(&elf, load + 40);
+    elf[load + 32..load + 40].copy_from_slice(&(memsz + 0x10000).to_le_bytes());
+    std::fs::write(d.join("bad"), &elf).unwrap();
+    chmod_x(&d.join("bad"));
+    let bind = format!("{}:/pn-f", d.display());
+    let o = run_no_ptrace(&[
+        "-r",
+        "/",
+        "-b",
+        &bind,
+        "/bin/sh",
+        "-c",
+        "/pn-f/bad; echo status $?",
+    ]);
+    let out = stdout(&o);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        out.contains("status ") && !out.contains("status 0"),
+        "{out}\n{err}"
+    );
+}
