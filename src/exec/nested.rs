@@ -115,13 +115,16 @@ pub enum EnvSource {
 }
 
 /// The requesting tracee, as the command-line parsers see it.
+/// A host path the requester's view gave, with the device and inode of the object it reached.
+type Source = (Vec<u8>, (u64, u64));
+
 struct Tracee<'a> {
     view: &'a View,
     pid: u32,
     env: Vec<(Vec<u8>, Vec<u8>)>,
     /// Each host path [`Host::host_path`] gave, with the identity of the object the requester's
     /// view reached for it: a nested binding is checked to hold that object (`check_sources`).
-    sources: std::cell::RefCell<Vec<(Vec<u8>, (u64, u64))>>,
+    sources: std::cell::RefCell<Vec<Source>>,
 }
 
 impl Host for Tracee<'_> {

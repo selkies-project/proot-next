@@ -563,10 +563,6 @@ impl TryInsert for HashMap<i32, TraceeInfo> {
     }
 }
 
-/// `(Tgid, PPid)` of a thread from `/proc/<tid>/status`.
-///
-/// # Arguments
-/// * `tid` - Thread id.
 /// What an exec under way may load, as its plan found it.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum ExecExpect {
@@ -655,6 +651,10 @@ fn start_ticks(pid: i32) -> Option<u64> {
     s[s.rfind(')')? + 2..].split(' ').nth(19)?.parse().ok()
 }
 
+/// `(Tgid, PPid)` of a thread from `/proc/<tid>/status`.
+///
+/// # Arguments
+/// * `tid` - Thread id.
 pub fn read_status(tid: i32) -> Option<(i32, i32)> {
     let s = std::fs::read_to_string(format!("/proc/{tid}/status")).ok()?;
     let (mut tgid, mut ppid) = (None, None);
