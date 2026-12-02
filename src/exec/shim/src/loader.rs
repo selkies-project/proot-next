@@ -349,7 +349,10 @@ fn headers(fd: i32) -> Result<Headers, Failure> {
         // A segment is mapped over the reservation its memory size makes, so one that is larger in the file
         // would map past it, over whatever lies beyond; the kernel refuses such an image as well.
         if p.kind == PT_LOAD && p.filesz > p.memsz {
-            return Err(fail(libc::ENOEXEC, b"a segment larger in the file than in memory"));
+            return Err(fail(
+                libc::ENOEXEC,
+                b"a segment larger in the file than in memory",
+            ));
         }
     }
     Ok(Headers {
