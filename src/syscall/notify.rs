@@ -181,6 +181,9 @@ impl<'a> Req<'a> {
 
     /// [`Req::check_writable`] for the object the tracee's descriptor `fd` is open on.
     pub fn check_fd_writable(&self, fd: i32) -> Result<()> {
+        if fd == libc::AT_FDCWD {
+            return self.check_link_writable(format!("/proc/{}/cwd", self.pid).as_bytes());
+        }
         self.check_link_writable(format!("/proc/{}/fd/{fd}", self.pid).as_bytes())
     }
 
@@ -1483,6 +1486,8 @@ fn do_chmod(r: &Req, dirfd: i32, path: &[u8], mode: i64, flags: i64) -> Result<O
 /// `chown`/`lchown`/`fchownat`.
 fn do_chown(r: &Req, dirfd: i32, path: &[u8], uid: i64, gid: i64, flags: i64) -> Result<Outcome> {
     if targets_fd(path, flags) {
+        // On the descriptor's object, held to a read-only binding as its path would be.
+        r.check_fd_writable(dirfd)?;
         return Ok(Outcome::Continue);
     }
     let resolved = r.translate(dirfd, path, follow(flags))?;
@@ -1580,12 +1585,16 @@ fn do_utimes(r: &Req, dirfd: i32, path_idx: usize, times_idx: usize) -> Result<O
 
 /// `utimensat`.  A NULL path targets the descriptor itself and is passed through.
 fn do_utimensat(r: &Req) -> Result<Outcome> {
+    // `futimens` and an empty path act on the descriptor's object, held to a read-only binding
+    // as its path would be.
     if r.arg(1) == 0 {
+        r.check_fd_writable(r.dirfd(0))?;
         return Ok(Outcome::Continue);
     }
     let flags = r.arg_i64(3);
     let path = r.path(1)?;
     if targets_fd(&path, flags) {
+        r.check_fd_writable(r.dirfd(0))?;
         return Ok(Outcome::Continue);
     }
     let times = timespecs_from_tracee(r, r.arg(2))?;

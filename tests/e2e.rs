@@ -2313,3 +2313,53 @@ for p in sys.argv[1:]:
         );
     }
 }
+
+/// `futimens`, and `utimensat` and `fchownat` with an empty path, on a descriptor of a file under a
+/// read-only binding are refused as the same calls on its path are.
+#[test]
+fn descriptor_forms_of_chown_and_utimensat_hold_to_a_read_only_binding() {
+    let d = tmpdir("ro-fd-forms");
+    std::fs::create_dir(d.join("ro")).unwrap();
+    std::fs::write(d.join("ro/f"), "kept").unwrap();
+    let script = r#"
+import ctypes, errno, os
+libc = ctypes.CDLL(None, use_errno=True)
+def t(f):
+    try: f(); return 'ok'
+    except OSError as e: return errno.errorcode[e.errno]
+def c(rc):
+    if rc != 0: raise OSError(ctypes.get_errno(), '')
+fd = os.open('/ro/f', os.O_RDONLY)
+print(t(lambda: os.utime(fd, (1, 1))),
+      t(lambda: c(libc.utimensat(fd, b'', None, 0x1000))),
+      t(lambda: c(libc.fchownat(fd, b'', os.getuid(), os.getgid(), 0x1000))))
+"#;
+    let bwrap = d.join("bwrap");
+    std::os::unix::fs::symlink(proot(), &bwrap).unwrap();
+    for no_ptrace in [false, true] {
+        let mut c = Command::new(&bwrap);
+        if no_ptrace {
+            c.env("PROOT_NO_PTRACE", "1");
+        }
+        for p in ["/usr", "/etc"] {
+            c.args(["--ro-bind", p, p]);
+        }
+        for (to, link) in [("usr/bin", "/bin"), ("usr/lib", "/lib"), ("usr/lib64", "/lib64")] {
+            c.args(["--symlink", to, link]);
+        }
+        let o = c
+            .args(["--proc", "/proc", "--dev", "/dev"])
+            .arg("--ro-bind")
+            .args([d.join("ro").as_os_str(), "/ro".as_ref()])
+            .args(["python3", "-c", script])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(
+            stdout(&o),
+            "EROFS EROFS EROFS",
+            "no_ptrace={no_ptrace}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+    }
+}
