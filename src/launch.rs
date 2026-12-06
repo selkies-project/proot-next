@@ -412,7 +412,7 @@ pub fn run(config: Config) -> Result<i32, String> {
     // PROOT_BWRAP_KEEP=1 leaves the materialized root behind for inspection.
     let keep = std::env::var_os("PROOT_BWRAP_KEEP").is_some();
     ctx.root.remove_placeholders();
-    let _ = std::fs::remove_dir_all(crate::exec::alias_dir());
+    crate::exec::remove_alias_dir();
     if no_ptrace {
         direct::remove_staging();
     }

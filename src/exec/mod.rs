@@ -50,6 +50,7 @@ use elf::FileKind;
 use nested::EnvSource;
 use std::collections::HashMap;
 use std::os::unix::ffi::OsStrExt;
+use std::path::Component;
 use std::sync::{Arc, Mutex};
 
 /// Upper bound on argv entries read from the tracee.
@@ -595,21 +596,26 @@ fn push_argv(
 /// * `name` - Name to give the alias, or a path whose last component is taken.
 ///
 /// # Returns
-/// The alias path, or `None` when the directory or link cannot be created.
+/// The alias path, or `None` when the directory or link cannot be created or
+/// the directory's path is not absolute and free of `..`.
 fn loader_alias(host_interp: &[u8], name: &[u8]) -> Option<Vec<u8>> {
     let name = name.rsplit(|&b| b == b'/').next().filter(|n| !n.is_empty())?;
     let dir = alias_subdir(host_interp);
+    if !(dir.is_absolute() && !dir.components().any(|c| c == Component::ParentDir)) {
+        return None;
+    }
+    let aliases = dir.parent()?;
     let link = dir.join(std::ffi::OsStr::from_bytes(name));
     match std::fs::read_link(&link) {
         Ok(target) if target.as_os_str().as_bytes() == host_interp => {}
         Ok(_) => {
-            crate::sys::make_private_dir(&alias_dir()).ok()?;
+            crate::sys::make_private_dir(aliases).ok()?;
             let _ = std::fs::remove_file(&link);
             std::fs::create_dir_all(&dir).ok()?;
             std::os::unix::fs::symlink(std::ffi::OsStr::from_bytes(host_interp), &link).ok()?;
         }
         Err(_) => {
-            crate::sys::make_private_dir(&alias_dir()).ok()?;
+            crate::sys::make_private_dir(aliases).ok()?;
             std::fs::create_dir_all(&dir).ok()?;
             if let Err(e) = std::os::unix::fs::symlink(std::ffi::OsStr::from_bytes(host_interp), &link)
                 && e.kind() != std::io::ErrorKind::AlreadyExists
@@ -670,6 +676,16 @@ pub fn alias_dir() -> std::path::PathBuf {
             base.join(format!("proot-next-{}", std::process::id()))
         })
         .clone()
+}
+
+/// Removes the alias directory, when its path is absolute and free of `..` as
+/// [`loader_alias`] requires of it.
+pub fn remove_alias_dir() {
+    let dir = alias_dir();
+    if !(dir.is_absolute() && !dir.components().any(|c| c == Component::ParentDir)) {
+        return;
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Fixes the alias directory before anything used it (the shim installer).
