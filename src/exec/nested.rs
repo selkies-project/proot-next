@@ -673,8 +673,11 @@ mod tests {
     /// walk and the nested view's is found, and one left alone is not.
     #[test]
     fn a_source_swapped_after_the_requesters_walk_is_found() {
-        let t = std::env::temp_dir().join(format!("proot-nested-swap-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&t);
+        let tmp = tempfile::Builder::new()
+            .prefix("proot-nested-swap-")
+            .tempdir()
+            .unwrap();
+        let t = tmp.path().to_path_buf();
         for d in ["inside", "outside"] {
             std::fs::create_dir_all(t.join(d)).unwrap();
         }
@@ -709,7 +712,6 @@ mod tests {
         };
         assert_eq!(walk(false), None, "an unchanged source binds");
         assert!(walk(true).is_some(), "a swapped source is refused");
-        let _ = std::fs::remove_dir_all(&t);
     }
 
     #[test]

@@ -74,11 +74,12 @@ fn stdout(o: &Output) -> String {
     String::from_utf8_lossy(&o.stdout).trim().to_string()
 }
 
-fn tmpdir(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("proot-e2e-{}-{}", name, std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    d
+/// A fresh scratch directory named after `name`, removed when the returned guard drops.
+fn tmpdir(name: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("proot-e2e-{name}-"))
+        .tempdir()
+        .unwrap()
 }
 
 fn probe(name: &str) -> Option<PathBuf> {
@@ -127,7 +128,8 @@ fn tracer_is_hidden_from_proc_status() {
 /// has no fallback for `ENOSYS`. Where a caller has one, `ENOSYS` still sends it there.
 #[test]
 fn a_restricted_openat2_opens_a_directory_by_path_alone() {
-    let d = tmpdir("openat2-path");
+    let tmp = tmpdir("openat2-path");
+    let d = tmp.path().to_path_buf();
     std::fs::create_dir_all(d.join("in/sub")).unwrap();
     std::fs::write(d.join("in/sub/f"), "hi").unwrap();
     let script = r#"
@@ -153,7 +155,6 @@ print(openat2(b'sub/f', os.O_PATH, BENEATH), openat2(b'sub', os.O_PATH | os.O_DI
         "{}",
         String::from_utf8_lossy(&o.stderr)
     );
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
@@ -172,7 +173,8 @@ fn proc_fd_links_reopen_the_object() {
 /// CUDA's driver needs to name its socket (`tests/probes/procns.c`).
 #[test]
 fn proc_ns_links_stat_as_their_namespace() {
-    let d = tmpdir("procns");
+    let tmp = tmpdir("procns");
+    let d = tmp.path().to_path_buf();
     let bin = d.join("procns");
     let cc = Command::new("cc")
         .args(["-O1", "-o"])
@@ -211,9 +213,11 @@ fn opath_opens_resolve_inside_the_guest() {
 /// pinned descriptor, which the flag must not refuse.
 #[test]
 fn mount_points_open_with_o_nofollow() {
-    let d = tmpdir("mp-nofollow");
+    let tmp = tmpdir("mp-nofollow");
+    let d = tmp.path().to_path_buf();
     std::fs::write(d.join("file"), "data").unwrap();
-    let f = tmpdir("mp-nofollow-file").join("bound");
+    let leaf = tmpdir("mp-nofollow-file");
+    let f = leaf.path().join("bound");
     std::fs::write(&f, "leaf").unwrap();
     let script = "import os\n\
                   fd = os.open('/pn-mp', os.O_RDONLY | os.O_NOFOLLOW); print(sorted(os.listdir(fd)))\n\
@@ -245,7 +249,8 @@ fn mount_points_open_with_o_nofollow() {
 
 #[test]
 fn unix_connect_is_translated_through_a_binding() {
-    let d = tmpdir("sock");
+    let tmp = tmpdir("sock");
+    let d = tmp.path().to_path_buf();
     let sock = d.join("sock");
     let listener = UnixListener::bind(&sock).unwrap();
     let server = std::thread::spawn(move || {
@@ -273,7 +278,8 @@ fn i386_socketcall_connect_is_translated() {
     let Some(client) = probe("socketcall32") else {
         return;
     };
-    let d = tmpdir("sc32");
+    let tmp = tmpdir("sc32");
+    let d = tmp.path().to_path_buf();
     let sock = d.join("sock");
     let listener = UnixListener::bind(&sock).unwrap();
     let server = std::thread::spawn(move || {
@@ -437,7 +443,8 @@ fn execs_carry_arguments_and_environment_entries_longer_than_a_path() {
 /// none, is left to the kernel.
 #[test]
 fn a_read_only_binding_holds_through_proc_links_and_hard_links() {
-    let d = tmpdir("ro-fd");
+    let tmp = tmpdir("ro-fd");
+    let d = tmp.path().to_path_buf();
     for dir in ["ro", "rw"] {
         std::fs::create_dir(d.join(dir)).unwrap();
         std::fs::write(d.join(dir).join("f"), "kept").unwrap();
@@ -484,12 +491,12 @@ print(t(lambda: os.fchmod(m, 0o600)), t(lambda: os.close(os.open('/proc/self/fd/
     let expected = format!("{refused}\nok\nok\nok ok ok ok ok\nok ok EBADF");
     assert_eq!(stdout(&o), expected, "{}", String::from_utf8_lossy(&o.stderr));
     assert_eq!(std::fs::read(ro.join("f")).unwrap(), b"kept");
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn bwrap_mode_builds_a_container() {
-    let d = tmpdir("bwrap");
+    let tmp = tmpdir("bwrap");
+    let d = tmp.path().to_path_buf();
     let bwrap = d.join("bwrap");
     std::os::unix::fs::symlink(proot(), &bwrap).unwrap();
     let script = d.join("t.sh");
@@ -585,7 +592,8 @@ fn compile_probe(name: &str, dir: &Path) -> PathBuf {
 /// (`tests/probes/emptypath.c`; its native output is the answer).
 #[test]
 fn empty_paths_fail_as_the_kernel_fails_them() {
-    let d = tmpdir("emptypath");
+    let tmp = tmpdir("emptypath");
+    let d = tmp.path().to_path_buf();
     let bin = compile_probe("emptypath", &d);
     let want = stdout(&Command::new(&bin).arg(&d).output().unwrap());
     assert!(want.contains("unlink: ENOENT"), "natively: {want}");
@@ -600,7 +608,8 @@ fn empty_paths_fail_as_the_kernel_fails_them() {
 /// a `#!` script alike (`tests/probes/fexecve.c`).
 #[test]
 fn fexecve_runs_the_descriptor_in_every_mode() {
-    let d = tmpdir("fexecve");
+    let tmp = tmpdir("fexecve");
+    let d = tmp.path().to_path_buf();
     let bin = compile_probe("fexecve", &d);
     std::fs::write(d.join("h.sh"), "#!/bin/sh\necho hello $1\n").unwrap();
     chmod_x(&d.join("h.sh"));
@@ -620,7 +629,8 @@ fn fexecve_runs_the_descriptor_in_every_mode() {
 /// `$HOME`, else `/`.
 #[test]
 fn bwrap_mode_exports_pwd_where_it_starts() {
-    let d = tmpdir("bwrap-pwd");
+    let tmp = tmpdir("bwrap-pwd");
+    let d = tmp.path().to_path_buf();
     let bwrap = d.join("bwrap");
     std::os::unix::fs::symlink(proot(), &bwrap).unwrap();
     std::fs::create_dir_all(d.join("work")).unwrap();
@@ -678,7 +688,8 @@ fn bwrap_mode_exports_pwd_where_it_starts() {
 /// libglvnd and the Vulkan loader take drivers from, so Chrome ran on Mesa.
 #[test]
 fn bound_files_show_in_directory_listings() {
-    let d = tmpdir("glue");
+    let tmp = tmpdir("glue");
+    let d = tmp.path().to_path_buf();
     std::fs::create_dir_all(d.join("vk")).unwrap();
     std::fs::write(d.join("vk/real.json"), "{}").unwrap();
     std::fs::write(d.join("icd.json"), "{\"nvidia\":1}").unwrap();
@@ -716,7 +727,8 @@ fn racing_a_lookup_against_a_rename_stays_inside_the_guest() {
         eprintln!("skipping: no C compiler for the race probe");
         return;
     }
-    let d = tmpdir("pathrace");
+    let tmp = tmpdir("pathrace");
+    let d = tmp.path().to_path_buf();
     let probe = d.join("pathrace");
     let cc = Command::new("cc")
         .args(["-O1", "-pthread", "-o"])
@@ -784,7 +796,8 @@ fn racing_a_lookup_against_a_rename_stays_inside_the_guest() {
 /// `usr/lib`, and the loader bound there was never matched.
 #[test]
 fn binding_given_through_a_symlink_matches_canonical_lookups() {
-    let d = tmpdir("symlink-bind");
+    let tmp = tmpdir("symlink-bind");
+    let d = tmp.path().to_path_buf();
     std::fs::create_dir_all(d.join("real")).unwrap();
     std::os::unix::fs::symlink("real", d.join("link")).unwrap();
     std::fs::write(d.join("src.txt"), "hello\n").unwrap();
@@ -809,7 +822,8 @@ fn nested_bind_carries_outer_bindings_beneath_its_source() {
     if no_ptrace_suite() {
         return;
     }
-    let d = tmpdir("nested-sub-bind");
+    let tmp = tmpdir("nested-sub-bind");
+    let d = tmp.path().to_path_buf();
     let bwrap = d.join("bwrap");
     std::os::unix::fs::symlink(proot(), &bwrap).unwrap();
     std::fs::create_dir_all(d.join("real")).unwrap();
@@ -833,7 +847,8 @@ fn nested_bind_carries_outer_bindings_beneath_its_source() {
 /// the mount point bubblewrap creates would make it.
 #[test]
 fn bwrap_bind_inside_a_bind_shows_in_its_listing() {
-    let d = tmpdir("glue-bwrap");
+    let tmp = tmpdir("glue-bwrap");
+    let d = tmp.path().to_path_buf();
     let bwrap = d.join("bwrap");
     std::os::unix::fs::symlink(proot(), &bwrap).unwrap();
     std::fs::create_dir_all(d.join("hostdir")).unwrap();
@@ -938,7 +953,8 @@ fn gamepad_discovery_through_libudev() {
         eprintln!("skipping: libudev.h not installed");
         return;
     }
-    let d = tmpdir("gp");
+    let tmp = tmpdir("gp");
+    let d = tmp.path().to_path_buf();
     let bin = d.join("gpprobe");
     let cc = Command::new("cc")
         .args(["-O1", "-o"])
@@ -966,7 +982,8 @@ fn gamepad_discovery_through_libudev() {
 /// the process set it.  Bitwarden's process isolation does this at start-up.
 #[test]
 fn undumpable_process_is_still_served() {
-    let d = tmpdir("dumpable");
+    let tmp = tmpdir("dumpable");
+    let d = tmp.path().to_path_buf();
     std::fs::write(d.join("f"), "x").unwrap();
     let bin = d.join("dumpable");
     let cc = Command::new("cc")
@@ -990,7 +1007,8 @@ fn undumpable_process_is_still_served() {
 /// magic link to the open inode, through a binding as well.
 #[test]
 fn tmpfile_is_linked_through_its_proc_fd_link() {
-    let d = tmpdir("tmpfilelink");
+    let tmp = tmpdir("tmpfilelink");
+    let d = tmp.path().to_path_buf();
     let bin = d.join("tmpfilelink");
     let cc = Command::new("cc")
         .args(["-O1", "-o"])
@@ -1131,7 +1149,8 @@ fn a_child_seen_before_its_fork_event_keeps_its_exec() {
 /// composable one more level down.
 #[test]
 fn nested_proot_runs_in_a_view_of_its_own() {
-    let d = tmpdir("nested-proot");
+    let tmp = tmpdir("nested-proot");
+    let d = tmp.path().to_path_buf();
     std::fs::write(d.join("f"), "hello\n").unwrap();
     let p = proot();
     let p = p.to_str().unwrap();
@@ -1189,7 +1208,8 @@ fn nested_proot_runs_in_a_view_of_its_own() {
 /// status descriptors get the same JSON, and the exit code comes back.
 #[test]
 fn nested_bwrap_builds_a_container() {
-    let d = tmpdir("nested-bwrap");
+    let tmp = tmpdir("nested-bwrap");
+    let d = tmp.path().to_path_buf();
     let bwrap = d.join("bwrap");
     std::os::unix::fs::symlink(proot(), &bwrap).unwrap();
     std::fs::write(
@@ -1273,7 +1293,8 @@ fn nested_proot_inside_a_rootfs() {
 /// name, not its interpreter's.
 #[test]
 fn cmdline_and_comm_read_as_the_kernel_would_give_them() {
-    let d = tmpdir("cmdline");
+    let tmp = tmpdir("cmdline");
+    let d = tmp.path().to_path_buf();
     std::fs::write(
         d.join("tool.sh"),
         "#!/bin/sh\necho \"$(cat /proc/$$/comm) $(tr '\\0' ' ' < /proc/$$/cmdline)\"\n",
@@ -1308,7 +1329,8 @@ fn origin_rpath_resolves_through_a_symlinked_program() {
         eprintln!("skipping: no C compiler for the $ORIGIN probe");
         return;
     }
-    let d = tmpdir("origin");
+    let tmp = tmpdir("origin");
+    let d = tmp.path().to_path_buf();
     std::fs::create_dir_all(d.join("lib")).unwrap();
     std::fs::create_dir_all(d.join("bin")).unwrap();
     std::fs::write(d.join("lib.c"), "int answer(void) { return 42; }\n").unwrap();
@@ -1352,7 +1374,8 @@ fn dynamic_program_lies_below_its_break_far_from_later_mappings() {
         eprintln!("skipping: no C compiler for the layout probe");
         return;
     }
-    let d = tmpdir("layout");
+    let tmp = tmpdir("layout");
+    let d = tmp.path().to_path_buf();
     std::fs::write(
         d.join("lay.c"),
         "#include <stdio.h>\n#include <unistd.h>\n#include <sys/mman.h>\n\
@@ -1391,7 +1414,8 @@ fn dynamic_program_lies_below_its_break_far_from_later_mappings() {
 /// runs it itself.
 #[test]
 fn no_ptrace_execs_through_the_trampoline() {
-    let d = tmpdir("np-exec");
+    let tmp = tmpdir("np-exec");
+    let d = tmp.path().to_path_buf();
     std::fs::write(
         d.join("s.sh"),
         "#!/bin/sh\necho script $1 $(readlink /proc/self/exe)\n",
@@ -1436,7 +1460,8 @@ fn no_ptrace_execs_through_the_trampoline() {
 
 #[test]
 fn no_ptrace_working_directory_is_virtual() {
-    let d = tmpdir("np-cwd");
+    let tmp = tmpdir("np-cwd");
+    let d = tmp.path().to_path_buf();
     std::fs::create_dir(d.join("sub")).unwrap();
     std::fs::write(d.join("sub/f"), "data").unwrap();
     let script = "import os\n\
@@ -1466,7 +1491,8 @@ fn no_ptrace_working_directory_is_virtual() {
 /// makes a syscall.
 #[test]
 fn no_ptrace_orphans_inherit_the_working_directory() {
-    let d = tmpdir("np-orphan");
+    let tmp = tmpdir("np-orphan");
+    let d = tmp.path().to_path_buf();
     let script = "import os, time\n\
                   os.chdir('/pn-o')\n\
                   r, w = os.pipe()\n\
@@ -1489,7 +1515,8 @@ fn no_ptrace_orphans_inherit_the_working_directory() {
 
 #[test]
 fn no_ptrace_unix_sockets_bind_and_connect_through_bindings() {
-    let d = tmpdir("np-sock");
+    let tmp = tmpdir("np-sock");
+    let d = tmp.path().to_path_buf();
     let script = "import socket, os\n\
                   srv = socket.socket(socket.AF_UNIX); srv.bind('/pn-s/sock'); srv.listen(1)\n\
                   print(os.path.exists('/pn-s/sock'), flush=True)\n\
@@ -1522,7 +1549,8 @@ fn no_ptrace_unix_sockets_bind_and_connect_through_bindings() {
 #[test]
 fn no_ptrace_inotify_and_opath_keep_the_callers_buffer() {
     use std::os::unix::fs::PermissionsExt;
-    let d = tmpdir("np-inotify");
+    let tmp = tmpdir("np-inotify");
+    let d = tmp.path().to_path_buf();
     std::fs::create_dir(d.join("dir")).unwrap();
     std::fs::write(d.join("secret"), "xyz").unwrap();
     std::fs::set_permissions(d.join("secret"), std::fs::Permissions::from_mode(0o000)).unwrap();
@@ -1558,7 +1586,8 @@ fn no_ptrace_inotify_and_opath_keep_the_callers_buffer() {
 /// the kernel needs no help, and a device opened that way is the device.
 #[test]
 fn no_ptrace_opath_nofollow_reaches_a_symlink_by_its_bare_name() {
-    let d = tmpdir("np-bare-link");
+    let tmp = tmpdir("np-bare-link");
+    let d = tmp.path().to_path_buf();
     std::os::unix::fs::symlink("target-file", d.join("link")).unwrap();
     std::os::unix::fs::symlink("target-file", d.join("abc")).unwrap();
     let script = "import os, stat, time\n\
@@ -1596,7 +1625,8 @@ fn no_ptrace_opath_nofollow_reaches_a_symlink_by_its_bare_name() {
 /// (Dolphin's `xdg-mime` lost `mimeapps.list` this way).
 #[test]
 fn no_ptrace_opath_directory_refuses_a_regular_file() {
-    let d = tmpdir("np-opath-dir");
+    let tmp = tmpdir("np-opath-dir");
+    let d = tmp.path().to_path_buf();
     std::fs::write(d.join("a"), "old").unwrap();
     std::fs::write(d.join("a.new"), "new").unwrap();
     let script = "import os, errno\n\
@@ -1626,7 +1656,8 @@ fn no_ptrace_opath_directory_refuses_a_regular_file() {
 /// path at all.
 #[test]
 fn no_ptrace_spawn_and_fexecve() {
-    let d = tmpdir("np-spawn");
+    let tmp = tmpdir("np-spawn");
+    let d = tmp.path().to_path_buf();
     std::fs::write(d.join("h.sh"), "#!/bin/sh\necho hello $1\n").unwrap();
     chmod_x(&d.join("h.sh"));
     let script = "import os, ctypes\n\
@@ -1710,7 +1741,8 @@ fn refused_memory_access_fails_fast() {
         eprintln!("skipping: kernel.yama.ptrace_scope below 2 grants access to a child");
         return;
     }
-    let d = tmpdir("refused");
+    let tmp = tmpdir("refused");
+    let d = tmp.path().to_path_buf();
     let bwrap = d.join("bwrap");
     std::os::unix::fs::symlink(proot(), &bwrap).unwrap();
     for (program, args, expected) in [
@@ -1754,7 +1786,8 @@ fn refused_memory_access_falls_back_to_the_guest_stub() {
         eprintln!("skipping: kernel.yama.ptrace_scope below 2 grants access to a child");
         return;
     }
-    let d = tmpdir("fallback");
+    let tmp = tmpdir("fallback");
+    let d = tmp.path().to_path_buf();
     let bwrap = d.join("bwrap");
     std::os::unix::fs::symlink(proot(), &bwrap).unwrap();
     for (program, args) in [
@@ -1811,7 +1844,8 @@ fn guest_stub_keeps_what_programs_take_for_granted() {
         eprintln!("skipping: no C compiler for the stub probe");
         return;
     }
-    let d = tmpdir("stubprobe");
+    let tmp = tmpdir("stubprobe");
+    let d = tmp.path().to_path_buf();
     let build = |name: &str, flags: &[&str]| {
         let out = d.join(name);
         let o = Command::new("cc")
@@ -1886,7 +1920,8 @@ fn guest_stub_keeps_what_programs_take_for_granted() {
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn guest_stub_runs_a_rootfs() {
     let Some(rootfs) = rootfs() else { return };
-    let d = tmpdir("stub-rootfs");
+    let tmp = tmpdir("stub-rootfs");
+    let d = tmp.path().to_path_buf();
     std::fs::write(
         d.join("tool"),
         "#!/bin/sh\necho \"$(cat /proc/$$/comm) $(tr '\\0' ' ' < /proc/$$/cmdline)\"\n",
@@ -1917,7 +1952,8 @@ fn guest_stub_runs_a_rootfs() {
 #[test]
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn guest_stub_refuses_what_it_cannot_run() {
-    let d = tmpdir("stub-refuse");
+    let tmp = tmpdir("stub-refuse");
+    let d = tmp.path().to_path_buf();
     std::fs::write(d.join("plain"), "not a program\n").unwrap();
     let bind = format!("{}:/pn-r", d.display());
     let o = run_guest_stub(&["-r", "/", "/pn-missing"]);
@@ -1938,7 +1974,8 @@ fn guest_stub_starts_under_a_container_profile() {
         eprintln!("skipping: no C compiler for the profile wrapper");
         return;
     }
-    let d = tmpdir("deny-unknown");
+    let tmp = tmpdir("deny-unknown");
+    let d = tmp.path().to_path_buf();
     let wrapper = d.join("denyunknown");
     let o = Command::new("cc")
         .arg("-o")
@@ -1981,7 +2018,8 @@ fn guest_stub_zeroes_the_page_after_the_bss() {
         eprintln!("skipping: no C compiler for the bss probe");
         return;
     }
-    let d = tmpdir("bsstail");
+    let tmp = tmpdir("bsstail");
+    let d = tmp.path().to_path_buf();
     for (name, flags) in [("bsstail", &[][..]), ("bsstail32", &["-m32"][..])] {
         let out = d.join(name);
         let o = Command::new("cc")
@@ -2022,7 +2060,8 @@ fn guest_stub_reports_the_path_each_exec_named() {
         eprintln!("skipping: no C compiler for the AT_EXECFN probe");
         return;
     }
-    let d = tmpdir("execfn");
+    let tmp = tmpdir("execfn");
+    let d = tmp.path().to_path_buf();
     std::fs::write(
         d.join("execfn.c"),
         concat!(
@@ -2106,7 +2145,8 @@ fn guest_stub_gates_pass_wines_filter() {
         eprintln!("skipping: no C compiler for the Wine filter probe");
         return;
     }
-    let d = tmpdir("winefilter");
+    let tmp = tmpdir("winefilter");
+    let d = tmp.path().to_path_buf();
     let probe = d.join("winefilter");
     let o = Command::new("cc")
         .arg("-o")
@@ -2132,7 +2172,8 @@ fn guest_stub_gates_pass_wines_filter() {
 /// kernel refuses it, rather than mapped past the reservation its memory size makes.
 #[test]
 fn no_ptrace_refuses_a_segment_larger_in_the_file_than_in_memory() {
-    let d = tmpdir("np-filesz");
+    let tmp = tmpdir("np-filesz");
+    let d = tmp.path().to_path_buf();
     let mut elf = std::fs::read("/bin/true").unwrap();
     let u64_at = |b: &[u8], at: usize| u64::from_le_bytes(b[at..at + 8].try_into().unwrap());
     let phoff = u64_at(&elf, 32) as usize;
@@ -2166,7 +2207,8 @@ fn no_ptrace_refuses_a_segment_larger_in_the_file_than_in_memory() {
 /// Executing a FIFO is refused as the kernel refuses it, without the supervisor waiting on the FIFO for a writer.
 #[test]
 fn exec_of_a_fifo_is_refused_without_waiting_for_a_writer() {
-    let d = tmpdir("np-fifo");
+    let tmp = tmpdir("np-fifo");
+    let d = tmp.path().to_path_buf();
     let bind = format!("{}:/pn-q", d.display());
     for no_ptrace in [false, true] {
         let mut command = Command::new("timeout");
@@ -2193,7 +2235,8 @@ fn exec_of_a_fifo_is_refused_without_waiting_for_a_writer() {
 /// notification worker's worth of readers waiting on FIFOs, another tracee's syscalls are still served.
 #[test]
 fn readers_waiting_on_bound_fifos_leave_the_supervisor_serving() {
-    let d = tmpdir("np-fifo-wait");
+    let tmp = tmpdir("np-fifo-wait");
+    let d = tmp.path().to_path_buf();
     let bind = format!("{}:/pn-w", d.display());
     let script = "for i in 1 2 3 4 5 6; do mkfifo /pn-w/f$i; (cat /pn-w/f$i > /dev/null &); done; \
                   sleep 0.5; ls /pn-w | wc -l; for i in 1 2 3 4 5 6; do echo x > /pn-w/f$i; done; echo done";
@@ -2221,7 +2264,8 @@ fn a_nested_bind_of_a_read_only_source_stays_read_only() {
     if no_ptrace_suite() {
         return;
     }
-    let d = tmpdir("nested-ro-same");
+    let tmp = tmpdir("nested-ro-same");
+    let d = tmp.path().to_path_buf();
     std::fs::create_dir(d.join("ro")).unwrap();
     std::fs::write(d.join("ro/f"), "kept").unwrap();
     // A link to the build, whose directory the outer launch binds: a copy written here could
@@ -2266,7 +2310,8 @@ fn a_nested_bind_of_a_read_only_source_stays_read_only() {
 /// path or names the host's own.
 #[test]
 fn a_unix_socket_is_not_bound_beneath_a_read_only_binding() {
-    let d = tmpdir("ro-bind-sock");
+    let tmp = tmpdir("ro-bind-sock");
+    let d = tmp.path().to_path_buf();
     std::fs::create_dir(d.join("ro")).unwrap();
     let script = r#"
 import socket, errno, sys
@@ -2318,7 +2363,8 @@ for p in sys.argv[1:]:
 /// read-only binding are refused as the same calls on its path are.
 #[test]
 fn descriptor_forms_of_chown_and_utimensat_hold_to_a_read_only_binding() {
-    let d = tmpdir("ro-fd-forms");
+    let tmp = tmpdir("ro-fd-forms");
+    let d = tmp.path().to_path_buf();
     std::fs::create_dir(d.join("ro")).unwrap();
     std::fs::write(d.join("ro/f"), "kept").unwrap();
     let script = r#"
@@ -2373,7 +2419,8 @@ fn an_exec_never_runs_a_program_a_swapped_parent_leads_out_of_the_view_to() {
         eprintln!("skipping: the forced guest stub runs no static program in a bwrap view");
         return;
     }
-    let d = tmpdir("exec-swap");
+    let tmp = tmpdir("exec-swap");
+    let d = tmp.path().to_path_buf();
     for (dir, mark) in [("in", "INNER"), ("out", "OUTSIDE")] {
         std::fs::create_dir_all(d.join(dir).join("d")).unwrap();
         let src = d.join(format!("{dir}.c"));
@@ -2458,7 +2505,8 @@ fn an_o_path_open_never_reaches_what_a_swapped_parent_leads_out_of_the_view_to()
         eprintln!("skipping: the forced guest stub runs no python in a bwrap view");
         return;
     }
-    let d = tmpdir("opath-swap");
+    let tmp = tmpdir("opath-swap");
+    let d = tmp.path().to_path_buf();
     for dir in ["in", "out"] {
         std::fs::create_dir_all(d.join(dir).join("d/sub")).unwrap();
         std::fs::write(d.join(dir).join("d/f"), dir).unwrap();

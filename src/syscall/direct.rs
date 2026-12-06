@@ -1396,17 +1396,18 @@ mod tests {
         let _ = ptrace_usable();
     }
 
-    fn scratch(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("proot-direct-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        d
+    fn scratch(name: &str) -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .prefix(&format!("proot-direct-{name}-"))
+            .tempdir()
+            .unwrap()
     }
 
     #[test]
     fn hard_link_alias_is_the_symlink_itself() {
         use std::os::unix::fs::MetadataExt;
-        let d = scratch("hardlink");
+        let tmp = scratch("hardlink");
+        let d = tmp.path().to_path_buf();
         let link = d.join("link");
         std::os::unix::fs::symlink("target", &link).unwrap();
         let alias_dir = d.join("alias");
@@ -1430,13 +1431,13 @@ mod tests {
         assert!(fits.staged.is_none());
         assert_eq!(fits.repl, [&[name, b'/'][..], b"link"].concat());
         release_alias(name);
-        std::fs::remove_dir_all(d).unwrap();
     }
 
     #[test]
     fn staging_directory_holds_a_link_on_the_symlinks_mount() {
         use std::os::unix::fs::MetadataExt;
-        let d = scratch("staging");
+        let tmp = scratch("staging");
+        let d = tmp.path().to_path_buf();
         let link = d.join("link");
         std::os::unix::fs::symlink("target", &link).unwrap();
         let host = link.as_os_str().as_bytes();
@@ -1456,12 +1457,12 @@ mod tests {
         remove_staging();
         assert!(!stage_dir.exists());
         release_alias(name);
-        std::fs::remove_dir_all(d).unwrap();
     }
 
     #[test]
     fn kernel_walks_a_single_component_from_a_directory_descriptor() {
-        let d = scratch("walk");
+        let tmp = scratch("walk");
+        let d = tmp.path().to_path_buf();
         std::os::unix::fs::symlink("target", d.join("link")).unwrap();
         let c = CString::new(d.as_os_str().as_bytes()).unwrap();
         let fd = unsafe { libc::open(c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
@@ -1474,6 +1475,5 @@ mod tests {
         assert!(!kernel_walks_alike(pid, fd, b"link", b"/elsewhere/link"));
         assert!(!kernel_walks_alike(pid, -1, b"link", host));
         unsafe { libc::close(fd) };
-        std::fs::remove_dir_all(d).unwrap();
     }
 }

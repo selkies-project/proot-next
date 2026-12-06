@@ -603,8 +603,11 @@ mod tests {
 
     #[test]
     fn binding_host_side_is_the_real_path() {
-        let d = std::env::temp_dir().join(format!("pn-bind-link-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
+        let tmp = tempfile::Builder::new()
+            .prefix("pn-bind-link-")
+            .tempdir()
+            .unwrap();
+        let d = tmp.path().to_path_buf();
         std::fs::create_dir_all(d.join("real")).unwrap();
         std::fs::write(d.join("real/conf"), "x").unwrap();
         std::os::unix::fs::symlink("real/conf", d.join("link")).unwrap();
@@ -615,7 +618,6 @@ mod tests {
             f.substitute_guest_to_host(b"/etc/conf"),
             real.as_os_str().as_encoded_bytes().to_vec()
         );
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
