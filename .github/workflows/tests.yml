@@ -85,7 +85,7 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
         with:
-          components: clippy
+          components: clippy, llvm-tools
 
       - name: Native libraries for the probes
         # gcc-multilib on x86_64 builds the i386 stub probe
@@ -114,6 +114,25 @@ jobs:
 
       - name: cargo clippy
         run: cargo clippy --all-targets -- -D warnings
+
+      # The tests again under instrumentation, for coverage: the plain run above
+      # is the gate, so a failure here leaves the job green
+      - name: Coverage
+        id: coverage
+        if: ${{ matrix.target.arch == 'x86_64' }}
+        continue-on-error: true
+        env:
+          PROOT_TEST_ROOTFS: ${{ github.workspace }}/rootfs
+        run: |
+          cargo install --locked cargo-llvm-cov --version 0.9.4
+          cargo llvm-cov --lcov --output-path lcov.info
+
+      - name: Upload the coverage to Codecov
+        if: ${{ steps.coverage.outcome == 'success' }}
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          files: lcov.info
 
   pre-commit:
     name: pre-commit
