@@ -128,12 +128,12 @@ fn create_for(fs: &Fs, binding: &Binding, created: &mut Vec<Placeholder>) {
         }
         let dir = !last || target.is_dir();
         let made = if dir {
-            fs::DirBuilder::new().mode(0o755).create(&path).is_ok()
+            fs::DirBuilder::new().mode(0o700).create(&path).is_ok()
         } else {
             fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
-                .mode(0o644)
+                .mode(0o600)
                 .open(&path)
                 .is_ok()
         };

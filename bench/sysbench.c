@@ -12,7 +12,8 @@
  *   ./sysbench -n 20000 -t 8   # tune iterations / threads
  *
  * Output is one line per test: name, ns per op, ops per second.
- * Each test is self-contained and runs in a temp directory.
+ * Each test is self-contained and runs in a directory of its own, made
+ * under XDG_RUNTIME_DIR (the user's own tmpfs) or else the current one.
  */
 #define _GNU_SOURCE
 #include <dirent.h>
@@ -90,16 +91,16 @@ static void join_path(char *dst, size_t size, const char *dir, const char *name)
 	}
 }
 
-/* The canonical path of the directory TMPDIR names (or /tmp), as the kernel resolves it. */
+/* The canonical path of XDG_RUNTIME_DIR (or the current directory), as the kernel resolves it. */
 static void temp_dir(char *dst, size_t size)
 {
-	const char *tmp = getenv("TMPDIR");
+	const char *runtime = getenv("XDG_RUNTIME_DIR");
 	int here = open(".", O_RDONLY | O_DIRECTORY);
 
-	if (tmp == NULL || *tmp == '\0')
-		tmp = "/tmp";
-	if (chdir(tmp) < 0 || getcwd(dst, size) == NULL)
-		die("TMPDIR");
+	if (runtime == NULL || *runtime == '\0')
+		runtime = ".";
+	if (chdir(runtime) < 0 || getcwd(dst, size) == NULL)
+		die("XDG_RUNTIME_DIR");
 	if (here >= 0) {
 		if (fchdir(here) < 0)
 			die("fchdir");
@@ -110,15 +111,13 @@ static void temp_dir(char *dst, size_t size)
 static void setup_tree(void)
 {
 	char tmp[PATH_MAX];
-	char name[32];
 	char cur[PATH_MAX];
 	int fd;
 
 	temp_dir(tmp, sizeof(tmp));
-	snprintf(name, sizeof(name), "sysbench.%d", (int) getpid());
-	join_path(base, sizeof(base), tmp, name);
-	if (mkdir(base, 0700) < 0)
-		die("mkdir base");
+	join_path(base, sizeof(base), tmp, "sysbench.XXXXXX");
+	if (mkdtemp(base) == NULL)
+		die("mkdtemp base");
 	memcpy(cur, base, sizeof(cur));
 	for (int d = 0; d < 8; d++) {
 		char next[PATH_MAX];

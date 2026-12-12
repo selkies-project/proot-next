@@ -35,9 +35,9 @@ jobs:
           SHELLCHECK_VERSION: "0.11.0"
           SHELLCHECK_SHA256: "8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198"
         run: |
-          curl -fsSL --retry 5 -o actionlint.tar.gz \
+          curl --proto '=https' -fsSL --retry 5 -o actionlint.tar.gz \
             "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
-          curl -fsSL --retry 5 -o shellcheck.tar.xz \
+          curl --proto '=https' -fsSL --retry 5 -o shellcheck.tar.xz \
             "https://github.com/koalaman/shellcheck/releases/download/v${SHELLCHECK_VERSION}/shellcheck-v${SHELLCHECK_VERSION}.linux.x86_64.tar.xz"
           printf '%s  %s\n' "${ACTIONLINT_SHA256}" actionlint.tar.gz "${SHELLCHECK_SHA256}" shellcheck.tar.xz | sha256sum -c -
           tar -xzf actionlint.tar.gz actionlint
@@ -110,10 +110,10 @@ jobs:
         # the smoke script, a real rootfs, bwrap mode and the 32-bit probes
         env:
           PROOT_TEST_ROOTFS: ${{ github.workspace }}/rootfs
-        run: cargo build && cargo test
+        run: cargo build --locked && cargo test --locked
 
       - name: cargo clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
 
       # The tests again under instrumentation, for coverage: the plain run above
       # is the gate, so a failure here leaves the job green
@@ -125,7 +125,7 @@ jobs:
           PROOT_TEST_ROOTFS: ${{ github.workspace }}/rootfs
         run: |
           cargo install --locked cargo-llvm-cov --version 0.9.4
-          cargo llvm-cov --lcov --output-path lcov.info
+          cargo llvm-cov --locked --lcov --output-path lcov.info
 
       - name: Upload the coverage to Codecov
         if: ${{ steps.coverage.outcome == 'success' }}
@@ -150,5 +150,5 @@ jobs:
         env:
           SKIP: clippy
         run: |
-          python3 -m pip install "pre-commit==4.6.*"
+          python3 -m pip install --only-binary :all: "pre-commit==4.6.*"
           pre-commit run --all-files --show-diff-on-failure

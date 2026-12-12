@@ -10,7 +10,7 @@ set -euo pipefail
 IMAGE=$1; DIR=$2
 REG=${IMAGE%%/*}; REST=${IMAGE#*/}; REPO=${REST%%:*}; TAG=${REST##*:}
 ARCH=$(uname -m | sed 's/x86_64/amd64/; s/aarch64/arm64/')
-curl() { command curl -sf --retry 5 --retry-all-errors --retry-delay 5 --connect-timeout 20 "$@"; }
+curl() { command curl --proto '=https' -sf --retry 5 --retry-all-errors --retry-delay 5 --connect-timeout 20 "$@"; }
 TOKEN=$(curl "https://${REG}/token?scope=repository:${REPO}:pull" | jq -re .token)
 auth=(-H "Authorization: Bearer ${TOKEN}")
 accept=(-H "Accept: application/vnd.oci.image.index.v1+json" -H "Accept: application/vnd.docker.distribution.manifest.list.v2+json" -H "Accept: application/vnd.docker.distribution.manifest.v2+json" -H "Accept: application/vnd.oci.image.manifest.v1+json")

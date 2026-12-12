@@ -42,12 +42,12 @@ jobs:
 
       - name: cargo build and test
         # The native target: the tests need ptrace and seccomp on this very kernel
-        run: cargo build && cargo test
+        run: cargo build --locked && cargo test --locked
 
       - name: Build the static binary
         # .cargo/config.toml makes the musl target self-contained: rustup's CRT
         # objects and rust-lld, no system cross toolchain
-        run: cargo build --release --target ${{ matrix.target.triple }}
+        run: cargo build --locked --release --target ${{ matrix.target.triple }}
 
       - name: Name and checksum
         run: |

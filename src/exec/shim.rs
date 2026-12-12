@@ -108,7 +108,7 @@ fn install_in(dir: &Path) -> std::io::Result<()> {
     let runs = |name: &str, bytes: &[u8]| -> std::io::Result<std::process::Output> {
         let path = dir.join(name);
         std::fs::write(&path, bytes)?;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))?;
         std::process::Command::new(&path)
             .current_dir(dir)
             .stdin(std::process::Stdio::null())
