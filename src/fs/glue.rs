@@ -128,7 +128,8 @@ fn create_for(fs: &Fs, binding: &Binding, created: &mut Vec<Placeholder>) {
         }
         let dir = !last || target.is_dir();
         let made = if dir {
-            fs::DirBuilder::new().mode(0o700).create(&path).is_ok()
+            // A directory on the way to the mount point is the guest's to see: an ordinary one's mode.
+            fs::DirBuilder::new().mode(0o755).create(&path).is_ok()
         } else {
             fs::OpenOptions::new()
                 .write(true)
@@ -221,6 +222,12 @@ mod tests {
         let made = create(&fs_view);
         assert!(root.join("etc/vk/icd.json").is_file());
         assert!(root.join("opt/a/b").is_dir());
+        // The guest lists the directories on the way to a mount point as they are.
+        let mode = |p: &str| {
+            use std::os::unix::fs::PermissionsExt;
+            fs::metadata(root.join(p)).unwrap().permissions().mode() & 0o777
+        };
+        assert_eq!((mode("opt"), mode("opt/a")), (0o755, 0o755));
         assert_eq!(made.len(), 4);
         remove(&made);
         assert!(!root.join("etc/vk/icd.json").exists());
