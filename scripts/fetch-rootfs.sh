@@ -15,7 +15,7 @@ TOKEN=$(fetch "https://${REG}/token?scope=repository:${REPO}:pull" | jq -re .tok
 auth=(-H "Authorization: Bearer ${TOKEN}")
 accept=(-H "Accept: application/vnd.oci.image.index.v1+json" -H "Accept: application/vnd.docker.distribution.manifest.list.v2+json" -H "Accept: application/vnd.docker.distribution.manifest.v2+json" -H "Accept: application/vnd.oci.image.manifest.v1+json")
 WORK=$(mktemp -d); trap 'rm -rf "$WORK"' EXIT
-verify() { [ "sha256:$(sha256sum "$1" | cut -d' ' -f1)" = "$2" ] || { echo "${IMAGE}: $2 does not hash to its digest" >&2; exit 1; }; }
+verify() { [[ "sha256:$(sha256sum "$1" | cut -d' ' -f1)" = "$2" ]] || { echo "${IMAGE}: $2 does not hash to its digest" >&2; exit 1; }; }
 M=$(fetch "${auth[@]}" "${accept[@]}" "https://${REG}/v2/${REPO}/manifests/${TAG}")
 if echo "$M" | jq -e '.manifests' > /dev/null; then
     D=$(echo "$M" | jq -re --arg a "$ARCH" '.manifests[] | select(.platform.architecture==$a) | .digest')

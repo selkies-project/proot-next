@@ -684,7 +684,11 @@ fn map(fd: i32, h: &Headers, program: bool) -> Result<Image, Failure> {
 ///
 /// # Returns
 /// Only on failure, with the reason.
-pub fn run(
+///
+/// # Safety
+/// `argv`, `envp` and `kernel_envp` are NULL-terminated vectors of NUL-terminated strings,
+/// `argv` holding at least `argc` pointers, and `execfn` is NULL or a NUL-terminated string.
+pub unsafe fn run(
     fd: i32,
     argc: usize,
     argv: *const *const c_char,
