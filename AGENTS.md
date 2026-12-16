@@ -11,6 +11,14 @@ documentation lives in `docs/` (fumadocs, published to GitHub Pages with the rus
 describe the current code for a reader, not the change that produced it; no inline comments, no issue numbers.
 American English.
 
+Dependencies follow one rule in every language and form the project takes them in (a crate, an npm or PyPI package,
+a conda or system library, a GitHub Action, a container image): only one in common use and maintained is taken,
+widely depended on in its own ecosystem (downloads and dependents), with a release or steady commit activity in the
+last twelve months, and neither archived nor deprecated. A niche or stale one is not taken even where it would fit,
+and the change that adds a dependency gives those figures. One dependency serves each capability: where the tree
+already depends on one for something, a second one for the same thing is not added beside it. Where nothing
+qualifies, the capability is written here, on dependencies that do.
+
 The floor before reporting a change: `cargo test` (unit tests plus `tests/e2e.rs`, which drives the built binary;
 build the 32-bit probes first with `tests/probes/build.sh` and point `PROOT_TEST_ROOTFS` at a rootfs from
 `scripts/fetch-rootfs.sh ghcr.io/linuxserver/proot-apps:debian-trixie rootfs`, or those cases skip),
