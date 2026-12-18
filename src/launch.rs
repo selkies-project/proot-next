@@ -72,6 +72,7 @@ pub fn run(config: Config) -> Result<i32, String> {
     };
     let no_ptrace = !access.ptrace;
     let mut ctx = Ctx::new(config, no_ptrace);
+    ctx.own_mem = access.own_mem;
     if access.trap_mode {
         ctx.mailbox = Some(guest_stub::Mailbox::create()?.fd);
     }

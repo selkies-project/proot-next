@@ -984,6 +984,66 @@ fn a_refused_program_is_reported_by_its_guest_path() {
     }
 }
 
+/// The supervisor's own memory is opened for a guest only where the kernel lets a child open
+/// its parent's: by its pid, a thread's, through `..`, a symlink, a reopened `O_PATH`
+/// descriptor or a binding of `/proc`, in every mode.  Its `stat` and `status` stay readable.
+#[test]
+fn the_supervisors_memory_is_opened_as_the_kernel_lets_a_child() {
+    let script = r#"import os, sys
+proc, scratch = sys.argv[1], sys.argv[2]
+pid = os.getppid()
+tid = max(int(t) for t in os.listdir(f"/proc/{pid}/task"))
+def opens(path, flags=os.O_RDONLY):
+    try:
+        os.close(os.open(path, flags))
+        return "ok"
+    except OSError as e:
+        return os.strerror(e.errno)
+link = os.path.join(scratch, f"mem-{os.getpid()}")
+os.symlink(f"/proc/{pid}/mem", link)
+held = os.open(f"/proc/{pid}/mem", os.O_PATH)
+print(" ".join([
+    opens(f"{proc}/{pid}/mem"), opens(f"{proc}/{pid}/task/{tid}/mem"), opens(f"{proc}/{tid}/mem"),
+    opens(f"/proc/self/../{pid}/mem"), opens(link), opens(f"/proc/self/fd/{held}"),
+    opens(f"{proc}/{pid}/stat"), opens(f"{proc}/{pid}/status"),
+]))
+"#;
+    let d = tmpdir("own-mem");
+    let scratch = d.path().to_str().unwrap();
+    let native = Command::new("python3")
+        .args(["-c", script, "/proc", scratch])
+        .stdin(Stdio::null())
+        .output()
+        .expect("spawn python3");
+    let native = stdout(&native);
+    assert!(native.ends_with("ok ok"), "{native}");
+    let mut modes = vec![("PROOT_NO_PTRACE", "1")];
+    if cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
+        modes.push(("PROOT_GUEST_STUB", "force"));
+    }
+    if !no_ptrace_suite() {
+        modes.push(("PROOT_NO_PTRACE", "0"));
+    }
+    for (key, value) in modes {
+        for (binds, proc) in [(&[][..], "/proc"), (&["-b", "/proc:/pn-proc"][..], "/pn-proc")] {
+            let o = Command::new(proot())
+                .env(key, value)
+                .args(["-r", "/"])
+                .args(binds)
+                .args(["python3", "-c", script, proc, scratch])
+                .stdin(Stdio::null())
+                .output()
+                .expect("spawn proot");
+            assert_eq!(
+                stdout(&o),
+                native,
+                "{key}={value} {binds:?}: {}",
+                String::from_utf8_lossy(&o.stderr)
+            );
+        }
+    }
+}
+
 #[test]
 fn fake_root_identity_and_privilege_drop() {
     let script = r#"import os

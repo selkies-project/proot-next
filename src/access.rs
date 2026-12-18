@@ -20,6 +20,10 @@
 //! namespace.  A host where neither works (Yama 3, an LSM policy, a profile
 //! that also filters `unshare`) falls back to the guest stub, or where that
 //! is unavailable or ruled out gets an error instead of a guest that hangs.
+//! The child also opens the supervisor's own `/proc/<pid>/mem` the way a
+//! tracee would, and the supervisor, which opens files on its tracees'
+//! behalf, refuses them that file with the kernel's answer to the child (see
+//! `syscall::notify`).
 
 use crate::sys::{errno, strerror};
 use std::ffi::CString;
@@ -34,6 +38,9 @@ pub struct Access {
     /// Whether the guest-stub restricted mode is used: the supervisor does
     /// not reach the guests' memory, a stub inside each moves it to a mailbox.
     pub trap_mode: bool,
+    /// What the kernel answers a tracee that opens the supervisor's own
+    /// `/proc/<pid>/mem`: a child set up as the tracees are tries it.
+    pub own_mem: Result<(), i32>,
 }
 
 /// Everything the first tracee needs to enter its user namespace, prepared
@@ -107,6 +114,8 @@ struct Trial {
     memory: Result<(), i32>,
     /// Whether the child could be ptraced, or its errno.
     ptrace: Result<(), i32>,
+    /// Whether the child could open the supervisor's `/proc/<pid>/mem`, or its errno.
+    own_mem: Result<(), i32>,
 }
 
 /// Decides how the supervisor reaches its tracees.
@@ -131,13 +140,14 @@ struct Trial {
 /// and the guest-stub restricted mode is unavailable or ruled out.
 pub fn probe(ptrace_wanted: bool, stub: Option<bool>) -> Result<Access, String> {
     let stub = stub.filter(|_| cfg!(any(target_arch = "x86_64", target_arch = "aarch64")));
-    let trapped = Access {
+    let trapped = |plain: &Trial| Access {
         ptrace: false,
         userns: None,
         trap_mode: true,
+        own_mem: plain.own_mem,
     };
     if stub == Some(true) {
-        return Ok(trapped);
+        return Ok(trapped(&trial(None, false)));
     }
     let forced = std::env::var_os("PROOT_USERNS").map(|v| v != "0");
     let userns = UserNs::identity();
@@ -163,17 +173,19 @@ pub fn probe(ptrace_wanted: bool, stub: Option<bool>) -> Result<Access, String> 
                 ptrace,
                 userns: ns.then_some(userns),
                 trap_mode: false,
+                own_mem: t.own_mem,
             });
         }
     }
     if stub.is_some() {
-        return Ok(trapped);
+        let plain = plain.unwrap_or_else(|| trial(None, false));
+        return Ok(trapped(&plain));
     }
     Err(refusal(plain.as_ref(), namespaced.as_ref()))
 }
 
-/// Forks a child that waits, tries the supervisor's accesses on it, and
-/// kills it.
+/// Forks a child that opens the supervisor's `/proc/<pid>/mem` as a tracee
+/// would, waits, tries the supervisor's accesses on it, and kills it.
 ///
 /// # Arguments
 /// * `userns` - User namespace the child enters first, if any.
@@ -181,16 +193,18 @@ pub fn probe(ptrace_wanted: bool, stub: Option<bool>) -> Result<Access, String> 
 ///
 /// # Returns
 /// The result of each access; a child that could not enter its namespace
-/// reports that errno for both.
+/// reports that errno for all.
 fn trial(userns: Option<&UserNs>, try_ptrace: bool) -> Trial {
+    let failed = |e: i32| Trial {
+        memory: Err(e),
+        ptrace: Err(e),
+        own_mem: Err(e),
+    };
+    let own_mem = CString::new(format!("/proc/{}/mem", std::process::id())).unwrap();
     let mut ready = [0i32; 2];
     let mut go = [0i32; 2];
     if unsafe { libc::pipe2(ready.as_mut_ptr(), libc::O_CLOEXEC) } < 0 {
-        let e = errno();
-        return Trial {
-            memory: Err(e),
-            ptrace: Err(e),
-        };
+        return failed(errno());
     }
     if unsafe { libc::pipe2(go.as_mut_ptr(), libc::O_CLOEXEC) } < 0 {
         let e = errno();
@@ -198,21 +212,26 @@ fn trial(userns: Option<&UserNs>, try_ptrace: bool) -> Trial {
             libc::close(ready[0]);
             libc::close(ready[1]);
         }
-        return Trial {
-            memory: Err(e),
-            ptrace: Err(e),
-        };
+        return failed(e);
     }
     let pid = unsafe { libc::fork() };
     if pid == 0 {
         unsafe {
             libc::close(ready[0]);
             libc::close(go[1]);
-            let status: i32 = match userns.map(UserNs::enter) {
-                Some(Err(e)) => e,
-                _ => 0,
+            let mut status: [i32; 2] = match userns.map(UserNs::enter) {
+                Some(Err(e)) => [e, e],
+                _ => [0, 0],
             };
-            libc::write(ready[1], &status as *const i32 as *const _, 4);
+            if status[0] == 0 {
+                let fd = libc::open(own_mem.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC);
+                if fd < 0 {
+                    status[1] = errno();
+                } else {
+                    libc::close(fd);
+                }
+            }
+            libc::write(ready[1], status.as_ptr() as *const _, 8);
             let mut byte = 0u8;
             libc::read(go[0], &mut byte as *mut u8 as *mut _, 1);
             libc::_exit(0);
@@ -223,24 +242,17 @@ fn trial(userns: Option<&UserNs>, try_ptrace: bool) -> Trial {
         libc::close(go[0]);
     }
     let result = if pid < 0 {
-        let e = errno();
-        Trial {
-            memory: Err(e),
-            ptrace: Err(e),
-        }
+        failed(errno())
     } else {
-        let mut status = 0i32;
-        let n = unsafe { libc::read(ready[0], &mut status as *mut i32 as *mut _, 4) };
-        if n != 4 || status != 0 {
-            let e = if n == 4 { status } else { libc::ECHILD };
-            Trial {
-                memory: Err(e),
-                ptrace: Err(e),
-            }
+        let mut status = [0i32; 2];
+        let n = unsafe { libc::read(ready[0], status.as_mut_ptr() as *mut _, 8) };
+        if n != 8 || status[0] != 0 {
+            failed(if n == 8 { status[0] } else { libc::ECHILD })
         } else {
             Trial {
                 memory: read_marker(pid),
                 ptrace: if try_ptrace { seize(pid) } else { Err(libc::ENOSYS) },
+                own_mem: if status[1] == 0 { Ok(()) } else { Err(status[1]) },
             }
         }
     };

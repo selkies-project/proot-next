@@ -95,6 +95,9 @@ pub struct Ctx {
     /// The mailbox descriptor of the guest-stub restricted mode, installed
     /// into every process that execs (see `guest_stub`); `None` elsewhere.
     pub mailbox: Option<i32>,
+    /// What the kernel answers a tracee that opens the supervisor's own
+    /// `/proc/<pid>/mem` (see `access`).
+    pub own_mem: Result<(), i32>,
     /// Set once any process has a view of its own; until then every lookup
     /// answers the root view without touching the process table.
     nested: AtomicBool,
@@ -121,6 +124,7 @@ impl Ctx {
             procs,
             no_ptrace,
             mailbox: None,
+            own_mem: Ok(()),
             nested: AtomicBool::new(false),
             held: Mutex::new(std::collections::HashMap::new()),
         }

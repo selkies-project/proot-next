@@ -582,6 +582,7 @@ fn do_open(r: &Req, dirfd: i32, path: &[u8], path_addr: u64, flags: i64, mode: i
             Err(libc::ELOOP) if deref && resolved.pinned() => return Err(RETRY),
             rc => rc? as i32,
         };
+        refuse_own_mem(r, &resolved.host, fd)?;
         if flags & WRITE_INTENT == 0 {
             match fake_proc_file(r, &resolved.host, fd) {
                 Ok(Some(fake)) => {
@@ -597,6 +598,51 @@ fn do_open(r: &Req, dirfd: i32, path: &[u8], path_addr: u64, flags: i64, mode: i
         }
         Ok(Outcome::Fd { fd, cloexec })
     })
+}
+
+/// Closes and refuses an opened `/proc/<pid>/mem` of the supervisor itself where the kernel
+/// refuses it to a tracee.
+///
+/// The supervisor opens on a tracee's behalf, and the kernel lets a process open its own memory
+/// whatever it lets others: a tracee gets what it would get opening the file itself.  The object
+/// opened is what is checked, so a binding, a symlink or a reopened descriptor that reaches it is
+/// refused as well.  Only a path ending in `mem` or naming a `/proc` descriptor is looked at.
+///
+/// # Arguments
+/// * `r` - The notification.
+/// * `host` - Host path that was opened.
+/// * `fd` - The open descriptor, closed when refused.
+///
+/// # Errors
+/// The kernel's answer to a tracee, `EACCES` under Yama, for the supervisor's own memory.
+fn refuse_own_mem(r: &Req, host: &[u8], fd: i32) -> Result<()> {
+    let Err(e) = r.ctx.own_mem else {
+        return Ok(());
+    };
+    if !host.ends_with(b"/mem") && !(host.starts_with(b"/proc/") && host.windows(4).any(|w| w == b"/fd/")) {
+        return Ok(());
+    }
+    let Ok(opened) = read_link(format!("/proc/self/fd/{fd}").as_bytes()) else {
+        return Ok(());
+    };
+    let Some(rest) = opened
+        .strip_prefix(b"/proc/")
+        .and_then(|p| p.strip_suffix(b"/mem"))
+    else {
+        return Ok(());
+    };
+    let id = match rest.split(|&c| c == b'/').collect::<Vec<_>>().as_slice() {
+        [id] | [_, b"task", id] => std::str::from_utf8(id).ok().and_then(|s| s.parse::<u32>().ok()),
+        _ => None,
+    };
+    let ours = id.is_some_and(|id| {
+        id == std::process::id() || std::path::Path::new(&format!("/proc/self/task/{id}")).exists()
+    });
+    if !ours {
+        return Ok(());
+    }
+    unsafe { libc::close(fd) };
+    Err(e)
 }
 
 /// Serves an opened `/proc/<pid>/status` or `cmdline` from a rewritten copy.
@@ -830,6 +876,7 @@ fn do_openat2(r: &Req) -> Result<Outcome> {
             Err(libc::ELOOP) if deref && resolved.pinned() => return Err(RETRY),
             rc => rc? as i32,
         };
+        refuse_own_mem(r, &resolved.host, fd)?;
         Ok(Outcome::Fd {
             fd,
             cloexec: flags & libc::O_CLOEXEC as i64 != 0,
