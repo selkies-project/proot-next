@@ -1915,7 +1915,8 @@ fn guest_stub_keeps_what_programs_take_for_granted() {
 /// A rootfs runs under the guest stub: dynamic programs and their libraries
 /// load from the rootfs, the working directory is virtual, `/proc/self`
 /// names the program, a `#!` script's comm and cmdline read as the kernel
-/// would give them, pipes, background jobs and exit codes behave.
+/// would give them, pipes, background jobs and exit codes behave.  With `-r`
+/// as with `-R`: the rootfs's own host path need not be reachable inside it.
 #[test]
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn guest_stub_runs_a_rootfs() {
@@ -1928,23 +1929,22 @@ fn guest_stub_runs_a_rootfs() {
     )
     .unwrap();
     chmod_x(&d.join("tool"));
-    let o = run_guest_stub(&[
-        "-R",
-        rootfs.to_str().unwrap(),
-        "-b",
-        &format!("{}:/pn-t", d.display()),
-        "/bin/sh",
-        "-c",
-        "grep ^ID= /etc/os-release; cd /usr/lib && pwd; readlink /proc/self/exe; cat /proc/self/comm; \
-         /pn-t/tool one; echo a | tr a b; for i in 1 2 3; do /bin/true & done; wait; \
-         sh -c 'exit 7'; echo $?",
-    ]);
-    assert_eq!(
-        stdout(&o),
-        "ID=debian\n/usr/lib\n/usr/bin/readlink\ncat\ntool /bin/sh /pn-t/tool one \nb\n7",
-        "{}",
-        String::from_utf8_lossy(&o.stderr)
-    );
+    let rootfs = rootfs.to_str().unwrap();
+    let bind = format!("{}:/pn-t", d.display());
+    let script = "grep ^ID= /etc/os-release; cd /usr/lib && pwd; readlink /proc/self/exe; \
+                  cat /proc/self/comm; /pn-t/tool one; echo a | tr a b; \
+                  for i in 1 2 3; do /bin/true & done; wait; sh -c 'exit 7'; echo $?";
+    for root in [&["-R", rootfs][..], &["-r", rootfs, "-b", "/proc", "-b", "/dev"]] {
+        let mut args = root.to_vec();
+        args.extend(["-b", &bind, "/bin/sh", "-c", script]);
+        let o = run_guest_stub(&args);
+        assert_eq!(
+            stdout(&o),
+            "ID=debian\n/usr/lib\n/usr/bin/readlink\ncat\ntool /bin/sh /pn-t/tool one \nb\n7",
+            "{root:?}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+    }
 }
 
 /// A command the guest stub cannot start fails as in the other modes: 127

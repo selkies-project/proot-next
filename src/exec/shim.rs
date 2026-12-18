@@ -15,8 +15,9 @@
 //!
 //! In the guest-stub restricted mode every exec takes the trampoline, which
 //! arms the guest stub and loads the program in place rather than exec'ing
-//! it (see `guest_stub`); its record then also names the mailbox descriptor,
-//! the `AT_EXECFN` path and the process name, see [`Trapped`].
+//! it (see `guest_stub`); its record then names the program by its guest
+//! path, which the trampoline opens in the view, and also the mailbox
+//! descriptor, the `AT_EXECFN` path and the process name, see [`Trapped`].
 //!
 //! Outside the guest-stub mode a dynamically linked program of the host's
 //! machine is exec'd through a copy of the trampoline installed as `l`, the
@@ -226,6 +227,12 @@ pub fn write_record(tgid: i32, plan: &ExecPlan, trapped: Option<&Trapped>) -> Re
     if let Some((dev, ino)) = plan.identity.filter(|_| plan.exec_path == plan.host_prog) {
         rec.text(b'i', format!("{dev}:{ino}").as_bytes());
     }
+    // The guest-stub trampoline opens the program in the view, by its guest path.
+    let path = if trapped.is_some() {
+        &plan.guest_prog
+    } else {
+        &plan.exec_path
+    };
     if let Some(t) = trapped {
         rec.text(b'm', t.mailbox.to_string().as_bytes());
         rec.text(b'x', &t.execfn);
@@ -248,7 +255,7 @@ pub fn write_record(tgid: i32, plan: &ExecPlan, trapped: Option<&Trapped>) -> Re
                 for a in &plan.argv {
                     rec.text(b'-', a);
                 }
-                rec.text(b'p', &plan.exec_path);
+                rec.text(b'p', path);
                 if let Some(env) = &t.env {
                     rec.text(b'e', env.len().to_string().as_bytes());
                     for e in env {
@@ -278,14 +285,14 @@ pub fn write_record(tgid: i32, plan: &ExecPlan, trapped: Option<&Trapped>) -> Re
         None if trapped.is_some() && plan.prefix == 1 => {
             rec.text(b'A', b"0");
             rec.text(b'k', b"");
-            rec.text(b'p', &plan.exec_path);
+            rec.text(b'p', path);
         }
         None => {
             rec.text(b'A', plan.prefix.to_string().as_bytes());
             for a in &plan.argv[..plan.prefix] {
                 rec.text(b'-', a);
             }
-            rec.text(b'p', &plan.exec_path);
+            rec.text(b'p', path);
         }
     }
     std::fs::write(dir.join(format!("r{tgid}")), rec.bytes).map_err(|e| e.raw_os_error().unwrap_or(libc::EIO))

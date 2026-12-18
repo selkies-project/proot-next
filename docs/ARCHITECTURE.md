@@ -350,7 +350,9 @@ named in the record, arms the handler, and tells the supervisor with a
 completed (the program recorded for `/proc/self/exe`, a nested view
 entered).  That has to be a real syscall: container runtimes' profiles
 refuse unknown numbers, and their refusal outranks the notification.  Then
-it maps the program the way `binfmt_elf` would: a position-independent
+it opens the program by the guest path the record names, through an
+ordinary, trapped `open` translated in the view the process now runs in,
+and maps it the way `binfmt_elf` would: a position-independent
 file wherever `mmap` finds room, aligned to its segments, a fixed-address
 one only where nothing is mapped, in pages of the size the kernel reports,
 the bss past the last file page anonymous.  The
