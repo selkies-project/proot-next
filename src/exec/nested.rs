@@ -115,8 +115,9 @@ pub enum EnvSource {
 }
 
 /// The requesting tracee, as the command-line parsers see it.
-/// A host path the requester's view gave, with the device and inode of the object it reached.
-type Source = (Vec<u8>, (u64, u64));
+/// A host path the requester's view gave, with the device and inode of the object it reached
+/// and the path as the requester named it.
+type Source = (Vec<u8>, (u64, u64), Vec<u8>);
 
 struct Tracee<'a> {
     view: &'a View,
@@ -143,7 +144,9 @@ impl Host for Tracee<'_> {
     fn host_path(&self, path: &[u8]) -> Vec<u8> {
         if let Ok(r) = crate::fs::translate::translate(&self.view.fs, self.pid, libc::AT_FDCWD, path, true) {
             if let Ok(id) = r.identity() {
-                self.sources.borrow_mut().push((r.host.clone(), id));
+                self.sources
+                    .borrow_mut()
+                    .push((r.host.clone(), id, path.to_vec()));
             }
             return r.host;
         }
@@ -241,19 +244,19 @@ fn read_bounded(path: String) -> std::io::Result<Vec<u8>> {
 
 /// The first binding of the nested launch whose source the requester's view reached as one
 /// object and whose host side now holds another, as a parent swapped between the two walks
-/// makes it: the source as the requester named it on the host. Each such binding's object is
-/// pinned here, so what is checked is what the nested view uses.
+/// makes it: the source as the requester named it, never the host path it reached.  Each such
+/// binding's object is pinned here, so what is checked is what the nested view uses.
 fn changed_source(tracee: &Tracee, config: &Config, nested: &View) -> Option<Vec<u8>> {
     let sources = tracee.sources.borrow();
     for b in &config.bindings {
-        let Some((_, id)) = sources.iter().find(|(h, _)| *h == b.host) else {
+        let Some((_, id, named)) = sources.iter().find(|(h, ..)| *h == b.host) else {
             continue;
         };
         let held = nested
             .fs
             .binding_identity(&crate::fs::binding::resolve_host(&b.host));
         if held != Some(*id) {
-            return Some(b.host.clone());
+            return Some(named.clone());
         }
     }
     None
@@ -670,7 +673,8 @@ mod tests {
     use super::*;
 
     /// A nested binding whose source was swapped for another directory between the requester's
-    /// walk and the nested view's is found, and one left alone is not.
+    /// walk and the nested view's is found, named as the requester named it, and one left alone
+    /// is not.
     #[test]
     fn a_source_swapped_after_the_requesters_walk_is_found() {
         let tmp = tempfile::Builder::new()
@@ -683,7 +687,15 @@ mod tests {
         }
         let procs = Arc::new(crate::procs::ProcTable::new(true));
         let cache = Arc::new(crate::fs::binding::DirCache::new());
-        let outer = View::new(&Config::default(), procs.clone(), cache.clone(), false);
+        let outer_config = Config {
+            bindings: vec![Binding {
+                host: t.as_os_str().as_bytes().to_vec(),
+                guest: b"/pn-outer".to_vec(),
+                read_only: false,
+            }],
+            ..Config::default()
+        };
+        let outer = View::new(&outer_config, procs.clone(), cache.clone(), false);
         let nested_with = |host: Vec<u8>| {
             let config = Config {
                 bindings: vec![Binding {
@@ -702,7 +714,7 @@ mod tests {
                 env: Vec::new(),
                 sources: Default::default(),
             };
-            let host = tracee.host_path(t.join("inside").as_os_str().as_bytes());
+            let host = tracee.host_path(b"/pn-outer/inside");
             if swap {
                 std::fs::rename(t.join("inside"), t.join("was-inside")).unwrap();
                 std::fs::rename(t.join("outside"), t.join("inside")).unwrap();
@@ -711,7 +723,11 @@ mod tests {
             changed_source(&tracee, &config, &nested)
         };
         assert_eq!(walk(false), None, "an unchanged source binds");
-        assert!(walk(true).is_some(), "a swapped source is refused");
+        assert_eq!(
+            walk(true),
+            Some(b"/pn-outer/inside".to_vec()),
+            "a swapped source is refused"
+        );
     }
 
     #[test]

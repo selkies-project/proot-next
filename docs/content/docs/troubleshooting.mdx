@@ -58,8 +58,10 @@ a directory where programs may run.
 
 ### `proot: exec shim: cannot execute ...`
 
-The trampoline could not exec the real program: the message carries the
-errno. The process exits 126, or 127 for a missing file, as a shell would.
+The trampoline could not exec the real program: the message names it by the
+path the guest gave it and carries the errno (`cannot load ...` in the
+guest-stub mode adds the reason). The process exits 126, or 127 for a missing
+file, as a shell would.
 
 ### `seccomp user notification is not available on this kernel or is filtered`
 

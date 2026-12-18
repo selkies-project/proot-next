@@ -134,6 +134,18 @@ pub struct Trampoline {
 }
 
 impl ExecPlan {
+    /// The program as its exec named it, or its canonical guest path where the exec named none.
+    ///
+    /// # Returns
+    /// What the kernel reports as `AT_EXECFN`, a guest path.
+    pub fn execfn(&self) -> &[u8] {
+        if self.user_path.is_empty() {
+            &self.guest_prog
+        } else {
+            &self.user_path
+        }
+    }
+
     /// A plan that only runs the trampoline for its message and exit code.
     ///
     /// # Arguments

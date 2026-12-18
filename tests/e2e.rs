@@ -905,6 +905,85 @@ fn rootfs_runs_shell_scripts_and_reports_guest_paths() {
     assert!(out.contains("NAME="), "{out}");
 }
 
+/// A program the kernel refuses is reported by the path the guest named it by, in every mode
+/// and through a nested launch, with its errno, and never by the host path of the rootfs or of
+/// the binding it is under.
+#[test]
+fn a_refused_program_is_reported_by_its_guest_path() {
+    let d = tmpdir("refused");
+    let host = d.path().join("hostdir");
+    std::fs::create_dir(&host).unwrap();
+    let mut elf = std::fs::read(
+        repo()
+            .join("src/exec/shim/bin")
+            .join(format!("shim-{}", std::env::consts::ARCH)),
+    )
+    .unwrap();
+    // `EM_NONE`: no machine, and no `binfmt_misc` emulator, takes it.
+    elf[18..20].copy_from_slice(&0u16.to_le_bytes());
+    std::fs::write(host.join("prog"), elf).unwrap();
+    chmod_x(&host.join("prog"));
+    let p = proot();
+    let (p, host) = (p.to_str().unwrap(), host.to_str().unwrap());
+    let rootfs = std::env::var("PROOT_TEST_ROOTFS").ok();
+    let mut modes = vec![("PROOT_NO_PTRACE", "1")];
+    if cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
+        modes.push(("PROOT_GUEST_STUB", "force"));
+    }
+    if !no_ptrace_suite() {
+        modes.push(("PROOT_NO_PTRACE", "0"));
+    }
+    for (key, value) in modes {
+        for root in std::iter::once("/").chain(rootfs.as_deref()) {
+            let bind = format!("{host}:/data");
+            let pn_proot = format!("{p}:/pn-proot");
+            let cases: [(&[&str], &str); 2] = [
+                (&["/bin/sh", "-c", "/data/prog; echo rc=$?"], "/data/prog"),
+                (
+                    &[
+                        "-b",
+                        &pn_proot,
+                        "/pn-proot",
+                        "-r",
+                        "/",
+                        "-b",
+                        "/data:/d2",
+                        "/d2/prog",
+                    ],
+                    "/d2/prog",
+                ),
+            ];
+            for (args, named) in cases {
+                let o = Command::new(p)
+                    .env(key, value)
+                    .current_dir("/")
+                    .args(["-r", root, "-b", &bind])
+                    .args(args)
+                    .stdin(Stdio::null())
+                    .output()
+                    .expect("spawn proot");
+                let out = format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&o.stdout),
+                    String::from_utf8_lossy(&o.stderr)
+                );
+                let context = format!("{key}={value} -r {root} {args:?}: {out}");
+                assert!(out.contains(&format!("{named}: ")), "{context}");
+                assert!(
+                    out.contains("errno 8") || out.contains("Exec format error"),
+                    "{context}"
+                );
+                assert!(
+                    o.status.code() == Some(126) || out.contains("rc=126"),
+                    "{context}"
+                );
+                assert!(!out.contains(host), "{context}");
+                assert!(root == "/" || !out.contains(root), "{context}");
+            }
+        }
+    }
+}
+
 #[test]
 fn fake_root_identity_and_privilege_drop() {
     let script = r#"import os

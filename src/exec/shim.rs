@@ -17,7 +17,9 @@
 //! arms the guest stub and loads the program in place rather than exec'ing
 //! it (see `guest_stub`); its record then names the program by its guest
 //! path, which the trampoline opens in the view, and also the mailbox
-//! descriptor, the `AT_EXECFN` path and the process name, see [`Trapped`].
+//! descriptor and the process name, see [`Trapped`].  Every record names the
+//! program as the caller did, for `AT_EXECFN` and for the trampoline's
+//! messages, which reach the guest and so never carry a host path.
 //!
 //! Outside the guest-stub mode a dynamically linked program of the host's
 //! machine is exec'd through a copy of the trampoline installed as `l`, the
@@ -227,6 +229,7 @@ pub fn write_record(tgid: i32, plan: &ExecPlan, trapped: Option<&Trapped>) -> Re
     if let Some((dev, ino)) = plan.identity.filter(|_| plan.exec_path == plan.host_prog) {
         rec.text(b'i', format!("{dev}:{ino}").as_bytes());
     }
+    rec.text(b'x', plan.execfn());
     // The guest-stub trampoline opens the program in the view, by its guest path.
     let path = if trapped.is_some() {
         &plan.guest_prog
@@ -235,7 +238,6 @@ pub fn write_record(tgid: i32, plan: &ExecPlan, trapped: Option<&Trapped>) -> Re
     };
     if let Some(t) = trapped {
         rec.text(b'm', t.mailbox.to_string().as_bytes());
-        rec.text(b'x', &t.execfn);
         rec.text(b'n', &t.name);
         if t.narrow {
             rec.text(b'w', b"");
@@ -303,8 +305,6 @@ pub fn write_record(tgid: i32, plan: &ExecPlan, trapped: Option<&Trapped>) -> Re
 pub struct Trapped {
     /// The mailbox descriptor installed in the process.
     pub mailbox: i32,
-    /// The path to report as `AT_EXECFN`: the one the caller named.
-    pub execfn: Vec<u8>,
     /// The process name the kernel would give, at most 15 bytes.
     pub name: Vec<u8>,
     /// The program is 32-bit: `e` hands the record to `e32`.

@@ -14,8 +14,9 @@
 //! one-byte tag and a value; text values end in a NUL.  `v2` comes first.
 //! `A<n>` gives `n` leading arguments (tagged `-`) to put before this
 //! program's own `argv[1..]`; `a<n>` gives the complete vector.  `p` is the
-//! path to exec, `e<n>` an environment replacing the inherited one, `c` a
-//! directory to enter, `s` asks for a new session, `d` to die with the
+//! path to exec, `x` the program as the guest named it, the only name a
+//! message gives it, `e<n>` an environment replacing the inherited one, `c`
+//! a directory to enter, `s` asks for a new session, `d` to die with the
 //! parent, `S` carries a classic BPF program to install, `I` a descriptor
 //! to receive `{"child-pid": N}`, `J` one to receive that and later
 //! `{"exit-code": N}`, for which this program forks and its parent stays to
@@ -23,13 +24,12 @@
 //! `O<code>:<text>` print on stderr or stdout and exit with the code.
 //!
 //! In the guest-stub restricted mode (x86_64 and aarch64, with an i386 or
-//! 32-bit ARM build as `e32`)
-//! the record also carries `m`, the number of the mailbox descriptor the
-//! supervisor installed, `x`, the path to report as `AT_EXECFN`, `n`, the
-//! process name, `k` when the arguments start with this program's own
-//! `argv[0]` rather than after it, and `w` when the program is 32-bit: the
-//! 64-bit build then execs `e32` with its own vectors, leaving the record
-//! for it.
+//! 32-bit ARM build as `e32`) `p` is the program's guest path and `x` its
+//! `AT_EXECFN`; the record also carries `m`, the number of the mailbox
+//! descriptor the supervisor installed, `n`, the process name, `k` when the
+//! arguments start with this program's own `argv[0]` rather than after it,
+//! and `w` when the program is 32-bit: the 64-bit build then execs `e32`
+//! with its own vectors, leaving the record for it.
 //! The program is then not exec'd but loaded in place (see `loader`), with
 //! the `SIGSYS` handler of `stub` armed first, and the supervisor is told
 //! the exec happened before anything is translated in its name.  This
@@ -438,7 +438,7 @@ struct Plan {
     exit: Option<(i32, *const u8, usize, bool)>,
     /// `m`: the mailbox descriptor, or -1 outside the guest-stub mode.
     mailbox: i32,
-    /// `x`: the path to report as `AT_EXECFN`, or null.
+    /// `x`: the program as the guest named it, for messages and `AT_EXECFN`, or null.
     execfn: *const c_char,
     /// `n`: the process name, or null.
     comm: *const c_char,
@@ -843,6 +843,11 @@ extern "C" fn main(argc: i32, argv: *const *const c_char, envp: *const *const c_
             envp
         };
         let path = core::slice::from_raw_parts(plan.path.cast::<u8>(), libc::strlen(plan.path));
+        let name = if plan.execfn.is_null() {
+            &[][..]
+        } else {
+            core::slice::from_raw_parts(plan.execfn.cast::<u8>(), libc::strlen(plan.execfn))
+        };
         #[cfg(any(
             target_arch = "x86_64",
             target_arch = "x86",
@@ -855,30 +860,30 @@ extern "C" fn main(argc: i32, argv: *const *const c_char, envp: *const *const c_
             }
             let fd = loader::open_regular(plan.path);
             if fd < 0 {
-                return cannot(path, b"execute", -fd);
+                return cannot(name, b"execute", -fd);
             }
             if let Err(e) = is_object(fd, plan.identity) {
-                return cannot(path, b"execute", e);
+                return cannot(name, b"execute", e);
             }
             let f = loader::run(fd, plan.argc, out.cast_const(), env, envp, plan.execfn);
-            return load_failed(path, f);
+            return load_failed(name, f);
         }
         if plan.identity.is_some() {
             // The object the supervisor's view resolved, and nothing a parent swapped since puts
             // at that path: its directory is opened and the program checked in it, then executed
             // by its name in that same directory, which the kernel names it by as a path exec does.
             let e = exec_checked(path, out.cast_const(), env, plan.identity);
-            return cannot(path, b"execute", e);
+            return cannot(name, b"execute", e);
         }
         libc::execve(plan.path, out.cast_const(), env);
-        cannot(path, b"execute", *libc::__errno_location())
+        cannot(name, b"execute", *libc::__errno_location())
     }
 }
 
 /// Reports a program that could not be run.
 ///
 /// # Arguments
-/// * `path` - The program.
+/// * `path` - The program, as the guest names it.
 /// * `what` - The verb that failed.
 /// * `e` - The errno.
 ///

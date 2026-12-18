@@ -350,16 +350,10 @@ pub fn plan_first_trapped(
 /// # Errors
 /// Errno from writing the record.
 fn commit_trapped(ctx: &Ctx, tgid: i32, plan: &ExecPlan, mailbox: i32, narrow: bool) -> Result<()> {
-    let execfn = if plan.user_path.is_empty() {
-        plan.guest_prog.clone()
-    } else {
-        plan.user_path.clone()
-    };
     let mut name = exec::exec_name(&plan.user_path, &plan.guest_prog).to_vec();
     name.truncate(15);
     let trapped = Trapped {
         mailbox,
-        execfn,
         name,
         narrow,
     };
