@@ -462,7 +462,7 @@ dependencies = [
 
 [[package]]
 name = "proot-next"
-version = "0.3.11"
+version = "0.3.12"
 dependencies = [
  "codspeed-criterion-compat",
  "libc",
