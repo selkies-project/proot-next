@@ -5,14 +5,15 @@
 //! honest), clone/fork events (to copy bookkeeping to the child), and
 //! `PTRACE_EVENT_STOP` for group-stops and freshly attached children.  A
 //! group-stop gets `PTRACE_LISTEN` so job control keeps working; every other
-//! stop is resumed.  Signal-delivery stops are forwarded unchanged.
+//! stop is resumed.  Signal-delivery stops are forwarded unchanged, the arguments
+//! of the syscall they interrupt the guest's own again.
 
 use crate::note;
 use crate::state::Ctx;
 use crate::sys::{errno, strerror};
 use crate::syscall::traced;
 use crate::tracee::ptrace;
-use crate::tracee::regs::Regs;
+use crate::tracee::regs::{Moved, Regs};
 use std::sync::Arc;
 
 /// Runs the loop until every tracee has exited.
@@ -35,6 +36,8 @@ pub fn run(ctx: &Arc<Ctx>, root: i32) -> i32 {
     // it: run on, it would exec in no view, and the event would then
     // overwrite what its exec recorded (`/proc/self/exe` read as the parent).
     let mut unregistered: std::collections::HashSet<i32> = std::collections::HashSet::new();
+    // Tracees whose last traced syscall had its arguments replaced.
+    let mut moved: std::collections::HashMap<i32, Moved> = std::collections::HashMap::new();
     loop {
         let mut status = 0;
         let pid = unsafe { libc::waitpid(-1, &mut status, libc::__WALL) };
@@ -58,6 +61,7 @@ pub fn run(ctx: &Arc<Ctx>, root: i32) -> i32 {
             }
             ctx.forget(pid);
             tracees.remove(&pid);
+            moved.remove(&pid);
             // A creator killed in its fork stop never reports the event: a
             // child left waiting for it goes on with no state copied.
             unregistered.retain(|&child| {
@@ -90,6 +94,10 @@ pub fn run(ctx: &Arc<Ctx>, root: i32) -> i32 {
                     if let Err(e) = regs.commit() {
                         note!(ctx, 1, "pid {pid}: setregs: {}", strerror(e));
                     }
+                    match regs.moved() {
+                        Some(m) => moved.insert(pid, m),
+                        None => moved.remove(&pid),
+                    };
                 }
                 Err(e) => note!(ctx, 1, "pid {pid}: getregs: {}", strerror(e)),
             },
@@ -148,6 +156,14 @@ pub fn run(ctx: &Arc<Ctx>, root: i32) -> i32 {
             0 => {
                 // Signal-delivery stop: the tracee gets exactly what it was sent.
                 deliver = sig;
+                if let Some(m) = moved.remove(&pid)
+                    && let Ok(mut regs) = Regs::fetch(pid)
+                {
+                    regs.restore(&m);
+                    if let Err(e) = regs.commit() {
+                        note!(ctx, 1, "pid {pid}: setregs: {}", strerror(e));
+                    }
+                }
                 let mut si_code = 0;
                 if matches!(
                     sig,

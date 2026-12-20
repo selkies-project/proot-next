@@ -243,6 +243,15 @@ mod arch {
     }
 }
 
+/// The address argument of a syscall the supervisor replaced at its entry, and where it was made.
+#[derive(Clone, Copy)]
+pub struct Moved {
+    nr: i64,
+    ip: u64,
+    guest: [u64; 2],
+    placed: [u64; 2],
+}
+
 /// Registers of a tracee stopped at syscall entry, with pending edits.
 #[derive(Clone)]
 pub struct Regs {
@@ -328,6 +337,35 @@ impl Regs {
         let addr = base.saturating_sub(size) & !0xf;
         self.scratch_used = sp - addr;
         addr
+    }
+
+    /// What [`Regs::restore`] undoes of the edits: the second and third argument, an address and
+    /// its length, where the syscall still runs.
+    pub fn moved(&self) -> Option<Moved> {
+        let args = |r: &arch::Raw| [arch::arg(r, 1), arch::arg(r, 2)];
+        let (guest, placed) = (args(&self.orig), args(&self.cur));
+        (guest != placed && self.sysnum() >= 0).then(|| Moved {
+            nr: self.sysnum(),
+            ip: self.ip(),
+            guest,
+            placed,
+        })
+    }
+
+    /// Gives the guest its own arguments back at the stop for a signal that interrupted the
+    /// syscall they were replaced in.  Its handler's frame goes over the scratch space they
+    /// point to, so a restart has to come through the entry stop again with the guest's.
+    /// Elsewhere, where the registers are not that syscall's any more, nothing changes.
+    pub fn restore(&mut self, moved: &Moved) {
+        // A restart is prepared with the instruction pointer back on the syscall on aarch64.
+        let back = moved.ip.wrapping_sub(self.ip());
+        if self.sysnum() == moved.nr
+            && matches!(back, 0 | 2 | 4)
+            && [self.arg(1), self.arg(2)] == moved.placed
+        {
+            self.set_arg(1, moved.guest[0]);
+            self.set_arg(2, moved.guest[1]);
+        }
     }
 
     /// Writes the modified registers back if anything changed.

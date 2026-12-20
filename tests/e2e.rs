@@ -1221,8 +1221,7 @@ fn signals_landing_on_queued_notifications_do_not_stop_the_pool() {
 
 /// A signal the guest handles ends a `connect` that waits on a full queue, as it does natively,
 /// with `SA_RESTART` waiting on and without it failing with `EINTR`; room in the queue ends the
-/// wait as well, with a blocking socket.  With ptrace the call is the guest's own, and only its
-/// end by a signal is compared.
+/// wait as well, with a blocking socket.
 #[test]
 fn a_waiting_connect_takes_signals_and_room() {
     let script = r#"import ctypes, errno, os, signal, socket, sys, threading, time
@@ -1275,11 +1274,9 @@ print(result, 0.5 < took < 3, s.getblocking(), os.get_blocking(s.fileno()))
             .stdin(Stdio::null())
             .output()
             .expect("spawn proot");
-        let lines = if value == "0" { 1 } else { 2 };
-        let first = |s: &str| s.lines().take(lines).collect::<Vec<_>>().join("\n");
         assert_eq!(
-            first(&stdout(&o)),
-            first(&native),
+            stdout(&o),
+            native,
             "{key}={value}: {}",
             String::from_utf8_lossy(&o.stderr)
         );
