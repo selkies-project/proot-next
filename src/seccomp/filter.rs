@@ -392,6 +392,11 @@ fn build_tiers(t64: &Table, t32: &Table, trace_ret: Option<u32>) -> Vec<SockFilt
 /// Must run in the child, after `PR_SET_NO_NEW_PRIVS` and `PTRACE_TRACEME`,
 /// before `execve`.  Async-signal-safe: no allocation.
 ///
+/// A signal handled while a notification waits fails its syscall with
+/// `EINTR` where the handler has no `SA_RESTART`, an answer `open` or `fork`
+/// never gives natively.  From Linux 5.19 the kernel holds such a signal
+/// back once the notification is received; before, the flag is refused.
+///
 /// # Arguments
 /// * `program` - Filter from [`build`].
 ///
@@ -402,15 +407,21 @@ pub fn install(program: &[SockFilter]) -> Result<i32> {
         len: program.len() as u16,
         filter: program.as_ptr(),
     };
-    let fd = unsafe {
-        libc::syscall(
-            libc::SYS_seccomp,
-            SECCOMP_SET_MODE_FILTER,
-            SECCOMP_FILTER_FLAG_NEW_LISTENER,
-            &prog as *const _,
-        )
+    let listen = |flags: u64| {
+        check(unsafe {
+            libc::syscall(
+                libc::SYS_seccomp,
+                SECCOMP_SET_MODE_FILTER,
+                SECCOMP_FILTER_FLAG_NEW_LISTENER | flags,
+                &prog as *const _,
+            )
+        })
+        .map(|fd| fd as i32)
     };
-    check(fd).map(|fd| fd as i32)
+    match listen(SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV) {
+        Err(libc::EINVAL) => listen(0),
+        fd => fd,
+    }
 }
 
 /// Decodes a raw classic-BPF program as bubblewrap receives it on `--seccomp FD`.

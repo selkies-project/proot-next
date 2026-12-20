@@ -43,7 +43,7 @@ use crate::guest_stub::layout;
 use crate::note;
 use crate::seccomp::notify::{addfd, addfd_at, reply_continue};
 use crate::state::Ctx;
-use crate::sys::{Result, errno};
+use crate::sys::{Result, check, errno};
 use crate::syscall::notify::{Outcome, Req};
 use crate::syscall::nr::*;
 use std::ffi::{CString, OsStr};
@@ -590,8 +590,9 @@ fn do_chroot(r: &Req) -> Result<Outcome> {
 /// since the socket calls have no `dirfd` form: the parents cannot be
 /// redirected, while the kernel resolves the final name itself, so a
 /// symlink the guest swaps in there during a `connect` is followed.
-/// Options set on the old socket before this call, and a `bind` made before
-/// a `connect`, do not carry over.  A descriptor that is not a unix socket
+/// A `connect` that would wait for room in the listener's queue waits in
+/// [`connect_waiting`].  Options set on the old socket before this call, and a
+/// `bind` made before a `connect`, do not carry over.  A descriptor that is not a unix socket
 /// is left to the kernel, which reports the mismatch.
 ///
 /// # Arguments
@@ -631,7 +632,12 @@ fn do_sockaddr(r: &Req, sockfd: i32, addr: u64, len: usize, connect: bool) -> Re
     let new = unsafe {
         libc::socket(
             libc::AF_UNIX,
-            kind | libc::SOCK_CLOEXEC | if nonblock { libc::SOCK_NONBLOCK } else { 0 },
+            kind | libc::SOCK_CLOEXEC
+                | if connect || nonblock {
+                    libc::SOCK_NONBLOCK
+                } else {
+                    0
+                },
             0,
         )
     };
@@ -649,18 +655,14 @@ fn do_sockaddr(r: &Req, sockfd: i32, addr: u64, len: usize, connect: bool) -> Re
     r.valid().inspect_err(|_| unsafe {
         libc::close(new);
     })?;
-    let rc = unsafe {
-        if connect {
-            libc::connect(new, sun_ptr, sun_len)
-        } else {
-            libc::bind(new, sun_ptr, sun_len)
-        }
+    let done = if connect {
+        connect_waiting(r, new, sun_ptr, sun_len, nonblock)
+    } else {
+        check(unsafe { libc::bind(new, sun_ptr, sun_len) } as i64).map(|_| ())
     };
-    if rc < 0 {
-        let e = errno();
-        unsafe { libc::close(new) };
-        return Err(e);
-    }
+    done.inspect_err(|_| unsafe {
+        libc::close(new);
+    })?;
     note!(
         r.ctx,
         2,
@@ -675,6 +677,75 @@ fn do_sockaddr(r: &Req, sockfd: i32, addr: u64, len: usize, connect: bool) -> Re
     })?;
     addfd_at(r.listener, r.id, new, sockfd, cloexec)?;
     Ok(Outcome::Value(Ok(0)))
+}
+
+/// Connects the non-blocking `new` for a tracee, waiting as a blocking socket does.
+///
+/// A `connect` waits while the listener's queue is full, and a signal ends that wait.  The
+/// tracee's own call cannot be interrupted once its notification is received, so the wait is
+/// made of attempts between which the tracee is looked at.
+///
+/// # Arguments
+/// * `r` - The notification.
+/// * `new` - The socket to connect, `O_NONBLOCK`; blocking again on return unless `nonblock`.
+/// * `addr` - The address.
+/// * `len` - Its length.
+/// * `nonblock` - The tracee's own socket is non-blocking.
+///
+/// # Errors
+/// The errno of `connect`, [`signal_due`]'s, or `DROPPED` for a tracee that is gone.
+fn connect_waiting(
+    r: &Req,
+    new: i32,
+    addr: *const libc::sockaddr,
+    len: libc::socklen_t,
+    nonblock: bool,
+) -> Result<()> {
+    let mut pause = Duration::from_micros(250);
+    while unsafe { libc::connect(new, addr, len) } < 0 {
+        let e = errno();
+        if e != libc::EAGAIN || nonblock {
+            return Err(e);
+        }
+        r.valid()?;
+        if let Some(e) = signal_due(r.pid) {
+            return Err(e);
+        }
+        std::thread::sleep(pause);
+        pause = (pause * 2).min(Duration::from_millis(20));
+    }
+    if !nonblock {
+        check(unsafe { libc::fcntl(new, libc::F_SETFL, libc::O_RDWR) } as i64)?;
+    }
+    Ok(())
+}
+
+/// The errno that ends a tracee's wait where a signal is due to it, `None` where none is.
+///
+/// `ERESTARTSYS` has the kernel restart the call or answer `EINTR`, as the handler asks; it is
+/// only for a thread that takes the signal itself, as any other would see the number.  A
+/// signal to a process of several threads may be another's, so that answer is `EINTR`.
+///
+/// # Arguments
+/// * `tid` - Tracee thread id.
+fn signal_due(tid: u32) -> Option<i32> {
+    const ERESTARTSYS: i32 = 512;
+    let status = std::fs::read_to_string(format!("/proc/{tid}/status")).ok()?;
+    let field = |name: &str, radix: u32| {
+        status
+            .lines()
+            .find_map(|l| l.strip_prefix(name))
+            .and_then(|v| u64::from_str_radix(v.trim(), radix).ok())
+            .unwrap_or(0)
+    };
+    let open = !field("SigBlk:", 16);
+    if field("SigPnd:", 16) & open != 0 {
+        return Some(ERESTARTSYS);
+    }
+    (field("ShdPnd:", 16) & open != 0).then(|| match field("Threads:", 10) {
+        1 => ERESTARTSYS,
+        _ => libc::EINTR,
+    })
 }
 
 /// Type and descriptor flags of a tracee's unix socket.

@@ -72,6 +72,8 @@ pub const SECCOMP_IOCTL_NOTIF_SEND: u64 = 0xc018_2101;
 pub const SECCOMP_IOCTL_NOTIF_ID_VALID: u64 = 0x4008_2102;
 pub const SECCOMP_IOCTL_NOTIF_ADDFD: u64 = 0x4018_2103;
 pub const SECCOMP_FILTER_FLAG_NEW_LISTENER: u64 = 1 << 3;
+/// `seccomp(2)`: once a notification is received, only a fatal signal ends its wait (Linux 5.19).
+pub const SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV: u64 = 1 << 5;
 pub const SECCOMP_USER_NOTIF_FLAG_CONTINUE: u32 = 1;
 pub const SECCOMP_ADDFD_FLAG_SETFD: u32 = 1;
 pub const SECCOMP_ADDFD_FLAG_SEND: u32 = 2;

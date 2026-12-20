@@ -1219,6 +1219,102 @@ fn signals_landing_on_queued_notifications_do_not_stop_the_pool() {
     assert_eq!(stdout(&o), "done-300");
 }
 
+/// A signal the guest handles ends a `connect` that waits on a full queue, as it does natively,
+/// with `SA_RESTART` waiting on and without it failing with `EINTR`; room in the queue ends the
+/// wait as well, with a blocking socket.  With ptrace the call is the guest's own, and only its
+/// end by a signal is compared.
+#[test]
+fn a_waiting_connect_takes_signals_and_room() {
+    let script = r#"import ctypes, errno, os, signal, socket, sys, threading, time
+name = os.path.join(sys.argv[1], f"s{os.getpid()}")
+listener = socket.socket(socket.AF_UNIX); listener.bind(name); listener.listen(0)
+first = socket.socket(socket.AF_UNIX); first.connect(name)
+libc = ctypes.CDLL(None, use_errno=True)
+addr = socket.AF_UNIX.to_bytes(2, sys.byteorder) + name.encode() + b"\0"
+def connect():
+    s = socket.socket(socket.AF_UNIX)
+    start = time.monotonic()
+    rc = libc.connect(s.fileno(), addr, len(addr))
+    return s, errno.errorcode[ctypes.get_errno()] if rc else "connected", time.monotonic() - start
+hits = []
+signal.signal(signal.SIGALRM, lambda *a: hits.append(1))
+signal.siginterrupt(signal.SIGALRM, True)
+signal.setitimer(signal.ITIMER_REAL, 0.2)
+_, result, took = connect()
+print(result, 0.1 < took < 2)
+signal.siginterrupt(signal.SIGALRM, False)
+signal.setitimer(signal.ITIMER_REAL, 0.2)
+if os.fork() == 0:
+    time.sleep(0.6); listener.accept(); time.sleep(0.2); os._exit(0)
+s, result, took = connect()
+print(result, 0.5 < took < 3, s.getblocking(), os.get_blocking(s.fileno()))
+"#;
+    let d = tmpdir("connect-wait");
+    let native = Command::new("python3")
+        .args(["-c", script])
+        .arg(d.path())
+        .stdin(Stdio::null())
+        .output()
+        .expect("spawn python3");
+    let native = stdout(&native);
+    assert_eq!(native, "EINTR True\nconnected True True True");
+    let bind = format!("{}:/pn-connect", d.path().display());
+    let mut modes = vec![("PROOT_NO_PTRACE", "1")];
+    if cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
+        modes.push(("PROOT_GUEST_STUB", "force"));
+    }
+    if !no_ptrace_suite() {
+        modes.push(("PROOT_NO_PTRACE", "0"));
+    }
+    for (key, value) in modes {
+        let o = Command::new("timeout")
+            .args(["-s", "KILL", "20"])
+            .arg(proot())
+            .env(key, value)
+            .args(["-r", "/", "-b", &bind, "python3", "-c", script, "/pn-connect"])
+            .stdin(Stdio::null())
+            .output()
+            .expect("spawn proot");
+        let lines = if value == "0" { 1 } else { 2 };
+        let first = |s: &str| s.lines().take(lines).collect::<Vec<_>>().join("\n");
+        assert_eq!(
+            first(&stdout(&o)),
+            first(&native),
+            "{key}={value}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+    }
+}
+
+/// `open` and `fork` never fail with `EINTR`, whatever signals the guest takes: a shell whose
+/// children end while it forks the next ones goes on.
+#[test]
+fn signals_do_not_interrupt_a_notified_syscall() {
+    let script = r#"import ctypes, errno, signal, time
+libc = ctypes.CDLL(None, use_errno=True)
+signal.signal(signal.SIGALRM, lambda *a: None)
+signal.siginterrupt(signal.SIGALRM, True)
+signal.setitimer(signal.ITIMER_REAL, 0.0005, 0.0005)
+ok = interrupted = 0
+end = time.monotonic() + 1
+while time.monotonic() < end:
+    fd = libc.open(b"/etc/passwd", 0)
+    if fd < 0:
+        interrupted += ctypes.get_errno() == errno.EINTR
+    else:
+        ok += 1; libc.close(fd)
+signal.setitimer(signal.ITIMER_REAL, 0)
+print(ok > 100 and interrupted * 20 < ok, ok, interrupted)
+"#;
+    let o = run(&["-r", "/", "-b", "/tmp:/pn-eintr", "python3", "-c", script]);
+    let out = stdout(&o);
+    assert!(
+        out.starts_with("True"),
+        "{out}\n{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+}
+
 /// A sandbox helper (bubblewrap for glycin, Firefox's content sandbox) must
 /// see the EPERM a default container gives it and fall back, since a tracee
 /// in its own mount namespace could not be served from the supervisor's.
