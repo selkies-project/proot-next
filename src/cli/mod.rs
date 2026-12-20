@@ -96,7 +96,10 @@ const RECOMMENDED_S: &[&str] = &[
 /// # Errors
 /// [`CliError::Exit`] after `--help`/`--version`, [`CliError::Usage`] otherwise.
 pub fn parse(args: Vec<OsString>, host: &dyn Host) -> Result<Config, CliError> {
-    let mut cfg = Config::default();
+    let mut cfg = Config {
+        root: host.host_path(b"/"),
+        ..Config::default()
+    };
     let mut it = args.into_iter().peekable();
     let mut cwd_set = false;
     while let Some(a) = it.peek().cloned() {

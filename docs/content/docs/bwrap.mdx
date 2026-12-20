@@ -34,7 +34,7 @@ bindings:
 |---|---|
 | `--bind`, `--dev-bind`, `--ro-bind`, the `-try` variants, `--bind-fd`, `--ro-bind-fd` | Bindings. Read-only ones refuse writes with `EROFS`, including `mkdir`, `unlink`, `rename` and `chmod`, by path or through a `/proc/self/fd` link, unless the file has a writable path too; a hard link out of one fails with `EXDEV`. A change of mode, owner, times, or attributes made on an open descriptor itself (`fchmod`, `futimens`) is not refused. |
 | `--remount-ro` | Marks the matching binding read-only. |
-| `--proc`, `--dev` | Bindings of the host's `/proc` and `/dev`. |
+| `--proc`, `--dev` | Bindings of the host's `/proc` and `/dev`, or, inside a guest, of the guest's. |
 | `--dir`, `--tmpfs`, `--mqueue`, `--symlink`, `--file`, `--bind-data`, `--ro-bind-data`, `--perms`, `--chmod` | Created in the private root. `--size` is ignored. |
 | `--chdir`, `--setenv`, `--unsetenv`, `--clearenv`, `--argv0`, `--args` | As in bwrap. |
 | `--seccomp`, `--add-seccomp-fd` | The program is installed in the child after proot-next's own filter. `ERRNO` outranks notification, so a caller's denials still apply. |

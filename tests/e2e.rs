@@ -1341,6 +1341,81 @@ fn nested_proot_runs_in_a_view_of_its_own() {
     );
 }
 
+/// A nested launch sees no more than the view it was asked from: with no `-r` its root is the
+/// requester's `/`, as with `-r /`, and bwrap's `--proc` and `--dev` are the requester's.
+#[test]
+fn a_nested_launch_takes_its_defaults_from_the_requesters_view() {
+    let tmp = tmpdir("nested-defaults");
+    let d = tmp.path().to_path_buf();
+    let root = d.join("root");
+    for dir in ["etc", "work"] {
+        std::fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    std::fs::write(root.join("etc/pn-where"), "guest\n").unwrap();
+    for (dir, file) in [("fakeproc", "version"), ("fakedev", "pn-dev")] {
+        std::fs::create_dir_all(d.join(dir)).unwrap();
+        std::fs::write(d.join(dir).join(file), format!("{dir}\n")).unwrap();
+    }
+    std::fs::write(d.join("outside"), "host\n").unwrap();
+    let build = proot().parent().unwrap().to_path_buf();
+    std::os::unix::fs::symlink(proot(), root.join("work/bwrap")).unwrap();
+    let p = proot();
+    let binds = ["/bin", "/usr", "/lib", "/lib64"]
+        .iter()
+        .filter(|b| Path::new(b).exists())
+        .copied()
+        .collect::<Vec<_>>();
+    let nested_binds = binds.iter().map(|b| format!("-b {b} ")).collect::<String>();
+    let bwrap_binds = binds
+        .iter()
+        .map(|b| format!("--ro-bind {b} {b} "))
+        .collect::<String>();
+    let script = format!(
+        "{p} {nested_binds} /bin/cat /etc/pn-where; {p} {nested_binds} /bin/cat {outside} 2>&1; \
+         /work/bwrap {bwrap_binds} --proc /proc --dev /dev /bin/cat /proc/version /dev/pn-dev",
+        p = p.display(),
+        outside = d.join("outside").display(),
+    );
+    for mode in ["0", "1"] {
+        if mode == "0" && no_ptrace_suite() {
+            continue;
+        }
+        let mut c = Command::new(&p);
+        c.env("PROOT_NO_PTRACE", mode)
+            .env_remove("LD_PRELOAD")
+            .arg("-r")
+            .arg(&root);
+        for b in &binds {
+            c.args(["-b", b]);
+        }
+        let o = c
+            .arg("-b")
+            .arg(&build)
+            .arg("-b")
+            .arg(format!("{}:/proc", d.join("fakeproc").display()))
+            .arg("-b")
+            .arg(format!("{}:/dev", d.join("fakedev").display()))
+            .args(["/bin/sh", "-c", &script])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let out = stdout(&o);
+        let lines: Vec<&str> = out.lines().collect();
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(lines.len(), 4, "no_ptrace={mode}: {out}\n{err}");
+        assert_eq!(lines[0], "guest", "no_ptrace={mode}: {out}\n{err}");
+        assert!(
+            lines[1].contains("No such file"),
+            "no_ptrace={mode}: {out}\n{err}"
+        );
+        assert_eq!(
+            &lines[2..],
+            ["fakeproc", "fakedev"],
+            "no_ptrace={mode}: {out}\n{err}"
+        );
+    }
+}
+
 /// GTK's glycin runs its image loaders through bwrap.  Inside a guest the
 /// symlink on the images' PATH, or the rootfs's own bubblewrap, is served as
 /// a nested launch: the container is materialized as at top level, the

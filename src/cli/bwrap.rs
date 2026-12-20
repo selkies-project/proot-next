@@ -377,11 +377,11 @@ fn apply_ops(
             }
             "--proc" => {
                 ensure_mount_point(root, a(0), true);
-                cfg.bindings.push(bind(b"/proc", a(0), false));
+                cfg.bindings.push(bind(&host.host_path(b"/proc"), a(0), false));
             }
             "--dev" => {
                 ensure_mount_point(root, a(0), true);
-                cfg.bindings.push(bind(b"/dev", a(0), false));
+                cfg.bindings.push(bind(&host.host_path(b"/dev"), a(0), false));
             }
             "--dir" | "--tmpfs" | "--mqueue" => {
                 let p = under_root_path(root, a(0));
