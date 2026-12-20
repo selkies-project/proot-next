@@ -37,16 +37,17 @@
 use crate::exec::nested::EnvSource;
 use crate::exec::shim::Trapped;
 use crate::exec::{self, ExecPlan, shim};
-use crate::fs::canon::RETRY;
+use crate::fs::canon::{RETRY, Resolved};
 use crate::fs::translate::{guest_dirfd_path, guest_fd_path, read_link, strip_deleted};
 use crate::guest_stub::layout;
 use crate::note;
-use crate::seccomp::notify::{addfd, addfd_at, reply_continue};
+use crate::seccomp::notify::{addfd, addfd_at, reply, reply_continue, reply_fd, still_valid};
 use crate::state::Ctx;
 use crate::sys::{Result, check, errno};
 use crate::syscall::notify::{Outcome, Req};
 use crate::syscall::nr::*;
-use std::ffi::{CString, OsStr};
+use std::ffi::{CStr, CString, OsStr};
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
@@ -826,6 +827,120 @@ pub fn open_fifo_in_tracee(
     orig.push(0);
     let form = if nofollow { Form::Dir } else { Form::File };
     transient_rewrite(r, path_addr, &orig, host, form)
+}
+
+/// Opens a FIFO for a tracee under ptrace, waiting for the other end on a thread of its own.
+///
+/// The alias [`open_fifo_in_tracee`] rewrites a path to is a name in the directory the
+/// no-ptrace modes pin, which a traced process is not in.  The thread opens without blocking
+/// and attempts again until the kernel would have let the open return: a reader is open, and
+/// counted as one, from the start, and waits for a writer to have come; a writer is refused
+/// with `ENXIO` until a reader has.  A signal due to the tracee ends the wait, as natively.
+///
+/// # Arguments
+/// * `r` - The notification, answered by the thread.
+/// * `resolved` - The FIFO.
+/// * `flags` - Host-form open flags, `O_RDONLY` or `O_WRONLY`.
+///
+/// # Errors
+/// The errno of reaching the FIFO or starting the thread.
+pub fn open_fifo_waiting(r: &Req, resolved: &Resolved, flags: i32) -> Result<Outcome> {
+    let (pin, path) = match resolved.pinned_object() {
+        Some((fd, path)) => (Some(fd), path),
+        None => (None, resolved.host.clone()),
+    };
+    let path = CString::new(path).map_err(|_| libc::EINVAL)?;
+    let (listener, id, tid) = (r.listener, r.id, r.pid);
+    std::thread::Builder::new()
+        .name("fifo".into())
+        .stack_size(64 * 1024)
+        .spawn(move || {
+            let _pin = pin;
+            let keep = flags & !(libc::O_CREAT | libc::O_EXCL | libc::O_TRUNC | libc::O_NOFOLLOW);
+            match fifo_end(listener, id, tid, &path, keep) {
+                Ok(fd) => reply_fd(listener, id, fd.into_raw_fd(), flags & libc::O_CLOEXEC != 0),
+                Err(super::notify::DROPPED) => {}
+                Err(e) => reply(listener, id, Err(e)),
+            }
+        })
+        .map_err(io_errno)?;
+    Ok(Outcome::Replied)
+}
+
+/// The wait of [`open_fifo_waiting`].
+///
+/// # Arguments
+/// * `listener` - Listener descriptor.
+/// * `id` - Notification id.
+/// * `tid` - Tracee thread id.
+/// * `path` - The FIFO.
+/// * `flags` - Open flags.
+///
+/// # Errors
+/// The errno of `open`, [`signal_due`]'s, or `DROPPED` for a tracee that is gone.
+fn fifo_end(listener: i32, id: u64, tid: u32, path: &CStr, flags: i32) -> Result<OwnedFd> {
+    let open = || {
+        check(unsafe { libc::open(path.as_ptr(), flags | libc::O_NONBLOCK | libc::O_CLOEXEC) } as i64)
+            .map(|fd| unsafe { OwnedFd::from_raw_fd(fd as i32) })
+    };
+    let reading = flags & libc::O_ACCMODE == libc::O_RDONLY;
+    let mut end = if reading { Some(open()?) } else { None };
+    let mut pause = 1;
+    loop {
+        let ready = match &end {
+            Some(fd) => writer_came(fd, pause)?,
+            None => match open() {
+                Ok(fd) => {
+                    end = Some(fd);
+                    true
+                }
+                Err(libc::ENXIO) => {
+                    std::thread::sleep(Duration::from_millis(pause as u64));
+                    false
+                }
+                Err(e) => return Err(e),
+            },
+        };
+        if !still_valid(listener, id) {
+            return Err(super::notify::DROPPED);
+        }
+        if ready && let Some(fd) = end.take() {
+            check(unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags) } as i64)?;
+            return Ok(fd);
+        }
+        if let Some(e) = signal_due(tid) {
+            return Err(e);
+        }
+        pause = (pause * 2).min(20);
+    }
+}
+
+/// Whether a writer has opened the FIFO `fd` reads since `fd` was, waiting up to `wait`
+/// milliseconds for its data or its end.
+///
+/// An open writer that has written nothing shows in no `poll` event: `tee` then answers
+/// `EAGAIN`, where a FIFO with no writer is at its end, and takes nothing out of it.
+///
+/// # Arguments
+/// * `fd` - The reading end, `O_NONBLOCK`.
+/// * `wait` - Milliseconds.
+///
+/// # Errors
+/// The errno of `pipe2`.
+fn writer_came(fd: &OwnedFd, wait: i32) -> Result<bool> {
+    let mut pfd = libc::pollfd {
+        fd: fd.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    if unsafe { libc::poll(&mut pfd, 1, wait) } > 0 {
+        return Ok(true);
+    }
+    let mut scratch = [0i32; 2];
+    check(unsafe { libc::pipe2(scratch.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } as i64)?;
+    let [_out, into] = scratch.map(|fd| unsafe { OwnedFd::from_raw_fd(fd) });
+    let n = unsafe { libc::tee(fd.as_raw_fd(), into.as_raw_fd(), 1, libc::SPLICE_F_NONBLOCK) };
+    Ok(n > 0 || (n < 0 && errno() == libc::EAGAIN))
 }
 
 /// An `O_PATH` open without ptrace.

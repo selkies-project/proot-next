@@ -2605,6 +2605,80 @@ fn readers_waiting_on_bound_fifos_leave_the_supervisor_serving() {
     );
 }
 
+/// A FIFO reached through a binding opens once its other end does, in every mode: for a reader
+/// and for a writer, whichever comes first, with an idle writer and one already gone, and with
+/// data whole; the descriptors block, and a signal ends the wait.
+#[test]
+fn a_bound_fifo_opens_with_its_other_end() {
+    let script = r#"import os, signal, sys, time
+d = sys.argv[1]
+def pair(name, first, second, write=b"data"):
+    path = f"{d}/{name}"
+    os.mkfifo(path)
+    pid = os.fork()
+    if pid == 0:
+        if first == "r": time.sleep(0.3)
+        fd = os.open(path, os.O_WRONLY)
+        blocking = os.get_blocking(fd)
+        if second: time.sleep(second)
+        if write: os.write(fd, write)
+        os._exit(0 if blocking else 9)
+    if first == "w": time.sleep(0.3)
+    start = time.monotonic()
+    fd = os.open(path, os.O_RDONLY)
+    took = time.monotonic() - start
+    got = b""
+    while chunk := os.read(fd, 100): got += chunk
+    status = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+    print(name, got.decode(), status, os.get_blocking(fd), (took > 0.2) == (first == "r"), took < 0.6)
+pair("reader-first", "r", 0)
+pair("writer-first", "w", 0)
+pair("idle-writer", "r", 1)
+pair("silent-writer", "r", 0, b"")
+def raises(*a): raise TimeoutError
+signal.signal(signal.SIGALRM, raises)
+os.mkfifo(f"{d}/alone")
+for flags in (os.O_RDONLY, os.O_WRONLY):
+    signal.setitimer(signal.ITIMER_REAL, 0.2)
+    try: os.open(f"{d}/alone", flags); print("opened")
+    except TimeoutError: print("interrupted")
+"#;
+    let mut modes = vec![("PROOT_NO_PTRACE", "1")];
+    if cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
+        modes.push(("PROOT_GUEST_STUB", "force"));
+    }
+    if !no_ptrace_suite() {
+        modes.push(("PROOT_NO_PTRACE", "0"));
+    }
+    let d = tmpdir("fifo-ends");
+    let native = Command::new("python3")
+        .args(["-c", script])
+        .arg(d.path())
+        .stdin(Stdio::null())
+        .output()
+        .expect("spawn python3");
+    let native = stdout(&native);
+    assert!(native.ends_with("interrupted\ninterrupted"), "{native}");
+    for (key, value) in modes {
+        let d = tmpdir("fifo-ends");
+        let bind = format!("{}:/pn-ends", d.path().display());
+        let o = Command::new("timeout")
+            .args(["-s", "KILL", "20"])
+            .arg(proot())
+            .env(key, value)
+            .args(["-r", "/", "-b", &bind, "python3", "-c", script, "/pn-ends"])
+            .stdin(Stdio::null())
+            .output()
+            .expect("spawn proot");
+        assert_eq!(
+            stdout(&o),
+            native,
+            "{key}={value}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+    }
+}
+
 /// A nested launch that binds a path the outer launch binds read-only, at the same place and
 /// read-write, still cannot write there.
 #[test]

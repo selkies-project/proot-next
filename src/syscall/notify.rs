@@ -38,7 +38,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::sync::Arc;
 
 /// Sentinel errno meaning "the notification is stale, do not answer".
-const DROPPED: Errno = -1;
+pub(super) const DROPPED: Errno = -1;
 
 /// Walks of one call after a swapped-in symlink was found where the walk
 /// had followed none, before the call fails with `ELOOP`.
@@ -570,6 +570,9 @@ fn do_open(r: &Req, dirfd: i32, path: &[u8], path_addr: u64, flags: i64, mode: i
             if resolved.host == path {
                 return Ok(Outcome::Continue);
             }
+            if !r.ctx.no_ptrace && flags & libc::O_ACCMODE as i64 != libc::O_RDWR as i64 {
+                return direct::open_fifo_waiting(r, &resolved, flags as i32);
+            }
             if let Ok(outcome) = direct::open_fifo_in_tracee(r, path, path_addr, &resolved.host, !deref) {
                 return Ok(outcome);
             }
@@ -854,6 +857,9 @@ fn do_openat2(r: &Req) -> Result<Outcome> {
         if is_fifo(&resolved) && flags & libc::O_NONBLOCK as i64 == 0 && resolve == 0 && !stands_in {
             if resolved.host == path {
                 return Ok(Outcome::Continue);
+            }
+            if !r.ctx.no_ptrace && flags & libc::O_ACCMODE as i64 != libc::O_RDWR as i64 {
+                return direct::open_fifo_waiting(r, &resolved, flags as i32);
             }
             if let Ok(outcome) = direct::open_fifo_in_tracee(r, &path, r.arg(1), &resolved.host, !deref) {
                 return Ok(outcome);
