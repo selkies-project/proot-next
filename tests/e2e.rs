@@ -1416,6 +1416,37 @@ fn a_nested_launch_takes_its_defaults_from_the_requesters_view() {
     }
 }
 
+/// A file of the guest's own named as the trampoline's record is, `r<pid>` in its working
+/// directory, is neither read for a nested launch nor deleted by it.
+#[test]
+fn a_guest_file_named_like_an_exec_record_is_left_alone() {
+    let tmp = tmpdir("record-name");
+    let p = proot();
+    let script = format!(
+        "echo mine > r$$; exec {} -r / /bin/sh -c 'echo launched; cat r$$'",
+        p.display()
+    );
+    for mode in ["0", "1"] {
+        if mode == "0" && no_ptrace_suite() {
+            continue;
+        }
+        let o = Command::new(&p)
+            .env("PROOT_NO_PTRACE", mode)
+            .args(["-r", "/", "-w"])
+            .arg(tmp.path())
+            .args(["/bin/sh", "-c", &script])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(
+            stdout(&o),
+            "launched\nmine",
+            "no_ptrace={mode}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+    }
+}
+
 /// GTK's glycin runs its image loaders through bwrap.  Inside a guest the
 /// symlink on the images' PATH, or the rootfs's own bubblewrap, is served as
 /// a nested launch: the container is materialized as at top level, the

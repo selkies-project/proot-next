@@ -475,9 +475,13 @@ fn write_json(fd: i32, key: &[u8], n: u64) {
     say_to(fd, &[b"{\"", key, b"\": ", digits, b"}\n"]);
 }
 
-/// Opens the record for this process: `r<pid>` in the working directory
-/// (no ptrace) or next to this program (ptrace).  One found next to this
-/// program is unlinked once open.
+/// Opens the record for this process, `r<pid>`.
+///
+/// An exec by a relative path is one from the alias directory, the working
+/// directory without ptrace, and the record is there.  After one by an
+/// absolute path (ptrace, or a descriptor's) the working directory is the
+/// guest's own, where a file of that name is the guest's, and the record is
+/// next to this program: it is unlinked once open and `name` emptied.
 ///
 /// # Arguments
 /// * `pid` - This process's id.
@@ -492,9 +496,12 @@ fn open_record(pid: u64, name: &mut [u8; 24], name_len: &mut usize) -> i32 {
     name[0] = b'r';
     name[1..1 + digits.len()].copy_from_slice(digits);
     *name_len = 1 + digits.len();
-    let fd = open(name.as_ptr() as *const c_char, libc::O_RDONLY | libc::O_CLOEXEC);
-    if fd >= 0 {
-        return fd;
+    let execfn = unsafe { libc::getauxval(libc::AT_EXECFN) } as *const u8;
+    if execfn.is_null() || unsafe { *execfn } != b'/' {
+        let fd = open(name.as_ptr() as *const c_char, libc::O_RDONLY | libc::O_CLOEXEC);
+        if fd >= 0 {
+            return fd;
+        }
     }
     let mut exe = [0u8; 4096];
     let n = sc(
@@ -520,6 +527,7 @@ fn open_record(pid: u64, name: &mut [u8; 24], name_len: &mut usize) -> i32 {
     let fd = open(exe.as_ptr() as *const c_char, libc::O_RDONLY | libc::O_CLOEXEC);
     if fd >= 0 {
         unlink(exe.as_ptr() as *const c_char);
+        name[0] = 0;
     }
     fd
 }

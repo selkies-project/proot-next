@@ -31,7 +31,9 @@
 
 use crate::exec::ExecPlan;
 use crate::sys::Result;
+use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -297,7 +299,14 @@ pub fn write_record(tgid: i32, plan: &ExecPlan, trapped: Option<&Trapped>) -> Re
             rec.text(b'p', path);
         }
     }
-    std::fs::write(dir.join(format!("r{tgid}")), rec.bytes).map_err(|e| e.raw_os_error().unwrap_or(libc::EIO))
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(dir.join(format!("r{tgid}")))
+        .and_then(|mut f| f.write_all(&rec.bytes))
+        .map_err(|e| e.raw_os_error().unwrap_or(libc::EIO))
 }
 
 /// What a record carries in the guest-stub restricted mode.
