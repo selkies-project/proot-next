@@ -615,7 +615,7 @@ fn do_open(r: &Req, dirfd: i32, path: &[u8], path_addr: u64, flags: i64, mode: i
 ///
 /// # Errors
 /// The kernel's answer to a tracee, `EACCES` under Yama, for the supervisor's own memory.
-fn refuse_own_mem(r: &Req, host: &[u8], fd: i32) -> Result<()> {
+pub(super) fn refuse_own_mem(r: &Req, host: &[u8], fd: i32) -> Result<()> {
     let Err(e) = r.ctx.own_mem else {
         return Ok(());
     };

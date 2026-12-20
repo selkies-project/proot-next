@@ -809,9 +809,11 @@ pub fn do_open_path(r: &Req, dirfd: i32, path: &[u8], path_addr: u64, flags: i64
         r.valid()?;
         let fd = unsafe { libc::openat(dfd, c.as_ptr(), open_flags) };
         if fd >= 0 {
-            return Ok(Outcome::Fd { fd, cloexec });
-        }
-        if errno() != libc::EACCES {
+            // The supervisor's own memory is opened by the tracee itself, as a path alone.
+            if super::notify::refuse_own_mem(r, &resolved.host, fd).is_ok() {
+                return Ok(Outcome::Fd { fd, cloexec });
+            }
+        } else if errno() != libc::EACCES {
             return Err(errno());
         }
     }

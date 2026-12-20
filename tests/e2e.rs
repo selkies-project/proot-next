@@ -1002,10 +1002,17 @@ def opens(path, flags=os.O_RDONLY):
 link = os.path.join(scratch, f"mem-{os.getpid()}")
 os.symlink(f"/proc/{pid}/mem", link)
 held = os.open(f"/proc/{pid}/mem", os.O_PATH)
+def reads(fd):
+    with open(f"/proc/{pid}/maps") as maps:
+        start = next(int(l.split("-")[0], 16) for l in maps if l.split()[1][0] == "r")
+    try:
+        return f"{len(os.pread(fd, 16, start))} bytes"
+    except OSError as e:
+        return os.strerror(e.errno)
 print(" ".join([
     opens(f"{proc}/{pid}/mem"), opens(f"{proc}/{pid}/task/{tid}/mem"), opens(f"{proc}/{tid}/mem"),
     opens(f"/proc/self/../{pid}/mem"), opens(link), opens(f"/proc/self/fd/{held}"),
-    opens(f"{proc}/{pid}/stat"), opens(f"{proc}/{pid}/status"),
+    reads(held), opens(f"{proc}/{pid}/stat"), opens(f"{proc}/{pid}/status"),
 ]))
 "#;
     let d = tmpdir("own-mem");
