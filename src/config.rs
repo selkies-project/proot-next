@@ -18,6 +18,8 @@ pub struct Binding {
 pub struct Config {
     /// Host directory used as the guest `/`.
     pub root: Vec<u8>,
+    /// Whether the root was named by a path its requester sees read-only.
+    pub root_read_only: bool,
     /// Bind mounts, in command-line order; later entries win on equal prefix.
     pub bindings: Vec<Binding>,
     /// Initial working directory, as a guest path.
@@ -97,6 +99,7 @@ impl Default for Config {
             .unwrap_or(0);
         Config {
             root: b"/".to_vec(),
+            root_read_only: false,
             bindings: Vec::new(),
             cwd: b".".to_vec(),
             cwd_default: false,

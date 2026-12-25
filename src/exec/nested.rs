@@ -29,8 +29,7 @@ use super::elf::FileKind;
 use super::program::Named;
 use super::{ArgSource, ExecPlan, Trampoline};
 use crate::cli::{self, CliError, host::Host};
-use crate::config::{Binding, Config};
-use crate::fs::Fs;
+use crate::config::{Binding, Config, trim_slashes};
 use crate::fs::binding::{is_prefix, join_prefix, rest_after};
 use crate::fs::translate::{detranslate_path, guest_cwd, read_link, translate_path};
 use crate::note;
@@ -149,7 +148,7 @@ impl Host for Tracee<'_> {
     }
 
     fn carry(&self, config: &mut Config) {
-        compose_sub_bindings(&self.view.fs, config);
+        compose_sub_bindings(self, config);
     }
 
     fn host_path(&self, path: &[u8]) -> Vec<u8> {
@@ -202,6 +201,22 @@ impl Host for Tracee<'_> {
             return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR));
         }
         Ok(link)
+    }
+}
+
+impl Tracee<'_> {
+    /// The path in the requester's view that host path `host` was named by on the command
+    /// line, or one of those it has there.
+    fn guest_source(&self, host: &[u8]) -> Vec<u8> {
+        let named = self
+            .sources
+            .borrow()
+            .iter()
+            .find(|(h, ..)| *h == host)
+            .map(|(_, _, named)| named.clone());
+        named
+            .and_then(|path| translate_guest(self, &path))
+            .unwrap_or_else(|| detranslate_path(&self.view.fs, host))
     }
 }
 
@@ -359,7 +374,7 @@ pub fn plan(
     if !uname_served {
         config.hostname = None;
     }
-    compose_sub_bindings(&view.fs, &mut config);
+    compose_sub_bindings(&tracee, &mut config);
     let keep = std::env::var_os("PROOT_BWRAP_KEEP").is_some();
     let nested = Arc::new(View::new(&config, ctx.procs.clone(), ctx.cache.clone(), !keep));
     if let Some(source) = changed_source(&tracee, &config, &nested) {
@@ -475,30 +490,46 @@ pub fn plan(
 /// host's `/usr/lib/ld-linux.so.2` (one the outer launch bound there),
 /// symlinks the container's `/lib/ld-linux.so.2` to it; without the outer
 /// binding carried under `/run/host` that link dangles and no 32-bit program
-/// in the container can execute.  The nested root is left alone: it is a
-/// plain directory, as PRoot's rootfs is, not a bind of the requester's `/`.
+/// in the container can execute.  The root PRoot's command line names is a
+/// bind like any other: `-r /` is the requester's own root with everything
+/// mounted in it, where the bare directory would show what a mount hides
+/// and let a read-only root be written.
+///
+/// What a bind carries is hidden where the command line mounts over it: at
+/// the same path, or at one between the bind and it.
 ///
 /// # Arguments
-/// * `outer` - The requester's view.
+/// * `tracee` - The requester.
 /// * `config` - The parsed nested launch, whose bindings already name host
 ///   paths; bindings found beneath them are appended.
-fn compose_sub_bindings(outer: &Fs, config: &mut Config) {
-    // What a bind carries is hidden where the command line mounts over it: at the same path, or
-    // at one between the bind and it.
-    let own = std::mem::take(&mut config.bindings);
+fn compose_sub_bindings(tracee: &Tracee, config: &mut Config) {
+    let outer = &tracee.view.fs;
+    let mut binds = std::mem::take(&mut config.bindings);
+    let root = trim_slashes(config.root.clone());
+    let rooted = binds.iter().any(|b| b.guest == b"/");
+    if !rooted {
+        binds.insert(
+            0,
+            Binding {
+                host: root,
+                guest: b"/".to_vec(),
+                read_only: config.root_read_only,
+            },
+        );
+    }
     let mut carried = Vec::new();
-    for binding in &own {
+    for binding in &binds {
         // What the launch made for itself lies in no directory of the requester's.
         if config.cleanup_dirs.iter().any(|d| is_prefix(d, &binding.host)) {
             continue;
         }
-        let source = detranslate_path(outer, &binding.host);
+        let source = tracee.guest_source(&binding.host);
         for b in &outer.bindings {
             if b.guest == source || !is_prefix(&source, &b.guest) {
                 continue;
             }
             let guest = join_prefix(&binding.guest, rest_after(&source, &b.guest));
-            let hidden = own.iter().any(|o| {
+            let hidden = binds.iter().any(|o| {
                 o.guest.len() > binding.guest.len()
                     && is_prefix(&binding.guest, &o.guest)
                     && is_prefix(&o.guest, &guest)
@@ -512,7 +543,10 @@ fn compose_sub_bindings(outer: &Fs, config: &mut Config) {
             }
         }
     }
-    config.bindings = own;
+    if !rooted && !config.root_read_only {
+        binds.remove(0);
+    }
+    config.bindings = binds;
     config.bindings.append(&mut carried);
 }
 

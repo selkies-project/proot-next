@@ -86,8 +86,11 @@ translated through the requester's view, so the result is a flat table in
 host terms: a nested view can see no more than the view it was asked from,
 and a third level composes the same way.  The requester's bindings beneath a
 nested bind are carried along under it, as a recursive bind mount carries
-submounts, while a nested root stays the plain directory it names: pressure-vessel binds the host `/` at `/run/host` and
-points the container's 32-bit loader at the one it finds there.  The table, with the launch's
+submounts, but for those the nested launch mounts over: pressure-vessel binds
+the host `/` at `/run/host` and points the container's 32-bit loader at the one
+it finds there.  The root PRoot's command line names is such a bind too, so
+`-r /` is the requester's own root with what is mounted in it, and stays
+read-only where the requester sees it so.  The table, with the launch's
 `-k`/`-0`/`--hostname` values, is a `View` (`state.rs`); each process record
 holds an `Arc` to its view, inherited at fork, and the directory cache is
 shared across views and keyed by view.

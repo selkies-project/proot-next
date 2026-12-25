@@ -757,6 +757,31 @@ $B --ro-bind / / --tmpfs /mnt sh -c 'echo t > /mnt/x; cat /mnt/x'
     }
 }
 
+/// PRoot's command line inside a sandbox gets the sandbox's root with what is mounted in it: it
+/// got the directory behind the root, so `proot ls ~/.ssh` under a `--tmpfs` there listed the
+/// keys, a read-only root could be written, and `/proc` was the rootfs's empty directory.
+#[test]
+fn a_nested_proot_keeps_to_the_root_it_is_asked_in() {
+    let tmp = tmpdir("nested-root");
+    let d = tmp.path().canonicalize().unwrap();
+    std::fs::create_dir_all(d.join("home/.ssh")).unwrap();
+    std::fs::write(d.join("home/.ssh/key"), "secret").unwrap();
+    let script = format!(
+        r#"
+$B --ro-bind / / --proc /proc --tmpfs "$PWD/home/.ssh" sh -c '
+{p} ls -A home/.ssh; {p} -r / -b /etc:/mnt ls -A home/.ssh
+{p} touch home/x 2> /dev/null; echo $?
+{p} -r "$PWD/home" -b /usr -b /bin -b /lib -b /lib64 touch /x 2> /dev/null; echo $?
+{p} -r / -b /etc:/mnt sh -c "test -d /proc/self && test -e /mnt/passwd && echo there"'
+"#,
+        p = proot().display()
+    );
+    for (out, err) in bwrap_script(&d, &script) {
+        assert_eq!(out, "1\n1\nthere", "{err}");
+    }
+    assert!(!d.join("home/x").exists());
+}
+
 #[test]
 fn bwrap_mode_builds_a_container() {
     let tmp = tmpdir("bwrap");
@@ -2110,15 +2135,17 @@ fn nested_proot_runs_in_a_view_of_its_own() {
     assert_eq!(lines[4], "hello");
     assert!(lines[5].contains("No such file"), "{out}");
 
+    // `-r /` is the root of the launch it is asked in, that one's bindings included.
     let two_levels = format!(
-        "{p} -r / -b {d}:/l1 {p} -r / -b /l1:/l2 /bin/sh -c 'cat /l2/f; ls /l1 2>&1 | head -1'",
+        "{p} -r / -b {d}:/l1 {p} -r / -b /l1:/l2 /bin/sh -c 'cat /l2/f /l1/f'",
         d = d.display()
     );
     let o = run(&["-r", "/", "/bin/sh", "-c", &two_levels]);
-    let out = stdout(&o);
-    assert!(
-        out.starts_with("hello\n") && out.contains("No such file"),
-        "{out}"
+    assert_eq!(
+        stdout(&o),
+        "hello\nhello",
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
     );
 
     // Messages reach the caller's own stdout and stderr, with proot's exit codes.

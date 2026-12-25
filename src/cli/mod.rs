@@ -101,6 +101,7 @@ const RECOMMENDED_S: &[&str] = &[
 pub fn parse(args: Vec<OsString>, host: &dyn Host) -> Result<Config, CliError> {
     let mut cfg = Config {
         root: host.host_path(b"/"),
+        root_read_only: host.read_only(b"/"),
         ..Config::default()
     };
     let mut it = args.into_iter().peekable();
@@ -129,9 +130,15 @@ pub fn parse(args: Vec<OsString>, host: &dyn Host) -> Result<Config, CliError> {
                 })
             };
         match &opt[..] {
-            b"-r" | b"--rootfs" => cfg.root = host.host_path(&value(&mut it)?),
+            b"-r" | b"--rootfs" => {
+                let path = value(&mut it)?;
+                cfg.root = host.host_path(&path);
+                cfg.root_read_only = host.read_only(&path);
+            }
             b"-R" | b"-S" => {
-                cfg.root = host.host_path(&value(&mut it)?);
+                let path = value(&mut it)?;
+                cfg.root = host.host_path(&path);
+                cfg.root_read_only = host.read_only(&path);
                 let list = if opt == b"-R" {
                     RECOMMENDED_R
                 } else {
