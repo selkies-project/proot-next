@@ -76,6 +76,34 @@ mod arch {
     /// `mmap`, whose offset is in bytes.
     pub const SYS_MMAP: isize = libc::SYS_mmap as isize;
 
+    /// The call of this ABI that does what an i386 one without memory does: `fork`, `umask`,
+    /// `fchdir`, and a `clone` that is a `fork`.
+    ///
+    /// # Arguments
+    /// * `nr` - The i386 number.
+    /// * `g` - The saved registers, with the arguments in `ebx`, `ecx`, `edx`, `esi` and `edi`.
+    ///
+    /// # Returns
+    /// Its number and arguments, or `None` for any other call.
+    ///
+    /// # Safety
+    /// `g` must be valid.
+    pub unsafe fn by_int80(nr: isize, g: *const usize) -> Option<(isize, [usize; 6])> {
+        const RBX: usize = 11;
+        const RDX: usize = 12;
+        const RDI: usize = 8;
+        let low = |r: usize| unsafe { g.add(r).read() } & 0xffff_ffff;
+        Some(match nr {
+            2 => (libc::SYS_fork as isize, [0; 6]),
+            60 => (libc::SYS_umask as isize, [low(RBX), 0, 0, 0, 0, 0]),
+            133 => (libc::SYS_fchdir as isize, [low(RBX), 0, 0, 0, 0, 0]),
+            120 if low(RBX) & libc::CLONE_SETTLS as usize == 0 => {
+                (libc::SYS_clone as isize, [low(RBX), 0, low(RDX), low(RDI), 0, 0])
+            }
+            _ => return None,
+        })
+    }
+
     core::arch::global_asm!(
         ".globl proot_stub_restore",
         ".type proot_stub_restore, @function",
@@ -1341,7 +1369,11 @@ unsafe extern "C" fn handler(sig: i32, si: *mut u8, uc: *mut u8) {
         if (si.add(arch::SI_ARCH) as *const u32).read() != arch::AUDIT_ARCH {
             // `int $0x80` from 64-bit code: another table of numbers, other argument registers,
             // and memory staged for it would have to lie below 4 GiB.
-            g.add(arch::RET_REG).write(err(libc::ENOSYS) as usize);
+            let ret = match arch::by_int80(nr, g) {
+                Some((nr, a)) => ask(nr, a),
+                None => err(libc::ENOSYS),
+            };
+            g.add(arch::RET_REG).write(ret as usize);
             return;
         }
         let mut a = [0usize; 6];

@@ -4725,3 +4725,34 @@ fn a_handler_makes_calls_while_the_program_waits_under_a_mask() {
         "pselect in a thread",
     ]);
 }
+
+/// `fork`, `umask`, `fchdir` and `clone` by `int 0x80` from 64-bit code do what they do natively.
+/// In the guest-stub mode they were `ENOSYS` (`tests/probes/int80.c`).
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn a_call_without_memory_by_the_other_abi_is_served() {
+    let tmp = tmpdir("int80-served");
+    let d = tmp.path().canonicalize().unwrap();
+    let bin = compile_probe("int80", &d);
+    let native = Command::new(&bin).arg(&d).output().unwrap();
+    if !stdout(&native).starts_with("getpid 1\n") {
+        eprintln!("skipping: no 32-bit calls on this kernel");
+        return;
+    }
+    let args = [
+        "-r",
+        "/",
+        "-b",
+        "/etc:/pn-x",
+        bin.to_str().unwrap(),
+        d.to_str().unwrap(),
+    ];
+    for o in [run(&args), run_no_ptrace(&args), run_guest_stub(&args)] {
+        assert_eq!(
+            stdout(&o),
+            stdout(&native),
+            "{}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+    }
+}

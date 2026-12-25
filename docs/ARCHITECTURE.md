@@ -475,7 +475,7 @@ mailbox descriptor it inherited.
   auxiliary vector the kernel keeps describes the trampoline but for
   `AT_EXECFN`.
 - A call made with `int $0x80` from 64-bit code that the stub would serve is
-  `ENOSYS`, as from x32.
+  `ENOSYS`, as from x32, but for `fork`, `umask`, `fchdir` and `clone`.
 - `mlockall` counts the 16 MiB of the mailbox against `RLIMIT_MEMLOCK`, and
   fails with `ENOMEM` under the usual limit of 8 MiB.
 - A `SIGSYS` sent to a program that blocks it is not held back.
