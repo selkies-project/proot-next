@@ -1574,10 +1574,14 @@ mod tests {
         release_alias(c);
     }
 
+    /// The descriptor is a high one, which no test running beside this one gets once it is closed.
     #[test]
     fn describes_own_unix_socket() {
-        let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_DGRAM | libc::SOCK_NONBLOCK, 0) };
-        assert!(fd >= 0);
+        let low = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_DGRAM | libc::SOCK_NONBLOCK, 0) };
+        assert!(low >= 0);
+        let fd = unsafe { libc::fcntl(low, libc::F_DUPFD, 700) };
+        assert!(fd >= 700);
+        unsafe { libc::close(low) };
         let (kind, flags, named) =
             socket_description(std::process::id(), fd).expect("own socket is described");
         assert!(!named);
