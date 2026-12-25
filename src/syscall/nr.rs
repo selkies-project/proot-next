@@ -33,6 +33,7 @@ pub const UNLINK: i64 = 87;
 pub const SYMLINK: i64 = 88;
 pub const READLINK: i64 = 89;
 pub const CHMOD: i64 = 90;
+pub const UMASK: i64 = 95;
 pub const FCHMOD: i64 = 91;
 pub const CHOWN: i64 = 92;
 pub const FCHOWN: i64 = 93;
@@ -129,6 +130,7 @@ pub fn name(nr: i64) -> &'static str {
         SYMLINK => "symlink",
         READLINK => "readlink",
         CHMOD => "chmod",
+        UMASK => "umask",
         CHOWN => "chown",
         LCHOWN => "lchown",
         UTIME => "utime",

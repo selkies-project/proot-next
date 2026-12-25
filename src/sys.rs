@@ -160,7 +160,18 @@ pub fn clear_umask() {
     unsafe { libc::umask(0) };
 }
 
-/// The umask of thread `tid`, or the launch's where it cannot be read.
+/// The text of a file of `/proc`, whatever bytes the names in it hold: the kernel cuts a
+/// thread's name after 15 bytes, in the middle of a character as well.
+///
+/// # Errors
+/// That of the read.
+pub fn proc_text(path: impl AsRef<std::path::Path>) -> std::io::Result<String> {
+    let bytes = std::fs::read(path)?;
+    Ok(String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
+}
+
+/// The umask of thread `tid`, or the launch's where it cannot be read.  `ProcTable::umask`
+/// remembers it.
 ///
 /// # Arguments
 /// * `tid` - Thread id.

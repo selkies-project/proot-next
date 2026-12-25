@@ -448,6 +448,10 @@ fn dispatch(r: &Req, nr: i64) -> Result<Outcome> {
         CLONE3 => direct::do_clone(r, CLONE3),
         PRCTL => do_prctl(r),
         GETSOCKNAME => do_getsockname(r),
+        UMASK => {
+            r.ctx.procs.umask_changes();
+            Ok(Outcome::Continue)
+        }
         NAME_TO_HANDLE_AT => Ok(Outcome::Value(Err(libc::EOPNOTSUPP))),
         _ => Ok(Outcome::Continue),
     }
@@ -968,7 +972,7 @@ fn readonly_memfd(name: &str, content: &[u8]) -> Result<i32> {
 /// * `parent` - Descriptor of the directory, or `AT_FDCWD`.
 /// * `mode` - The mode argument.
 fn created_mode(r: &Req, parent: i32, mode: i64) -> i64 {
-    let mask = crate::sys::umask_of(r.pid) as i64;
+    let mask = r.ctx.procs.umask(r.pid as i32) as i64;
     if mode & mask & 0o777 == 0 {
         return mode;
     }

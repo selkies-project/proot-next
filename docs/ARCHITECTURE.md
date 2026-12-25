@@ -527,7 +527,8 @@ entry, and those calls answer it themselves.  `openat2`'s `RESOLVE_*` limits are
 kept by the walk, since the kernel sees one component of it at a time.
 
 What a call creates gets the mode the tracee's umask leaves, read from
-`/proc/<tid>/status`; the supervisor's own umask is 0 from the first fork on.
+`/proc/<tid>/status` and kept for a second or until any tracee calls `umask`; the
+supervisor's own umask is 0 from the first fork on.
 A device or a FIFO whose host path is the one the tracee passed is opened by
 the tracee itself: a terminal becomes the controlling one of the session that
 opens it, and `/dev/tty` is the opener's.

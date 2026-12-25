@@ -29,6 +29,10 @@ use std::time::{Duration, Instant};
 
 /// How long a cached thread-to-process mapping is trusted.
 const TID_TTL: Duration = Duration::from_secs(1);
+
+/// How long after a `umask` call the umasks read are not kept: the kernel does the call some
+/// time after its notification is answered.
+const UMASK_SETTLES: Duration = Duration::from_millis(50);
 /// How long an orphaned fork snapshot stays claimable.
 const ORPHAN_TTL: Duration = Duration::from_secs(10);
 /// Longest parent chain walked when discovering a process.
@@ -173,6 +177,11 @@ pub struct ProcTable {
     pub lazy: bool,
     procs: RwLock<HashMap<i32, TraceeInfo>>,
     tids: RwLock<HashMap<i32, (i32, Instant)>>,
+    /// Umasks of threads, each with the time it was read.
+    umasks: RwLock<HashMap<i32, (u32, Instant)>>,
+    /// The latest `umask` call of any tracee.  A thread, or a process made with `CLONE_FS`,
+    /// changes the umask of all that share it, so the call ends what is known of every one.
+    umask_called: RwLock<Option<Instant>>,
     /// State given to a process whose ancestry leads nowhere known.
     defaults: RwLock<TraceeInfo>,
     /// Snapshots taken at `clone`, waiting for the child, keyed by parent, each with the
@@ -199,6 +208,8 @@ impl ProcTable {
             lazy,
             procs: RwLock::new(HashMap::new()),
             tids: RwLock::new(HashMap::new()),
+            umasks: RwLock::new(HashMap::new()),
+            umask_called: RwLock::new(None),
             defaults: RwLock::new(TraceeInfo::default()),
             forks: Mutex::new(HashMap::new()),
             orphans: Mutex::new(VecDeque::new()),
@@ -235,6 +246,29 @@ impl ProcTable {
         let tgid = read_status(tid).map(|(t, _)| t).unwrap_or(tid);
         self.tids.write().unwrap().insert(tid, (tgid, Instant::now()));
         tgid
+    }
+
+    /// Umask of thread `tid`, cached for [`TID_TTL`] while no tracee calls `umask`.
+    ///
+    /// # Arguments
+    /// * `tid` - Thread id.
+    pub fn umask(&self, tid: i32) -> u32 {
+        let settled = self.umask_called.read().unwrap().map(|at| at + UMASK_SETTLES);
+        if let Some((umask, at)) = self.umasks.read().unwrap().get(&tid)
+            && at.elapsed() < TID_TTL
+            && settled.is_none_or(|settled| *at > settled)
+        {
+            return *umask;
+        }
+        let at = Instant::now();
+        let umask = crate::sys::umask_of(tid as u32);
+        self.umasks.write().unwrap().insert(tid, (umask, at));
+        umask
+    }
+
+    /// Notes that a tracee is about to change its umask.
+    pub fn umask_changes(&self) {
+        *self.umask_called.write().unwrap() = Some(Instant::now());
     }
 
     /// A copy of what is known about the process of thread `tid`.
@@ -323,6 +357,10 @@ impl ProcTable {
             .write()
             .unwrap()
             .retain(|t, (g, _)| *t != pid && *g != pid);
+        self.umasks
+            .write()
+            .unwrap()
+            .retain(|t, (_, at)| *t != pid && at.elapsed() < TID_TTL);
         let Some(gone) = self.procs.write().unwrap().remove(&pid) else {
             return;
         };
@@ -700,7 +738,7 @@ const FORK_LATEST_TICKS: u64 = 200;
 /// The processes thread `tid` of process `tgid` forked and that are not reaped, in that order;
 /// `None` on a kernel without the list.
 fn children(tgid: i32, tid: i32) -> Option<Vec<i32>> {
-    let list = std::fs::read_to_string(format!("/proc/{tgid}/task/{tid}/children")).ok()?;
+    let list = crate::sys::proc_text(format!("/proc/{tgid}/task/{tid}/children")).ok()?;
     Some(list.split_whitespace().filter_map(|p| p.parse().ok()).collect())
 }
 
@@ -775,7 +813,7 @@ fn boot_ticks() -> Option<u64> {
 
 /// The start time of process `pid`, in boot clock ticks.
 fn start_ticks(pid: i32) -> Option<u64> {
-    let s = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let s = crate::sys::proc_text(format!("/proc/{pid}/stat")).ok()?;
     s[s.rfind(')')? + 2..].split(' ').nth(19)?.parse().ok()
 }
 
@@ -784,7 +822,7 @@ fn start_ticks(pid: i32) -> Option<u64> {
 /// # Arguments
 /// * `tid` - Thread id.
 pub fn read_status(tid: i32) -> Option<(i32, i32)> {
-    let s = std::fs::read_to_string(format!("/proc/{tid}/status")).ok()?;
+    let s = crate::sys::proc_text(format!("/proc/{tid}/status")).ok()?;
     let (mut tgid, mut ppid) = (None, None);
     for line in s.lines() {
         if let Some(v) = line.strip_prefix("Tgid:") {
@@ -813,6 +851,46 @@ mod tests {
         t.forget(4_000_001);
         assert_eq!(t.exe_of(4_000_001), None);
         assert_eq!(t.tgid(me), me);
+    }
+
+    /// A name cut in the middle of a character hides nothing else of the thread's.
+    #[test]
+    fn a_thread_with_any_name_is_known() {
+        let me = std::process::id() as i32;
+        let named = std::thread::spawn(|| {
+            unsafe { libc::prctl(libc::PR_SET_NAME, c"\xed\x95\x9c\xea".as_ptr()) };
+            let tid = unsafe { libc::gettid() };
+            (
+                tid,
+                read_status(tid).map(|(tgid, _)| tgid),
+                start_ticks(tid).is_some(),
+            )
+        });
+        let (tid, tgid, started) = named.join().unwrap();
+        assert!(tid != me && started);
+        assert_eq!(tgid, Some(me));
+    }
+
+    /// A umask is kept until a tracee changes one, and read again until that call is done.
+    #[test]
+    fn a_umask_is_read_again_after_a_call() {
+        let me = std::process::id() as i32;
+        let t = ProcTable::new(true);
+        let real = t.umask(me);
+        let stands = |t: &ProcTable| {
+            t.umasks
+                .write()
+                .unwrap()
+                .insert(me, (real ^ 0o111, Instant::now()));
+            t.umask(me) != real
+        };
+        assert!(stands(&t));
+        t.umask_changes();
+        assert!(!stands(&t));
+        std::thread::sleep(UMASK_SETTLES);
+        assert!(stands(&t));
+        t.forget(me);
+        assert_eq!(t.umask(me), real);
     }
 
     #[test]

@@ -678,7 +678,7 @@ fn do_sockaddr(r: &Req, sockfd: i32, addr: u64, len: usize, connect: bool) -> Re
     r.valid()?;
     if !connect {
         // The socket's file takes the mode of the socket itself without the caller's umask.
-        let mode = socket_mode(r.pid, sockfd) & !crate::sys::umask_of(r.pid);
+        let mode = socket_mode(r.pid, sockfd) & !r.ctx.procs.umask(r.pid as i32);
         unsafe { libc::fchmod(new.as_raw_fd(), mode) };
         let sun_ptr = &sun as *const libc::sockaddr_un as *const libc::sockaddr;
         check(unsafe { libc::bind(new.as_raw_fd(), sun_ptr, sun_len) } as i64)?;
@@ -802,7 +802,7 @@ impl Connecting {
 /// * `tid` - Tracee thread id.
 fn signal_due(tid: u32) -> Option<i32> {
     const ERESTARTSYS: i32 = 512;
-    let status = std::fs::read_to_string(format!("/proc/{tid}/status")).ok()?;
+    let status = crate::sys::proc_text(format!("/proc/{tid}/status")).ok()?;
     let field = |name: &str, radix: u32| {
         status
             .lines()
@@ -845,7 +845,7 @@ fn socket_description(tid: u32, fd: i32) -> Option<(i32, i32)> {
     let link = read_link(format!("/proc/{tid}/fd/{fd}").as_bytes()).ok()?;
     let inode = link.strip_prefix(b"socket:[")?.strip_suffix(b"]")?;
     let inode = std::str::from_utf8(inode).ok()?;
-    let table = std::fs::read_to_string("/proc/net/unix").ok()?;
+    let table = crate::sys::proc_text("/proc/net/unix").ok()?;
     let kind = table.lines().skip(1).find_map(|l| {
         let f: Vec<&str> = l.split_whitespace().collect();
         if f.len() >= 7 && f[6] == inode {
@@ -854,7 +854,7 @@ fn socket_description(tid: u32, fd: i32) -> Option<(i32, i32)> {
             None
         }
     })?;
-    let info = std::fs::read_to_string(format!("/proc/{tid}/fdinfo/{fd}")).ok()?;
+    let info = crate::sys::proc_text(format!("/proc/{tid}/fdinfo/{fd}")).ok()?;
     let flags = info
         .lines()
         .find_map(|l| l.strip_prefix("flags:"))
@@ -1513,7 +1513,7 @@ fn wait_syscall_consumed(r: &Req, cpu_before: Option<u64>) {
 /// # Arguments
 /// * `tid` - Thread id.
 fn cpu_time(tid: u32) -> Option<u64> {
-    let s = std::fs::read_to_string(format!("/proc/{tid}/schedstat")).ok()?;
+    let s = crate::sys::proc_text(format!("/proc/{tid}/schedstat")).ok()?;
     s.split_whitespace().next()?.parse().ok()
 }
 

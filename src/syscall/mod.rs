@@ -58,6 +58,7 @@ pub const NOTIFY_SYSCALLS: &[i64] = &[
     UTIMENSAT,
     NAME_TO_HANDLE_AT,
     GETSOCKNAME,
+    UMASK,
     RENAMEAT2,
     STATX,
     FACCESSAT2,

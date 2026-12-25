@@ -207,7 +207,7 @@ pub fn run(ctx: &Arc<Ctx>, root: i32) -> i32 {
                     }
                     if let Ok(regs) = Regs::fetch(pid) {
                         let ip = regs.ip();
-                        let where_ = std::fs::read_to_string(format!("/proc/{pid}/maps"))
+                        let where_ = crate::sys::proc_text(format!("/proc/{pid}/maps"))
                             .ok()
                             .and_then(|m| {
                                 m.lines().find_map(|l| {
@@ -259,7 +259,7 @@ fn resume(ctx: &Ctx, pid: i32) {
 /// # Arguments
 /// * `pid` - A tracee held at its first stop.
 fn creator(pid: i32) -> Option<i32> {
-    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    let status = crate::sys::proc_text(format!("/proc/{pid}/status")).ok()?;
     let field = |name: &str| {
         status
             .lines()
@@ -277,7 +277,7 @@ fn creator(pid: i32) -> Option<i32> {
 /// # Arguments
 /// * `pid` - Tracee thread id.
 fn address_space_summary(pid: i32) -> String {
-    let Ok(maps) = std::fs::read_to_string(format!("/proc/{pid}/maps")) else {
+    let Ok(maps) = crate::sys::proc_text(format!("/proc/{pid}/maps")) else {
         return "maps unavailable".into();
     };
     let mut ranges: Vec<(u64, u64)> = Vec::new();
