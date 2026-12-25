@@ -414,7 +414,7 @@ fn supervise(config: Config) -> Result<i32, String> {
     .copied()
     .collect();
     // Held to the end, when the process closes them.
-    let _locks = lock_files(&ctx)?;
+    let _locks = lock_files(&ctx.root.fs, std::process::id(), &ctx.config.lock_files)?;
     for warning in &ctx.config.warnings {
         eprintln!("{warning}");
     }
@@ -687,14 +687,19 @@ fn wait_for_byte(fd: i32) {
 ///
 /// # Errors
 /// bubblewrap's message for a file that cannot be opened or locked.
-fn lock_files(ctx: &Ctx) -> Result<Vec<std::fs::File>, String> {
+///
+/// # Arguments
+/// * `fs` - The guest's view.
+/// * `pid` - A process that lives in it, or is about to.
+/// * `paths` - The files.
+pub fn lock_files(fs: &crate::fs::Fs, pid: u32, paths: &[Vec<u8>]) -> Result<Vec<std::fs::File>, String> {
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::OpenOptionsExt;
     let mut held = Vec::new();
-    for path in &ctx.config.lock_files {
+    for path in paths {
         let mut guest = b"/".to_vec();
         guest.extend_from_slice(path);
-        let file = translate_path(&ctx.root.fs, std::process::id(), libc::AT_FDCWD, &guest, true)
+        let file = translate_path(fs, pid, libc::AT_FDCWD, &guest, true)
             .and_then(|host| {
                 std::fs::OpenOptions::new()
                     .read(true)

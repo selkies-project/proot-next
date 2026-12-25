@@ -36,7 +36,8 @@ use crate::note;
 use crate::state::{Ctx, View};
 use crate::sys::Result;
 use crate::tracee::mem::MAX_ARG_STRLEN;
-use std::ffi::OsString;
+use std::ffi::{CString, OsString};
+use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::sync::{Arc, OnceLock};
 
@@ -521,14 +522,20 @@ pub fn plan(
         ArgSource::Given(cmd_argv),
         EnvSource::Given(inner_env),
     )?;
+    let kept = match hold(&tracee, &nested, &config) {
+        Ok(kept) => kept,
+        Err(text) => return message(1, format!("bwrap: {text}\n"), false),
+    };
     if let Some(t) = plan.trampoline.as_mut() {
         if t.exit.is_some() {
             return Ok(plan);
         }
+        t.close_fds.extend(kept);
         merge_setup(t, &config, warning);
         return Ok(plan);
     }
     let mut setup = Trampoline {
+        close_fds: kept,
         enter: Some((nested, cwd)),
         chdir: if ctx.no_ptrace { None } else { Some(cwd_host) },
         ..Trampoline::default()
@@ -612,6 +619,44 @@ fn compose_sub_bindings(tracee: &Tracee, config: &mut Config) {
     config.bindings.append(&mut carried);
 }
 
+/// Has a nested view hold what bubblewrap's own process holds to the end of the sandbox, the
+/// `--sync-fd` descriptors and the `--lock-file` locks: they last as long as the view.
+///
+/// # Returns
+/// The descriptors the command does not get.  One that cannot be opened again, a socket's, stays
+/// open in the command, which holds it as long.
+///
+/// # Errors
+/// bubblewrap's message for a file that cannot be locked.
+fn hold(tracee: &Tracee, nested: &View, config: &Config) -> std::result::Result<Vec<i32>, String> {
+    let mut kept = Vec::new();
+    for &fd in &config.sync_fds {
+        let link = CString::new(format!("/proc/{}/fd/{fd}", tracee.pid)).unwrap();
+        // The end it is of a pipe: a reader finds its end once no writer has it open.
+        let flags = open_mode(tracee.pid, fd) | libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_NOCTTY;
+        let ours = unsafe { libc::open(link.as_ptr(), flags) };
+        if ours >= 0 {
+            nested.keep(unsafe { OwnedFd::from_raw_fd(ours) });
+            kept.push(fd);
+        }
+    }
+    for file in crate::launch::lock_files(&nested.fs, tracee.pid, &config.lock_files)? {
+        nested.keep(file.into());
+    }
+    Ok(kept)
+}
+
+/// The access mode a tracee's descriptor was opened with, read-only where it cannot be read.
+fn open_mode(pid: u32, fd: i32) -> i32 {
+    std::fs::read_to_string(format!("/proc/{pid}/fdinfo/{fd}"))
+        .ok()
+        .and_then(|info| {
+            let flags = info.lines().find_map(|l| l.strip_prefix("flags:"))?;
+            i32::from_str_radix(flags.trim(), 8).ok()
+        })
+        .map_or(libc::O_RDONLY, |flags| flags & libc::O_ACCMODE)
+}
+
 /// A plan that already carries a trampoline (a launch nested inside the
 /// nested one) keeps the innermost view and gets the outer launch's
 /// process setup on top; the innermost environment wins when both set one.
@@ -627,6 +672,10 @@ fn merge_setup(t: &mut Trampoline, config: &Config, warning: Option<String>) {
     t.seccomp_programs.extend(config.seccomp_programs.iter().cloned());
     t.info_fds.extend(config.info_fds.iter().copied());
     t.json_status_fds.extend(config.json_status_fds.iter().copied());
+    t.close_fds.extend(config.consumed_fds.iter().copied());
+    t.wait_fds
+        .extend(config.userns_block_fd.iter().chain(&config.block_fd).copied());
+    t.umask = t.umask.or(config.umask);
     t.warnings
         .extend(config.warnings.iter().map(|w| format!("{w}\n").into_bytes()));
     if let Some(w) = warning {

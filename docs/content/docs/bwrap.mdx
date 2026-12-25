@@ -66,8 +66,8 @@ bindings composed through the caller's own view. GTK's glycin image loaders
 (every GTK 4 application, FileZilla's icons through its file chooser) run
 inside their sandbox root this way instead of falling back to running
 unsandboxed. The match on the name `bwrap` can be turned off with
-`PROOT_NEST=0`. There `--umask`, `--sync-fd`, `--block-fd` and `--lock-file`
-have no effect, and the program keeps the descriptors its command line named.
+`PROOT_NEST=0`. A `--sync-fd` that is a socket stays open in the program there,
+which holds it to its own end.
 
 ## Steam
 

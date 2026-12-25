@@ -809,7 +809,7 @@ $B $S --clearenv echo found
 /// The descriptors a bwrap command line names are the launcher's: the command gets none of
 /// them, `--info-fd` ends once it is written, `--sync-fd` with the sandbox, `--block-fd` holds
 /// the command back, and `--lock-file` is locked while it runs.  All of them were passed on,
-/// and the last three ignored.
+/// and the last three ignored, in a nested launch as at top level.
 #[test]
 fn bwrap_descriptors_are_the_launchers() {
     let tmp = tmpdir("bwrap-fds");
@@ -821,16 +821,18 @@ $B $S --args 3 --file 4 /f --ro-bind-fd 5 /g --info-fd 6 --json-status-fd 7 --sy
 cat j | sed 's/[0-9][0-9]*/N/'
 { $B $S --info-fd 5 sh -c 'sleep 0.5; echo command' 5>&1 >&2 | { cat > /dev/null; echo info >&2; }; } 2>&1
 { $B $S --sync-fd 5 sleep 0.5 5>&1 >&2 | { cat > /dev/null; echo sync; }; }
-mkfifo p; (sleep 0.5; echo released; echo > p) & $B $S --block-fd 5 echo ran 5<> p; wait
-touch lock; $B $S --bind . /d --lock-file /d/lock sh -c 'echo > /d/up; sleep 1' & while [ ! -e up ]; do sleep 0.05; done
+[ -e p ] || mkfifo p; (sleep 0.5; echo released; echo 1<> p) & $B $S --block-fd 5 echo ran 5<> p; wait
+rm -f up; touch lock; $B $S --bind . /d --lock-file /d/lock sh -c 'echo > /d/up; sleep 1' & while [ ! -e up ]; do sleep 0.05; done
 python3 -c 'import fcntl
 try: fcntl.lockf(open("lock", "a"), fcntl.LOCK_EX | fcntl.LOCK_NB); print("free")
 except OSError: print("locked")'; wait
 $B $S --json-status-fd 5 /nosuch 5> j 2> /dev/null; grep -c exit-code j
+umask 022; $B $S --umask 0027 sh -c umask
 "#;
-    let (out, err) = bwrap_script_in(&[], &d, script);
-    let want = "9\n{ \"child-pid\": N }\n{ \"exit-code\": N }\ninfo\ncommand\nsync\nreleased\nran\nlocked\n0";
-    assert_eq!(out, want, "{err}");
+    for (out, err) in bwrap_script(&d, script) {
+        let want = "9\n{ \"child-pid\": N }\n{ \"exit-code\": N }\ninfo\ncommand\nsync\nreleased\nran\nlocked\n0\n0027";
+        assert_eq!(out, want, "{err}");
+    }
 }
 
 /// A launch inside a sandbox of a `--tmpfs` and read-only binds keeps to them: its own binds of
@@ -3031,8 +3033,8 @@ fn nested_bwrap_builds_a_container() {
         out.starts_with("FOO=bar\nro-ok\ntmp-ok\n/\nrc=3\n"),
         "{out}\n{err}"
     );
-    assert!(out.contains("{\"child-pid\": "), "{out}");
-    assert!(out.contains("{\"exit-code\": 3}"), "{out}");
+    assert!(out.contains("{ \"child-pid\": "), "{out}");
+    assert!(out.contains("{ \"exit-code\": 3 }"), "{out}");
     assert!(out.ends_with("bubblewrap 0.9.0 (proot-next)"), "{out}");
 
     // Any ELF named bwrap is intercepted, unless PROOT_NEST=0.

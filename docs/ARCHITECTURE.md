@@ -137,10 +137,12 @@ retargeted at the trampoline in both modes, exec'd by its full path with
 ptrace, and the record carries what only the process itself can do: the
 complete argument vector, a replaced environment, the `chdir` (with ptrace;
 without it the view's virtual cwd is set), `setsid`, the death signal, the
-caller's seccomp programs, the status descriptors, and for
-`--json-status-fd` a fork whose parent waits and reports the exit code,
-which is bubblewrap's own process shape in the one case a caller depends on
-it.  A usage error, `--help` or `--version` is also carried out by the
+caller's seccomp programs, the umask, the descriptors to close or to wait
+on, the status descriptors, and for `--json-status-fd` a fork whose parent
+waits and reports the exit code, which is bubblewrap's own process shape in
+the one case a caller depends on it.  The files bubblewrap's own process
+holds to the end, `--sync-fd` and the `--lock-file` locks, are held by the
+supervisor as long as the view lasts.  A usage error, `--help` or `--version` is also carried out by the
 trampoline, on the caller's own stderr or stdout.  The process enters its
 view at the trampoline's exec of the real target, where the pending record
 is completed (`exec::finish_pending`); until then its syscalls pass

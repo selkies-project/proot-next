@@ -7,6 +7,7 @@ use crate::fs::glue::{self, Placeholder};
 use crate::procs::{Cwd, Ids, ProcTable, TraceeInfo};
 use crate::syscall::names::SocketNames;
 use crate::tracee::mem::Mem;
+use std::os::fd::OwnedFd;
 use std::sync::{Arc, Mutex};
 
 /// One guest: a filesystem view and the launch options that go with it.
@@ -33,6 +34,8 @@ pub struct View {
     cleanup_dirs: Vec<Vec<u8>>,
     /// Mount points created for the bindings, removed with the view.
     placeholders: Mutex<Vec<Placeholder>>,
+    /// Files open as long as the view lasts.
+    kept: Mutex<Vec<OwnedFd>>,
 }
 
 impl View {
@@ -60,7 +63,13 @@ impl View {
                 Vec::new()
             },
             placeholders,
+            kept: Mutex::default(),
         }
+    }
+
+    /// Holds a file open until the last process of the view is gone.
+    pub fn keep(&self, file: OwnedFd) {
+        self.kept.lock().unwrap().push(file);
     }
 
     /// Removes the mount points created for this view's bindings.

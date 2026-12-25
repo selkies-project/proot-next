@@ -18,9 +18,10 @@
 //! message gives it, `e<n>` an environment replacing the inherited one, `c`
 //! a directory to enter, `s` asks for a new session, `d` to die with the
 //! parent, `S` carries a classic BPF program to install, `I` a descriptor
-//! to receive `{"child-pid": N}`, `J` one to receive that and later
-//! `{"exit-code": N}`, for which this program forks and its parent stays to
-//! wait and report.  `W` prints a line on stderr; `E<code>:<text>` and
+//! to receive the command's pid, `J` one to receive that and later its exit
+//! code, for which this program forks and its parent stays to wait and
+//! report.  `C` names a descriptor the command does not get, `B` one to wait
+//! for a byte on before it runs, `u` its umask.  `W` prints a line on stderr; `E<code>:<text>` and
 //! `O<code>:<text>` print on stderr or stdout and exit with the code.
 //!
 //! In the guest-stub restricted mode (x86_64 and aarch64, with an i386 or
@@ -433,6 +434,16 @@ struct Plan {
     json: [i32; FDS_MAX],
     /// Number of `json` used.
     njson: usize,
+    /// `C`: descriptors to close.
+    close: [i32; FDS_MAX],
+    /// Number of `close` used.
+    nclose: usize,
+    /// `B`: descriptors to wait for a byte on.
+    wait: [i32; FDS_MAX],
+    /// Number of `wait` used.
+    nwait: usize,
+    /// `u`: the umask, or -1.
+    umask: i32,
     /// `E` or `O`: the exit code, the message's address and length, and
     /// whether it goes to stdout.
     exit: Option<(i32, *const u8, usize, bool)>,
@@ -463,7 +474,7 @@ enum List {
     Env,
 }
 
-/// Writes `{"<key>": <n>}\n`.
+/// Writes one line of status, `{ "<key>": <n> }`, as bubblewrap spaces it.
 ///
 /// # Arguments
 /// * `fd` - Where to.
@@ -472,7 +483,20 @@ enum List {
 fn write_json(fd: i32, key: &[u8], n: u64) {
     let mut num = [0u8; 20];
     let digits = itoa(n, &mut num);
-    say_to(fd, &[b"{\"", key, b"\": ", digits, b"}\n"]);
+    say_to(fd, &[b"{ \"", key, b"\": ", digits, b" }\n"]);
+}
+
+/// Writes the command's pid to an `--info-fd`, as bubblewrap lays it out, and closes it: its
+/// reader reads to the end.
+///
+/// # Arguments
+/// * `fd` - Where to.
+/// * `pid` - The command's pid.
+fn write_info(fd: i32, pid: u64) {
+    let mut num = [0u8; 20];
+    let digits = itoa(pid, &mut num);
+    say_to(fd, &[b"{\n    \"child-pid\": ", digits, b"\n}\n"]);
+    unsafe { libc::close(fd) };
 }
 
 /// Opens the record for this process, `r<pid>`.
@@ -604,6 +628,11 @@ extern "C" fn main(argc: i32, argv: *const *const c_char, envp: *const *const c_
             ninfo: 0,
             json: [0; FDS_MAX],
             njson: 0,
+            close: [0; FDS_MAX],
+            nclose: 0,
+            wait: [0; FDS_MAX],
+            nwait: 0,
+            umask: -1,
             exit: None,
             mailbox: -1,
             identity: None,
@@ -684,16 +713,19 @@ extern "C" fn main(argc: i32, argv: *const *const c_char, envp: *const *const c_
                         plan.nprograms += 1;
                     }
                 }
-                b'I' | b'J' => {
-                    let (n, _) = atoi(value);
-                    if tag == b'I' && plan.ninfo < FDS_MAX {
-                        plan.info[plan.ninfo] = n as i32;
-                        plan.ninfo += 1;
-                    } else if tag == b'J' && plan.njson < FDS_MAX {
-                        plan.json[plan.njson] = n as i32;
-                        plan.njson += 1;
+                b'I' | b'J' | b'C' | b'B' => {
+                    let (list, used) = match tag {
+                        b'I' => (&mut plan.info, &mut plan.ninfo),
+                        b'J' => (&mut plan.json, &mut plan.njson),
+                        b'C' => (&mut plan.close, &mut plan.nclose),
+                        _ => (&mut plan.wait, &mut plan.nwait),
+                    };
+                    if *used < FDS_MAX {
+                        list[*used] = atoi(value).0 as i32;
+                        *used += 1;
                     }
                 }
+                b'u' => plan.umask = atoi(value).0 as i32,
                 b'W' => say(&[&value[..value.len() - 1]]),
                 b'E' | b'O' => {
                     let (code, used) = atoi(value);
@@ -776,6 +808,9 @@ extern "C" fn main(argc: i32, argv: *const *const c_char, envp: *const *const c_
         if plan.die_with_parent {
             libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0);
         }
+        for i in 0..plan.nclose {
+            libc::close(plan.close[i]);
+        }
         if plan.njson > 0 {
             let child = libc::fork();
             if child < 0 {
@@ -784,8 +819,7 @@ extern "C" fn main(argc: i32, argv: *const *const c_char, envp: *const *const c_
             }
             if child > 0 {
                 for i in 0..plan.ninfo {
-                    write_json(plan.info[i], b"child-pid", child as u64);
-                    libc::close(plan.info[i]);
+                    write_info(plan.info[i], child as u64);
                 }
                 for i in 0..plan.njson {
                     write_json(plan.json[i], b"child-pid", child as u64);
@@ -813,20 +847,32 @@ extern "C" fn main(argc: i32, argv: *const *const c_char, envp: *const *const c_
             if plan.die_with_parent {
                 libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0);
             }
+            for i in 0..plan.ninfo {
+                libc::close(plan.info[i]);
+            }
             for i in 0..plan.njson {
                 libc::close(plan.json[i]);
             }
         } else {
             for i in 0..plan.ninfo {
-                write_json(plan.info[i], b"child-pid", pid);
-                libc::close(plan.info[i]);
+                write_info(plan.info[i], pid);
             }
+        }
+        for i in 0..plan.nwait {
+            let mut byte = 0u8;
+            while libc::read(plan.wait[i], (&raw mut byte).cast(), 1) < 0
+                && *libc::__errno_location() == libc::EINTR
+            {}
+            libc::close(plan.wait[i]);
         }
         if !plan.chdir.is_null() && libc::chdir(plan.chdir) < 0 {
             libc::chdir(c"/".as_ptr());
         }
         if plan.new_session {
             libc::setsid();
+        }
+        if plan.umask >= 0 {
+            libc::umask(plan.umask as libc::mode_t);
         }
         for i in 0..plan.nprograms {
             let (ptr, bytes) = plan.programs[i];
@@ -841,8 +887,12 @@ extern "C" fn main(argc: i32, argv: *const *const c_char, envp: *const *const c_
                 &prog as *const SockFprog,
             ) < 0
             {
-                say(&[b"proot: exec shim: the caller's seccomp program was refused\n"]);
-                return 124;
+                say(&[
+                    b"bwrap: Unable to set up system call filtering as requested: ",
+                    b"prctl(PR_SET_SECCOMP) reported EINVAL. (Hint: this requires a kernel ",
+                    b"configured with CONFIG_SECCOMP and CONFIG_SECCOMP_FILTER.)\n",
+                ]);
+                return 1;
             }
         }
         let env = if plan.env_given {

@@ -127,11 +127,17 @@ pub struct Trampoline {
     pub die_with_parent: bool,
     /// Classic BPF programs (raw `sock_filter` bytes) to install before the exec.
     pub seccomp_programs: Vec<Vec<u8>>,
-    /// Descriptors that receive `{"child-pid": N}` and are closed.
+    /// Descriptors that receive the command's pid and are closed.
     pub info_fds: Vec<i32>,
-    /// Descriptors that receive `{"child-pid": N}` then `{"exit-code": N}`:
+    /// Descriptors that receive the command's pid, then its exit code:
     /// the trampoline forks, and its parent stays to report.
     pub json_status_fds: Vec<i32>,
+    /// Descriptors the command does not get.
+    pub close_fds: Vec<i32>,
+    /// Descriptors to wait for a byte on, in order, before the command runs.
+    pub wait_fds: Vec<i32>,
+    /// The command's umask, where it is not the caller's.
+    pub umask: Option<u32>,
     /// Lines printed on stderr before anything else.
     pub warnings: Vec<Vec<u8>>,
     /// Print this and exit with the code instead of exec'ing: on stdout when

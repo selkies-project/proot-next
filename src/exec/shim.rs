@@ -212,7 +212,8 @@ pub fn running(tid: u32) -> bool {
 /// each followed by `n` fields tagged `-`; `p<path>` to exec; optionally
 /// `e<n>` and `n` environment entries tagged `-`; `c<dir>` to enter; `s`
 /// for a new session; `d` to die with the parent; `S<program>` (binary,
-/// repeatable); `I<fd>` and `J<fd>` status descriptors; `W<text>` lines to
+/// repeatable); `I<fd>` and `J<fd>` status descriptors; `C<fd>` to close;
+/// `B<fd>` to wait for a byte on; `u<mask>` the umask, in decimal; `W<text>` lines to
 /// print; or, instead of all of the above, `E<code>:<text>` or
 /// `O<code>:<text>` to print on stderr or stdout and exit.  In the
 /// guest-stub mode `m<fd>`, `x<path>`, `n<name>` and, for a 32-bit program,
@@ -290,6 +291,15 @@ pub fn write_record(tgid: i32, plan: &ExecPlan, trapped: Option<&Trapped>) -> Re
                 }
                 for fd in &t.json_status_fds {
                     rec.text(b'J', fd.to_string().as_bytes());
+                }
+                for fd in &t.close_fds {
+                    rec.text(b'C', fd.to_string().as_bytes());
+                }
+                for fd in &t.wait_fds {
+                    rec.text(b'B', fd.to_string().as_bytes());
+                }
+                if let Some(mask) = t.umask {
+                    rec.text(b'u', mask.to_string().as_bytes());
                 }
             }
         }
