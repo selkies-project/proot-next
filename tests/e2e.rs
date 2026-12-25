@@ -4710,3 +4710,18 @@ fn a_call_interrupted_by_a_switch_of_stacks_goes_on_as_its_own() {
         assert_eq!(stdout(&o), "ok", "{key}: {}", String::from_utf8_lossy(&o.stderr));
     }
 }
+
+/// A handler makes calls while the program waits with every other signal blocked, as shells and
+/// servers wait for `SIGCHLD`.  In the guest-stub mode the first one ended the process with
+/// `SIGSYS`, which the mask blocked too.
+#[test]
+fn a_handler_makes_calls_while_the_program_waits_under_a_mask() {
+    interrupted(&[
+        "sigsuspend",
+        "ppoll",
+        "pselect",
+        "epoll_pwait",
+        "sigsuspend in a thread",
+        "pselect in a thread",
+    ]);
+}

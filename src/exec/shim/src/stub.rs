@@ -33,7 +33,7 @@
 //! makes every syscall of its own through the allow gate and uses no libc,
 //! since the thread pointer belongs to the program.
 
-use crate::layout::{self, Len, Produced, Stage};
+use crate::layout::{self, Len, MaskAt, Produced, Stage};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 /// `si_code` of a `SIGSYS` raised by a seccomp filter.
@@ -82,7 +82,45 @@ mod arch {
         "proot_stub_restore:",
         "mov eax, 15",
         "syscall",
+        ".globl proot_stub_resume",
+        ".type proot_stub_resume, @function",
+        "proot_stub_resume:",
+        "mov rdi, [rsp]",
+        "mov rsi, [rsp + 8]",
+        "mov rdx, [rsp + 16]",
+        "mov r10, [rsp + 24]",
+        "mov r8, [rsp + 32]",
+        "mov r9, [rsp + 40]",
+        "mov r12, [rsp + 48]",
+        "mov rcx, [rsp + 56]",
+        "mov rsp, [rsp + 64]",
+        "jmp rcx",
     );
+
+    /// Has the interrupted thread go on at the allow gate, and from there at
+    /// `proot_stub_resume`, which puts back what is kept at the new stack
+    /// pointer: the arguments, `r12`, the program counter and the stack pointer.
+    ///
+    /// # Arguments
+    /// * `g` - The saved registers.
+    /// * `keep` - The new stack pointer, with [`super::KEEP`] bytes above it.
+    ///
+    /// # Safety
+    /// Both must be valid; the registers still have the caller's arguments.
+    pub unsafe fn detour(g: *mut usize, keep: usize) {
+        const R12: usize = 4;
+        const RSP: usize = 15;
+        const RIP: usize = 16;
+        let w = keep as *mut usize;
+        unsafe {
+            for (i, r) in ARG_REGS.into_iter().chain([R12, RIP, RSP]).enumerate() {
+                w.add(i).write(g.add(r).read());
+            }
+            g.add(R12).write(super::proot_stub_resume as *const () as usize);
+            g.add(RIP).write(super::layout::ALLOW_GATE);
+            g.add(RSP).write(keep);
+        }
+    }
 
     /// The interrupted stack pointer.
     ///
@@ -156,6 +194,20 @@ mod arch {
         "proot_stub_restore:",
         "mov eax, 173",
         "int 0x80",
+        ".globl proot_stub_resume",
+        ".type proot_stub_resume, @function",
+        "proot_stub_resume:",
+        "mov ebx, [esp]",
+        "mov edx, [esp + 8]",
+        "mov esi, [esp + 12]",
+        "mov edi, [esp + 16]",
+        "mov ebp, [esp + 28]",
+        "mov ecx, [esp + 24]",
+        "mov [ebp], ecx",
+        "mov ecx, [esp + 4]",
+        "mov ebp, [esp + 20]",
+        "mov esp, [esp + 28]",
+        "ret",
         ".globl proot_stub_gate",
         ".type proot_stub_gate, @function",
         "proot_stub_gate:",
@@ -210,6 +262,32 @@ mod arch {
         unsafe { proot_stub_gate(at, nr, a.as_ptr()) }
     }
 
+    /// Has the interrupted thread go on at the allow gate, and from there at
+    /// `proot_stub_resume`, which puts back what is kept above the new stack
+    /// pointer: the arguments and the program counter, by way of the word below
+    /// the stack pointer they are returned to with.
+    ///
+    /// # Arguments
+    /// * `g` - The saved registers.
+    /// * `keep` - The new stack pointer, with [`super::KEEP`] bytes above it.
+    ///
+    /// # Safety
+    /// Both must be valid; the registers still have the caller's arguments.
+    pub unsafe fn detour(g: *mut usize, keep: usize) {
+        const ESP: usize = 7;
+        const EIP: usize = 14;
+        let w = keep as *mut usize;
+        unsafe {
+            w.write(super::proot_stub_resume as *const () as usize);
+            for (i, r) in ARG_REGS.into_iter().chain([EIP]).enumerate() {
+                w.add(1 + i).write(g.add(r).read());
+            }
+            w.add(8).write(g.add(ESP).read() - 4);
+            g.add(EIP).write(super::layout::ALLOW_GATE);
+            g.add(ESP).write(keep);
+        }
+    }
+
     /// The interrupted stack pointer.
     ///
     /// # Arguments
@@ -246,6 +324,20 @@ mod arch {
         "proot_stub_restore:",
         "mov x8, #139",
         "svc #0",
+        ".globl proot_stub_resume",
+        ".type proot_stub_resume, %function",
+        "proot_stub_resume:",
+        "ldp x1, x2, [sp, #8]",
+        "ldp x3, x4, [sp, #24]",
+        "ldr x5, [sp, #40]",
+        "ldr x17, [sp, #64]",
+        "ldr x16, [sp, #48]",
+        "str x16, [x17]",
+        "ldr x16, [sp, #56]",
+        "str x16, [x17, #8]",
+        "mov sp, x17",
+        "ldp x16, x17, [sp], #16",
+        "br x17",
     );
 
     /// Makes a syscall from the gate at `at`.
@@ -281,6 +373,33 @@ mod arch {
             );
         }
         ret
+    }
+
+    /// Has the interrupted thread go on at the allow gate, and from there at
+    /// `proot_stub_resume`, which puts back what is kept at the new stack
+    /// pointer: the arguments, `x16` and the program counter, by way of the 16
+    /// bytes below the stack pointer.  `x17` is lost, as in any call.
+    ///
+    /// # Arguments
+    /// * `g` - The saved registers.
+    /// * `keep` - The new stack pointer, with [`super::KEEP`] bytes above it.
+    ///
+    /// # Safety
+    /// Both must be valid; the registers still have the caller's arguments.
+    pub unsafe fn detour(g: *mut usize, keep: usize) {
+        const X16: usize = 16;
+        const SP: usize = 31;
+        const PC: usize = 32;
+        let w = keep as *mut usize;
+        unsafe {
+            for (i, r) in ARG_REGS.into_iter().chain([X16, PC]).enumerate() {
+                w.add(i).write(g.add(r).read());
+            }
+            w.add(8).write(g.add(SP).read() - 16);
+            g.add(X16).write(super::proot_stub_resume as *const () as usize);
+            g.add(PC).write(super::layout::ALLOW_GATE);
+            g.add(SP).write(keep);
+        }
     }
 
     /// The interrupted stack pointer.
@@ -348,6 +467,23 @@ mod arch {
         "proot_stub_restore:",
         "mov r7, #173",
         "svc #0",
+        ".globl proot_stub_resume",
+        ".type proot_stub_resume, %function",
+        "proot_stub_resume:",
+        "ldr r1, [sp, #32]",
+        "ldr r2, [sp, #24]",
+        "str r2, [r1]",
+        "ldr r2, [sp, #28]",
+        "str r2, [r1, #4]",
+        "mov lr, r1",
+        "ldr r1, [sp, #4]",
+        "ldr r2, [sp, #8]",
+        "ldr r3, [sp, #12]",
+        "ldr r4, [sp, #16]",
+        "ldr r5, [sp, #20]",
+        "mov sp, lr",
+        "ldr lr, [sp], #4",
+        "ldr pc, [sp], #4",
         ".globl proot_stub_gate",
         ".type proot_stub_gate, %function",
         "proot_stub_gate:",
@@ -395,6 +531,40 @@ mod arch {
         unsafe { proot_stub_gate(at, nr, a.as_ptr()) }
     }
 
+    /// Has the interrupted thread go on at the allow gate, in the A32 instruction
+    /// set, and from there at `proot_stub_resume`, which puts back what is kept
+    /// at the new stack pointer: the arguments, `lr` and the program counter, by
+    /// way of the 8 bytes below the stack pointer.
+    ///
+    /// # Arguments
+    /// * `g` - The saved registers.
+    /// * `keep` - The new stack pointer, with [`super::KEEP`] bytes above it.
+    ///
+    /// # Safety
+    /// Both must be valid; the registers still have the caller's arguments.
+    pub unsafe fn detour(g: *mut usize, keep: usize) {
+        const SP: usize = 13;
+        const LR: usize = 14;
+        const PC: usize = 15;
+        const CPSR: usize = 16;
+        /// The Thumb bit and the state of an `it` block.
+        const THUMB: usize = 0x20;
+        const IT: usize = 0x0600_fc00;
+        let w = keep as *mut usize;
+        unsafe {
+            let cpsr = g.add(CPSR).read();
+            for (i, r) in ARG_REGS.into_iter().chain([LR]).enumerate() {
+                w.add(i).write(g.add(r).read());
+            }
+            w.add(7).write(g.add(PC).read() | usize::from(cpsr & THUMB != 0));
+            w.add(8).write(g.add(SP).read() - 8);
+            g.add(CPSR).write(cpsr & !(THUMB | IT));
+            g.add(LR).write(super::proot_stub_resume as *const () as usize);
+            g.add(PC).write(super::layout::ALLOW_GATE);
+            g.add(SP).write(keep);
+        }
+    }
+
     /// The interrupted stack pointer.
     ///
     /// # Arguments
@@ -432,6 +602,8 @@ use arch::sync_code;
 unsafe extern "C" {
     /// Calls `rt_sigreturn`; the restorer of the stub's handler.
     fn proot_stub_restore();
+    /// Where the gate returns to after an [`arch::detour`].
+    fn proot_stub_resume();
 }
 
 /// The kernel's `struct sigaction` as `rt_sigaction` reads it: handler,
@@ -475,6 +647,16 @@ impl KernelAction {
         self.mask = [m as u32, (m >> 32) as u32];
     }
 }
+
+/// Room for what [`arch::detour`] keeps, and behind it for a signal mask and the structure
+/// [`MaskAt::Pair`] names.
+const KEEP: usize = 12 * core::mem::size_of::<usize>();
+
+/// Bytes below a stack pointer that the x86_64 ABI has a function use.
+const RED_ZONE: usize = 128;
+
+/// How far below a variable of [`wait`] the stack it and what it calls use ends, amply.
+const BELOW: usize = 4096;
 
 /// Counts, in a process's own memory, the forks that led to it: a trapped call that a signal
 /// handler interrupted to fork goes on in the child too, where its slot is the parent's.
@@ -1166,6 +1348,10 @@ unsafe extern "C" fn handler(sig: i32, si: *mut u8, uc: *mut u8) {
         for (i, r) in arch::ARG_REGS.iter().enumerate() {
             a[i] = g.add(*r).read();
         }
+        if let Some(at) = layout::masked_wait(nr as i64) {
+            wait(uc, a, at);
+            return;
+        }
         let frame = Frame::of(uc);
         let ret = match nr {
             n if n == libc::SYS_rt_sigprocmask as isize => sigprocmask(uc.add(arch::UC_SIGMASK), a),
@@ -1498,6 +1684,69 @@ unsafe fn exec(frame: Frame, nr: isize, a: [usize; 6]) -> isize {
     );
     sys(libc::SYS_close as isize, [mail as usize, 0, 0, 0, 0, 0]);
     rc
+}
+
+/// Has the program make a syscall that waits under a signal mask itself, once the handler has
+/// returned, from the allow gate and with `SIGSYS` out of the mask: a handler that runs
+/// meanwhile has the mask, and a call of its own trapped with `SIGSYS` blocked would end the
+/// process.
+///
+/// Made here, the wait would have the program's handlers run on what the alternate stack has
+/// left.  The registers go to the program's stack instead, where [`arch::detour`] finds them.
+///
+/// # Arguments
+/// * `uc` - The signal frame's `ucontext`.
+/// * `a` - The arguments.
+/// * `at` - Where the mask is among them.
+unsafe fn wait(uc: *mut u8, a: [usize; 6], at: MaskAt) {
+    const WORD: usize = core::mem::size_of::<usize>();
+    let mut from = Reader::new();
+    let (mask, size) = match at {
+        MaskAt::Arg(i) => (a[i], a[i + 1]),
+        MaskAt::Pair(i) => match unsafe { (from.word(a[i], 0), from.word(a[i], 1)) } {
+            (Ok(mask), Ok(size)) => (mask, size),
+            _ => (0, 0),
+        },
+    };
+    let g = unsafe { uc.add(arch::UC_GREGS) } as *mut usize;
+    let whole = KEEP + SIGSET_SIZE + 2 * WORD;
+    let sp = unsafe { arch::stack(g) };
+    let beside = if unsafe { Frame::of(uc) }.end != sp {
+        sp
+    } else {
+        // The frame is on the stack the program goes on with, and nothing may take the place below
+        // it until it is left.
+        let all = !SIGSYS_BIT;
+        sys(
+            libc::SYS_rt_sigprocmask as isize,
+            [
+                libc::SIG_SETMASK as usize,
+                &all as *const u64 as usize,
+                0,
+                SIGSET_SIZE,
+                0,
+                0,
+            ],
+        );
+        (&from as *const Reader as usize) - BELOW
+    };
+    let keep = (beside - RED_ZONE - whole) & !15;
+    unsafe { arch::detour(g, keep) };
+    // What the kernel would refuse, it is left to.
+    if mask != 0 && size == SIGSET_SIZE && from.all_ok(mask, SIGSET_SIZE) {
+        let copy = keep + KEEP;
+        let pair = (copy + SIGSET_SIZE) as *mut usize;
+        unsafe {
+            let own = (mask as *const u64).read_unaligned() & !SIGSYS_BIT;
+            (copy as *mut u64).write_unaligned(own);
+            pair.write(copy);
+            pair.add(1).write(size);
+            g.add(arch::ARG_REGS[at.arg()]).write(match at {
+                MaskAt::Arg(_) => copy,
+                MaskAt::Pair(_) => pair as usize,
+            });
+        }
+    }
 }
 
 /// `rt_sigprocmask`, applied to the mask the signal frame restores.

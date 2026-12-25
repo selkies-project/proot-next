@@ -159,7 +159,7 @@ pub fn build(t64: &Table, t32: &Table, no_trace: bool) -> Vec<SockFilter> {
 /// 15  ld nr
 /// 16  jeq clone3 -> 17, else -> T
 /// 17  ret ERRNO(ENOSYS)
-/// T   the tiers of [`build`]
+/// T   [`masked_waits`], then the tiers of [`build`]
 /// ```
 ///
 /// # Arguments
@@ -193,7 +193,47 @@ pub fn build_trapped(t64: &Table, t32: &Table) -> Vec<SockFilter> {
         jump(crate::syscall::nr::CLONE3 as u32, 0, 1),
         stmt(BPF_RET_K, SECCOMP_RET_ERRNO | libc::ENOSYS as u32),
     ];
+    f.extend(masked_waits(t64.abi.audit(), &layout::MASKED_WAITS64));
+    f.extend(masked_waits(t32.abi.audit(), &layout::MASKED_WAITS32));
     f.extend(build_tiers(t64, t32, Some(SECCOMP_RET_TRAP | layout::TAG)));
+    f
+}
+
+/// Traps into the stub the calls of one ABI that wait under a signal mask, where they are passed
+/// one: it must not have `SIGSYS`, which a trapped call of a handler running meanwhile raises.
+///
+/// ```text
+/// 0      ld arch
+/// 1      jeq audit -> 2, else -> end
+/// 2      ld nr
+/// 3..    jeq number -> its check
+/// n      ja end
+///        ld argument (low word); jne 0 -> trap; ld argument (high word); jeq 0 -> end, else -> trap
+/// end-1  trap: ret TRAP
+/// ```
+fn masked_waits(audit: u32, calls: &[(i64, layout::MaskAt)]) -> Vec<SockFilter> {
+    const CHECK: usize = 4;
+    let n = calls.len();
+    let trap = 3 + n + 1 + CHECK * n;
+    let end = trap + 1;
+    let off = |from: usize, to: usize| (to - from - 1) as u8;
+    let mut f = vec![
+        stmt(BPF_LD_W_ABS, 4),
+        jump(audit, 0, off(1, end)),
+        stmt(BPF_LD_W_ABS, 0),
+    ];
+    for (i, (nr, _)) in calls.iter().enumerate() {
+        f.push(jump(*nr as u32, off(3 + i, 3 + n + 1 + CHECK * i), 0));
+    }
+    f.push(stmt(BPF_JA, u32::from(off(3 + n, end))));
+    for (_, at) in calls {
+        let here = f.len();
+        f.push(stmt(BPF_LD_W_ABS, arg_offset(at.arg())));
+        f.push(jump(0, 0, off(here + 1, trap)));
+        f.push(stmt(BPF_LD_W_ABS, arg_offset(at.arg()) + 4));
+        f.push(jump(0, off(here + 3, end), off(here + 3, trap)));
+    }
+    f.push(stmt(BPF_RET_K, SECCOMP_RET_TRAP | layout::TAG));
     f
 }
 
@@ -808,6 +848,37 @@ mod tests {
                     to,
                     "{flags:x}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn a_wait_is_trapped_where_it_has_a_mask() {
+        let table = |abi| Table {
+            abi,
+            notify: &[5],
+            trace: &[],
+            ns_flags: &[],
+            refused: &[],
+            dumpable: &[],
+            forks: &[],
+        };
+        let p = build_trapped(&table(Abi::X86_64), &table(Abi::I386));
+        for (arch, calls) in [
+            (AUDIT_ARCH_X86_64, &layout::MASKED_WAITS64[..]),
+            (AUDIT_ARCH_I386, &layout::MASKED_WAITS32),
+        ] {
+            for &(nr, at) in calls {
+                for mask in [0, 0x1000, 1 << 32] {
+                    let mut args = [7; 6];
+                    args[at.arg()] = mask;
+                    let to = if mask == 0 {
+                        SECCOMP_RET_ALLOW
+                    } else {
+                        SECCOMP_RET_TRAP | layout::TAG
+                    };
+                    assert_eq!(run_args(&p, arch, nr as u32, args), to, "{nr} {mask:x}");
+                }
             }
         }
     }

@@ -734,6 +734,80 @@ pub const SIGNAL_CALLS64: [i64; 2] = if ARM { [134, 135] } else { [13, 14] };
 /// `rt_sigaction` and `rt_sigprocmask` of the host's 32-bit compat ABI.
 pub const SIGNAL_CALLS32: [i64; 2] = [174, 175];
 
+/// Where a syscall that waits under a signal mask of its own is passed it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MaskAt {
+    /// Address and size are this argument and the next.
+    Arg(usize),
+    /// This argument is the address of a structure of the two.
+    Pair(usize),
+}
+
+impl MaskAt {
+    /// The argument that is an address.
+    ///
+    /// # Returns
+    /// Its index.
+    pub const fn arg(self) -> usize {
+        match self {
+            MaskAt::Arg(i) | MaskAt::Pair(i) => i,
+        }
+    }
+}
+
+/// The 64-bit syscalls that wait under a mask they are passed: `rt_sigsuspend`,
+/// `ppoll`, `pselect6`, `epoll_pwait` and `epoll_pwait2`.  The filter traps
+/// them where the address is not 0.
+pub const MASKED_WAITS64: [(i64, MaskAt); 5] = if ARM {
+    [
+        (133, MaskAt::Arg(0)),
+        (73, MaskAt::Arg(3)),
+        (72, MaskAt::Pair(5)),
+        (22, MaskAt::Arg(4)),
+        (441, MaskAt::Arg(4)),
+    ]
+} else {
+    [
+        (130, MaskAt::Arg(0)),
+        (271, MaskAt::Arg(3)),
+        (270, MaskAt::Pair(5)),
+        (281, MaskAt::Arg(4)),
+        (441, MaskAt::Arg(4)),
+    ]
+};
+
+/// The 32-bit syscalls that wait under a mask they are passed, as
+/// [`MASKED_WAITS64`], `ppoll` and `pselect6` also with 64-bit times.
+pub const MASKED_WAITS32: [(i64, MaskAt); 7] = {
+    let (ppoll, pselect6, epoll_pwait) = if ARM { (336, 335, 346) } else { (309, 308, 319) };
+    [
+        (179, MaskAt::Arg(0)),
+        (ppoll, MaskAt::Arg(3)),
+        (414, MaskAt::Arg(3)),
+        (pselect6, MaskAt::Pair(5)),
+        (413, MaskAt::Pair(5)),
+        (epoll_pwait, MaskAt::Arg(4)),
+        (441, MaskAt::Arg(4)),
+    ]
+};
+
+/// Where syscall `nr` of this build's ABI is passed the signal mask it waits
+/// under.
+///
+/// # Arguments
+/// * `nr` - Native syscall number.
+///
+/// # Returns
+/// `None` for a syscall that takes none.
+pub fn masked_wait(nr: i64) -> Option<MaskAt> {
+    let calls: &[(i64, MaskAt)] = if cfg!(target_pointer_width = "64") {
+        &MASKED_WAITS64
+    } else {
+        &MASKED_WAITS32
+    };
+    calls.iter().find(|(n, _)| *n == nr).map(|&(_, at)| at)
+}
+
 /// The staging of this build's ABI.
 ///
 /// # Arguments

@@ -385,6 +385,15 @@ For `SIGSYS` itself `rt_sigaction` records the program's action without
 installing it, and a `SIGSYS` that is not one of the filter's traps (a
 filter of the program's own, `kill`) goes to that action.
 
+`rt_sigsuspend`, `ppoll`, `pselect6` and `epoll_pwait` give the kernel a mask
+to wait under, which handlers that run meanwhile have too, and programs wait
+so with all but one signal blocked.  The filter traps these calls where they
+have a mask, and the stub leaves `SIGSYS` out of a copy of it.  It does not
+wait itself, as the program's handlers would then run on what the stub's stack
+has left: it keeps the registers and the copy below the program's stack
+pointer, and changes the signal frame so that the program goes on at the allow
+gate with them and from there where it was.
+
 ### Exec, and the first program
 
 Signal handlers are reset by `execve` and `ld.so` opens libraries before
@@ -475,6 +484,7 @@ mailbox descriptor it inherited.
 - 128 calls that wait in the kernel with a path, such as opens of FIFOs
   without another end, hold every slot, and the calls of all guests wait for
   one of them.
+- On aarch64 `x17` is lost over a wait under a signal mask.
 - The main thread's trapped calls run on one alternate stack, so a program
   whose signal handlers switch between stacks (`swapcontext`) on that thread
   crashes, unless it has turned the alternate stack off.  Other threads do not.
