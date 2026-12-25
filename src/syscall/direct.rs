@@ -131,6 +131,14 @@ pub fn shim_passthrough(r: &Req, nr: i64) -> Option<Outcome> {
     let tgid = r.tgid();
     let pending = r.ctx.procs.shim_pending(tgid)?;
     if shim::running(r.pid) {
+        // The exec took the path.  The program behind a `vfork` gets it back now, as it goes
+        // to wait, not when the trampoline of a nested launch with nothing to run has exited:
+        // a shell builds its next command in that memory then.
+        if pending.restore.is_some()
+            && let Some(place) = r.ctx.procs.shim_string(tgid)
+        {
+            release(r, place);
+        }
         return Some(Outcome::Continue);
     }
     // The exec failed where the thread that made it calls again: the path is the program's.

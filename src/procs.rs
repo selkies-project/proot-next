@@ -517,6 +517,13 @@ impl ProcTable {
             .and_then(|t| t.pending.clone())
     }
 
+    /// Takes the string the pending exec of process `tgid` left rewritten, for the caller to
+    /// put back.
+    pub fn shim_string(&self, tgid: i32) -> Option<Place> {
+        let mut p = self.procs.write().unwrap();
+        p.get_mut(&tgid)?.pending.as_mut()?.restore.take()
+    }
+
     /// Clears the shim mark of process `tgid`.
     pub fn shim_leave(&self, tgid: i32) {
         let mut p = self.procs.write().unwrap();

@@ -947,6 +947,31 @@ fn launches_that_share_a_rootfs_share_its_mount_points() {
     assert!(!d.join("vk/nvidia.json").exists());
 }
 
+/// A shell that `vfork`s a nested launch which only prints and exits goes on with its script:
+/// the path it lent the exec was put back as the child ended, over the command the shell was
+/// building in that memory by then.  About one run in six lost a command on a loaded machine.
+#[test]
+fn a_shell_goes_on_after_a_nested_launch_that_ran_nothing() {
+    let p = proot();
+    let p = p.display();
+    let script = format!("{p} -r / /nonexistent; echo rc=$?; {p} -r /; {p} -k 1.2.3 true; echo rc=$?");
+    std::thread::scope(|s| {
+        for _ in 0..16 {
+            s.spawn(|| {
+                for _ in 0..12 {
+                    let o = run_no_ptrace(&["-r", "/", "/bin/sh", "-c", &script]);
+                    assert_eq!(
+                        stdout(&o),
+                        "rc=127\nrc=1",
+                        "{}",
+                        String::from_utf8_lossy(&o.stderr)
+                    );
+                }
+            });
+        }
+    });
+}
+
 /// A bare command name is looked for in PATH alone, and only a file that can be run ends the
 /// search: a program of that name in the working directory was run where PATH had none, and a
 /// directory of that name in PATH hid the program further on.
