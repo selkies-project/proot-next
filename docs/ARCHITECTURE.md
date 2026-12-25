@@ -699,7 +699,10 @@ lookups.
   `--hostname`.
 * Nested `-0` and `-k` need the outer launch to have them.  A debugger inside
   a ptrace-mode guest still gets `EPERM`: ptrace is not emulated.
-* Opening a FIFO through a non-identity binding blocks a supervisor thread.
+* Under ptrace a signal the guest ignores, `SIGCHLD` by default among them,
+  still ends the waits the kernel never restarts (`epoll_wait`,
+  `sigtimedwait`, `semtimedop`) with `EINTR`: the kernel reports every signal
+  of a traced process to its tracer, ignored or not.
 * `name_to_handle_at` returns `EOPNOTSUPP`.
 * In the user namespace used at Yama scope 2, only the caller's uid and gid
   are mapped: other owners read as `nobody` through calls the kernel answers
