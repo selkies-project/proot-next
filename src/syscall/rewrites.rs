@@ -1,0 +1,165 @@
+//! Path strings of tracees that stand rewritten for a call under way (no ptrace).
+//!
+//! The string is the program's own memory, which its other threads, and those a `vfork`ed
+//! child shares it with, read at the same time: a program that spawns one constant path from
+//! several threads would exec the alias it finds there.  What a string holds for the program is
+//! kept here while any call has it rewritten, answers every read of it, and is put back by the
+//! last of those calls.
+
+use crate::tracee::mem::Mem;
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Where a rewritten string is: the process whose memory it is counted under, and its address.
+pub type Place = (i32, u64);
+
+/// One rewritten string.
+#[derive(Debug)]
+struct Rewrite {
+    /// The program's bytes: the string and its NUL.
+    original: Vec<u8>,
+    /// What stands over the front of them.
+    written: Vec<u8>,
+    /// Calls that have not consumed it yet.
+    users: usize,
+}
+
+/// Low bits of [`Rewrites::changes`], the number of strings.
+const COUNT_BITS: u32 = 24;
+const COUNT_MASK: u64 = (1 << COUNT_BITS) - 1;
+
+/// The rewritten strings of every tracee.
+#[derive(Debug, Default)]
+pub struct Rewrites {
+    strings: Mutex<HashMap<Place, Rewrite>>,
+    /// Their number, and above it one for each time any was written or put back, so that a
+    /// read during which neither happened costs nothing.
+    changes: AtomicU64,
+}
+
+impl Rewrites {
+    /// Writes `written` over the string `original` at `place` for a call of thread `tid`.
+    /// Each call that returned `Ok` is to be ended with [`Rewrites::release`].
+    ///
+    /// # Errors
+    /// The errno of the write.
+    pub fn write(&self, tid: u32, place: Place, original: &[u8], written: &[u8]) -> crate::sys::Result<()> {
+        let mut strings = self.strings.lock().unwrap();
+        self.changing(strings.len() + 1);
+        Mem.write_force(tid, place.1, written)?;
+        let rewrite = strings.entry(place).or_insert_with(|| Rewrite {
+            original: original.to_vec(),
+            written: Vec::new(),
+            users: 0,
+        });
+        rewrite.written = written.to_vec();
+        rewrite.users += 1;
+        Ok(())
+    }
+
+    /// Records that a string is about to be written, or was put back, and how many stand
+    /// rewritten.  Called with the strings locked.
+    fn changing(&self, count: usize) {
+        let before = self.changes.load(Ordering::SeqCst) >> COUNT_BITS;
+        self.changes
+            .store((before + 1) << COUNT_BITS | count as u64, Ordering::SeqCst);
+    }
+
+    /// Reads a program's string as the program has it.
+    ///
+    /// # Arguments
+    /// * `place` - Where the string is, asked for only while any stands rewritten.
+    /// * `read` - Reads what the memory holds.
+    ///
+    /// # Errors
+    /// What `read` fails with.
+    pub fn read(
+        &self,
+        place: impl Fn() -> Place,
+        read: impl Fn() -> crate::sys::Result<Vec<u8>>,
+    ) -> crate::sys::Result<Vec<u8>> {
+        let before = self.changes.load(Ordering::SeqCst);
+        let bytes = read()?;
+        if before & COUNT_MASK == 0 && self.changes.load(Ordering::SeqCst) == before {
+            return Ok(bytes);
+        }
+        let place = place();
+        // Nothing is written or put back while this reads.
+        let strings = self.strings.lock().unwrap();
+        let bytes = read()?;
+        Ok(match strings.get(&place) {
+            Some(r) if r.written.strip_suffix(b"\0") == Some(&bytes) => {
+                r.original[..r.original.len() - 1].to_vec()
+            }
+            _ => bytes,
+        })
+    }
+
+    /// Ends one call's use of the string at `place`, and puts the program's bytes back after
+    /// the last one, where the memory still holds exactly what was written, the rest of the
+    /// string after it: a buffer that was freed or reused since is left alone, as writing into
+    /// it would corrupt whatever lives there now.
+    ///
+    /// # Returns
+    /// `false` when the bytes were due and not put back.
+    pub fn release(&self, place: Place) -> bool {
+        let mut strings = self.strings.lock().unwrap();
+        let Some(rewrite) = strings.get_mut(&place) else {
+            return true;
+        };
+        rewrite.users -= 1;
+        if rewrite.users > 0 {
+            return true;
+        }
+        let Rewrite {
+            original, written, ..
+        } = strings.remove(&place).unwrap();
+        let (pid, addr) = (place.0 as u32, place.1);
+        let mut now = vec![0u8; original.len()];
+        let back = Mem.read(pid, addr, &mut now) == Ok(original.len())
+            && now[..written.len()] == written
+            && now[written.len()..] == original[written.len()..]
+            && Mem.write_force(pid, addr, &original).is_ok();
+        // Only now: a read that finds none rewritten takes the memory as it is.
+        self.changing(strings.len());
+        back
+    }
+
+    /// Forgets the strings of a process that is gone, or whose memory an exec replaced.
+    pub fn forget(&self, pid: i32) {
+        if self.changes.load(Ordering::SeqCst) & COUNT_MASK == 0 {
+            return;
+        }
+        let mut strings = self.strings.lock().unwrap();
+        strings.retain(|(owner, _), _| *owner != pid);
+        self.changing(strings.len());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_string_two_calls_rewrote_reads_as_the_programs_and_is_put_back_by_the_last() {
+        let r = Rewrites::default();
+        let me = std::process::id();
+        let string = *b"/bin/true\0";
+        let place = (me as i32, string.as_ptr() as u64);
+        let now = || unsafe { std::ptr::read_volatile(&string) };
+        let holds = |at: u64| r.read(|| (me as i32, at), || Mem.read_cstr(me, at)).unwrap();
+        assert_eq!(holds(place.1), b"/bin/true", "nothing rewritten");
+        r.write(me, place, b"/bin/true\0", b"e\0").unwrap();
+        assert_eq!(&now()[..2], b"e\0");
+        assert_eq!(holds(place.1), b"/bin/true");
+        assert_eq!(holds(place.1 + 5), b"true", "another string is as it stands");
+        r.write(me, place, b"/bin/true\0", b"e\0").unwrap();
+        assert!(r.release(place));
+        assert_eq!(&now()[..2], b"e\0", "one call still needs it");
+        assert!(r.release(place));
+        assert_eq!(&now(), b"/bin/true\0");
+        assert_eq!(r.changes.load(Ordering::SeqCst) & COUNT_MASK, 0);
+        assert_eq!(holds(place.1), b"/bin/true");
+    }
+}

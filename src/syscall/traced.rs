@@ -39,7 +39,9 @@ pub fn handle(ctx: &Ctx, regs: &mut Regs) {
             }
             return;
         }
-        ctx.procs.shim_leave(tgid);
+        if pending.by == pid {
+            ctx.procs.shim_leave(tgid);
+        }
     }
     let view = ctx.view(pid);
     let fs = &view.fs;

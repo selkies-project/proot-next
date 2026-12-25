@@ -644,6 +644,24 @@ fn calls_that_take_a_path_answer_as_the_kernel_answers_them() {
     }
 }
 
+/// Without ptrace a call's path is rewritten in the program's memory while the kernel takes it.
+/// Another thread that spawned the same constant path got `ENOENT`, as did the next call on it,
+/// and the twentieth watch or so took the exec loader's name, after which no exec worked
+/// (`tests/probes/samestring.c`).
+#[test]
+fn a_string_rewritten_for_one_call_serves_the_others() {
+    let tmp = tmpdir("samestring");
+    let d = tmp.path().to_path_buf();
+    let bin = compile_probe("samestring", &d);
+    let want = stdout(&Command::new(&bin).arg(&d).output().unwrap());
+    assert!(want.ends_with("failed: 0"), "natively: {want}");
+    let bind = format!("{}:/mnt", d.display());
+    let args = ["-r", "/", "-b", &bind, bin.to_str().unwrap(), "/mnt"];
+    for o in [run(&args), run_no_ptrace(&args)] {
+        assert_eq!(stdout(&o), want, "{}", String::from_utf8_lossy(&o.stderr));
+    }
+}
+
 /// A read-only binding answers as a read-only mount does: what exists opens for reading with
 /// `O_CREAT` (`flock` opens its file that way), is there for `mkdir`, and is not writable to
 /// `access`.
@@ -679,7 +697,7 @@ print('statvfs', bool(os.statvfs('f').f_flag & os.ST_RDONLY))
                 mkdir-existing EEXIST\nmkdir-missing EROFS\nsymlink-existing EEXIST\nunlink EROFS\n\
                 access True False False\nstatvfs True";
     for (name, no_ptrace) in [("default", false), ("no-ptrace", true)] {
-        let bwrap = d.join(format!("bwrap-{name}"));
+        let bwrap = d.join(format!("{name}-bwrap"));
         std::os::unix::fs::symlink(proot(), &bwrap).unwrap();
         let mut c = Command::new(&bwrap);
         if no_ptrace {
@@ -1319,6 +1337,47 @@ fn signals_landing_on_queued_notifications_do_not_stop_the_pool() {
     }
     let o = child.wait_with_output().unwrap();
     assert_eq!(stdout(&o), "done-300");
+}
+
+/// Clients waiting on a program that has stopped accepting hold up no one else: four of them
+/// held every worker without ptrace, and the whole guest stood still.
+#[test]
+fn waiting_connects_leave_the_supervisor_serving() {
+    let script = r#"import os, signal, socket, sys, time
+name = sys.argv[1] + "/s"
+listener = socket.socket(socket.AF_UNIX); listener.bind(name); listener.listen(0)
+clients = []
+for i in range(10):
+    pid = os.fork()
+    if pid == 0:
+        socket.socket(socket.AF_UNIX).connect(name)
+        time.sleep(60)
+    clients.append(pid)
+time.sleep(0.5)
+start = time.monotonic()
+for i in range(100): os.stat(name)
+print("served", time.monotonic() - start < 2)
+for pid in clients: os.kill(pid, signal.SIGKILL)
+"#;
+    let d = tmpdir("connect-many");
+    let bind = format!("{}:/mnt", d.path().display());
+    for (key, value) in [("PROOT_NO_PTRACE", "0"), ("PROOT_NO_PTRACE", "1")] {
+        let _ = std::fs::remove_file(d.path().join("s"));
+        let o = Command::new("timeout")
+            .args(["-s", "KILL", "20"])
+            .arg(proot())
+            .env(key, value)
+            .args(["-r", "/", "-b", &bind, "python3", "-c", script, "/mnt"])
+            .stdin(Stdio::null())
+            .output()
+            .expect("spawn proot");
+        assert_eq!(
+            stdout(&o),
+            "served True",
+            "{key}={value}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+    }
 }
 
 /// A signal the guest handles ends a `connect` that waits on a full queue, as it does natively,
@@ -2844,11 +2903,10 @@ fn a_unix_socket_beneath_a_long_host_path_is_bound_and_connected() {
                   c = socket.socket(socket.AF_UNIX)\nc.connect('/mnt/s')\nc.send(b'x')\n\
                   print(s.accept()[0].recv(1).decode())";
     let bind = format!("{}:/mnt", deep.display());
-    for o in [
-        run(&["-r", "/", "-b", &bind, "python3", "-c", script]),
-        run_no_ptrace(&["-r", "/", "-b", &bind, "python3", "-c", script]),
-    ] {
+    for run in [run as fn(&[&str]) -> Output, run_no_ptrace] {
+        let o = run(&["-r", "/", "-b", &bind, "python3", "-c", script]);
         assert_eq!(stdout(&o), "x", "{}", String::from_utf8_lossy(&o.stderr));
+        std::fs::remove_file(deep.join("s")).unwrap();
     }
 }
 

@@ -143,6 +143,18 @@ impl Ctx {
         }
     }
 
+    /// Reads the string a program has at `addr`, of fewer than `max` bytes, whatever stands
+    /// there for a call of another thread (see `syscall::rewrites`).
+    ///
+    /// # Errors
+    /// As [`Mem::read_string`].
+    pub fn read_string(&self, tid: u32, addr: u64, max: usize) -> crate::sys::Result<Vec<u8>> {
+        self.procs.rewrites.read(
+            || self.procs.string_place(tid as i32, addr),
+            || self.mem.read_string(tid, addr, max),
+        )
+    }
+
     /// Whether guests run the stub of the guest-stub restricted mode.
     ///
     /// # Returns

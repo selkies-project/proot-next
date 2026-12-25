@@ -132,9 +132,14 @@ static void slashes_and_dots(void) {
     HOLDS(open("lfile", O_RDONLY));
 }
 
+// EAGAIN is the kernel's answer to a scoped `..` while something on the machine is renamed.
 static int limited(int dir, const char *path, uint64_t flags, uint64_t resolve) {
     uint64_t how[3] = {flags, flags & O_CREAT ? 0644 : 0, resolve};
-    return syscall(SYS_openat2, dir, path, how, sizeof how);
+    int fd;
+    do {
+        fd = syscall(SYS_openat2, dir, path, how, sizeof how);
+    } while (fd < 0 && errno == EAGAIN);
+    return fd;
 }
 
 static void openat2_limits(void) {

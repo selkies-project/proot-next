@@ -119,7 +119,7 @@ impl<'a> Req<'a> {
 
     /// Reads the NUL-terminated path in argument `i`.
     pub fn path(&self, i: usize) -> Result<Vec<u8>> {
-        self.ctx.mem.read_cstr(self.pid, self.arg(i))
+        self.ctx.read_string(self.pid, self.arg(i), crate::sys::PATH_MAX)
     }
 
     /// Translates `path` relative to `dirfd` into the object to act on.
@@ -646,7 +646,7 @@ fn prepare_open(
                 if resolved.host == path {
                     return Ok(Opening::Answered(Outcome::Continue));
                 }
-                if !r.ctx.no_ptrace && flags & libc::O_ACCMODE as i64 != libc::O_RDWR as i64 {
+                if !r.ctx.no_ptrace {
                     return direct::open_fifo_waiting(r, resolved, flags as i32).map(Opening::Answered);
                 }
                 if let Ok(outcome) = direct::open_fifo_in_tracee(r, path, addr, &resolved.host, !deref) {

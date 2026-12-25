@@ -438,7 +438,7 @@ pub fn handle_execve(ctx: &Ctx, regs: &mut Regs) -> Result<()> {
         let shim_path = shim::install().map_err(|_| libc::ENOENT)?.join(shim::SHIM_NAME);
         let shim_path = shim_path.as_os_str().as_bytes().to_vec();
         shim::write_record(ctx.tgid(pid as i32), &plan, None)?;
-        ctx.procs.shim_enter(pid as i32, pending_of(&plan));
+        ctx.procs.shim_enter(pid as i32, pending_of(&plan, pid as i32));
         (shim_path.clone(), vec![shim_path])
     } else {
         (plan.exec_path.clone(), plan.argv.clone())
@@ -464,8 +464,10 @@ pub fn handle_execve(ctx: &Ctx, regs: &mut Regs) -> Result<()> {
 ///
 /// # Arguments
 /// * `plan` - The exec being carried out.
-pub fn pending_of(plan: &ExecPlan) -> PendingExec {
+/// * `by` - The thread that makes it.
+pub fn pending_of(plan: &ExecPlan, by: i32) -> PendingExec {
     PendingExec {
+        by,
         guest: plan.guest_prog.clone(),
         host: plan.host_prog.clone(),
         restore: None,
@@ -510,7 +512,7 @@ pub fn read_argv(ctx: &Ctx, pid: u32, argv_ptr: u64, ptr_size: usize) -> Result<
     }
     let ptrs = ctx.mem.read_ptr_array_sized(pid, argv_ptr, MAX_ARGV, ptr_size)?;
     ptrs.iter()
-        .map(|&p| ctx.mem.read_string(pid, p, MAX_ARG_STRLEN))
+        .map(|&p| ctx.read_string(pid, p, MAX_ARG_STRLEN))
         .collect()
 }
 

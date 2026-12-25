@@ -47,6 +47,7 @@ use crate::state::Ctx;
 use crate::sys::{Result, check, errno};
 use crate::syscall::notify::{Outcome, Req};
 use crate::syscall::nr::*;
+use crate::syscall::rewrites::Place;
 use std::ffi::{CStr, CString, OsStr};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
@@ -66,9 +67,9 @@ const RESTORE_TIMEOUT: Duration = Duration::from_secs(2);
 /// those take.
 const SETTLED_CPU: u64 = 100_000;
 
-/// Characters available for transient alias names; `e` and `r` are the
-/// trampoline and its records.
-const ALIAS_CHARS: &[u8] = b"0123456789abcdfghijklmnopqstuvwxyzABCDFGHIJKLMNOPQSTUVWXYZ";
+/// Characters available for transient alias names; `e` and `l` are the trampoline and the
+/// loader, and `r` begins the trampoline's records.
+const ALIAS_CHARS: &[u8] = b"0123456789abcdfghijkmnopqstuvwxyzABCDFGHIJKLMNOPQSTUVWXYZ";
 
 /// Which names are in use, and where the next search starts: names are
 /// handed out round-robin so a name just released is not re-pointed while
@@ -123,11 +124,17 @@ pub fn shim_passthrough(r: &Req, nr: i64) -> Option<Outcome> {
         return None;
     }
     let tgid = r.tgid();
-    r.ctx.procs.shim_pending(tgid)?;
+    let pending = r.ctx.procs.shim_pending(tgid)?;
     if shim::running(r.pid) {
         return Some(Outcome::Continue);
     }
-    r.ctx.procs.shim_leave(tgid);
+    // The exec failed where the thread that made it calls again: the path is the program's.
+    if pending.by == r.pid as i32 {
+        r.ctx.procs.shim_leave(tgid);
+        if let Some(place) = pending.restore {
+            release(r, place);
+        }
+    }
     None
 }
 
@@ -165,12 +172,16 @@ pub fn do_socketcall(r: &Req) -> Result<Outcome> {
 /// * `is_at` - `execveat` rather than `execve`.
 fn do_execve(r: &Req, is_at: bool) -> Result<Outcome> {
     let tgid = r.tgid();
-    if let Some(p) = r.ctx.procs.shim_pending(tgid) {
+    let running = shim::running(r.pid);
+    if let Some(p) = r.ctx.procs.shim_pending(tgid)
+        && (running || p.by == r.pid as i32)
+    {
         r.ctx.procs.shim_leave(tgid);
-        if shim::running(r.pid) {
-            if let Some((parent, addr, orig, written)) = &p.restore {
-                restore_if_intact(r, *parent as u32, *addr, orig, written);
-            }
+        // The path is consumed, by an exec or by one the kernel refused.
+        if let Some(place) = p.restore {
+            release(r, place);
+        }
+        if running {
             exec::finish_pending(r.ctx, tgid, p);
             return Ok(Outcome::Continue);
         }
@@ -207,16 +218,26 @@ fn do_execve(r: &Req, is_at: bool) -> Result<Outcome> {
     r.valid()?;
     exec::debug_exec(r.pid, &plan);
     shim::write_record(tgid, &plan, None)?;
-    let vfork_parent = r.ctx.tracee(tgid).vfork_parent;
-    let mut orig = user_path.clone();
-    orig.push(0);
-    let mut pending = exec::pending_of(&plan);
-    pending.restore = vfork_parent
-        .filter(|_| !empty_path)
-        .map(|parent| (parent, r.arg(path_idx), orig, b"e\0".to_vec()));
+    let mut pending = exec::pending_of(&plan, r.pid as i32);
+    if !empty_path {
+        let place = r.ctx.procs.string_place(r.pid as i32, r.arg(path_idx));
+        let mut orig = user_path.clone();
+        orig.push(0);
+        if let Err(e) = r.ctx.procs.rewrites.write(r.pid, place, &orig, b"e\0") {
+            if let Some(p) = shim::record_path(tgid) {
+                let _ = std::fs::remove_file(p);
+            }
+            return Err(e);
+        }
+        pending.restore = Some(place);
+    }
+    let restore = pending.restore;
     r.ctx.procs.shim_enter(tgid, pending);
     let undo = |e: i32| {
         r.ctx.procs.shim_leave(tgid);
+        if let Some(place) = restore {
+            release(r, place);
+        }
         if let Some(p) = shim::record_path(tgid) {
             let _ = std::fs::remove_file(p);
         }
@@ -231,10 +252,6 @@ fn do_execve(r: &Req, is_at: bool) -> Result<Outcome> {
         addfd_at(r.listener, r.id, fd, dirfd, true).map_err(undo)?;
         return Ok(Outcome::Continue);
     }
-    r.ctx
-        .mem
-        .write_force(r.pid, r.arg(path_idx), b"e\0")
-        .map_err(undo)?;
     if is_at && dirfd != libc::AT_FDCWD && user_path.first() != Some(&b'/') {
         let dir = shim_path
             .parent()
@@ -360,7 +377,7 @@ fn commit_trapped(ctx: &Ctx, tgid: i32, plan: &ExecPlan, mailbox: i32, narrow: b
         narrow,
     };
     shim::write_record(tgid, plan, Some(&trapped))?;
-    let mut pending = exec::pending_of(plan);
+    let mut pending = exec::pending_of(plan, tgid);
     if plan.trampoline.is_none() && plan.prefix > 1 {
         pending.cmdline_prefix = Some(plan.argv[..plan.prefix].to_vec());
     }
@@ -593,8 +610,8 @@ fn do_chroot(r: &Req) -> Result<Outcome> {
 /// since the socket calls have no `dirfd` form: the parents cannot be
 /// redirected, while the kernel resolves the final name itself, so a
 /// symlink the guest swaps in there during a `connect` is followed.
-/// A `connect` that would wait for room in the listener's queue waits in
-/// [`connect_waiting`].  Options set on the old socket before this call, and a
+/// A `connect` that would wait for room in the listener's queue waits on a
+/// thread of its own ([`Connecting`]).  Options set on the old socket before this call, and a
 /// `bind` made before a `connect`, do not carry over.  A descriptor that is not a unix socket
 /// is left to the kernel, which reports the mismatch.
 ///
@@ -632,43 +649,21 @@ fn do_sockaddr(r: &Req, sockfd: i32, addr: u64, len: usize, connect: bool) -> Re
     };
     let nonblock = flags & libc::O_NONBLOCK != 0;
     let cloexec = flags & libc::O_CLOEXEC != 0;
-    let new = unsafe {
+    let new = check(unsafe {
+        let waits = !connect && !nonblock;
         libc::socket(
             libc::AF_UNIX,
-            kind | libc::SOCK_CLOEXEC
-                | if connect || nonblock {
-                    libc::SOCK_NONBLOCK
-                } else {
-                    0
-                },
+            kind | libc::SOCK_CLOEXEC | if waits { 0 } else { libc::SOCK_NONBLOCK },
             0,
         )
-    };
-    if new < 0 {
-        return Err(errno());
-    }
+    } as i64)
+    .map(|fd| unsafe { OwnedFd::from_raw_fd(fd as i32) })?;
     let mut sun: libc::sockaddr_un = unsafe { std::mem::zeroed() };
     sun.sun_family = libc::AF_UNIX as u16;
     for (i, b) in host.iter().enumerate() {
         sun.sun_path[i] = *b as libc::c_char;
     }
     let sun_len = (2 + host.len() + 1) as libc::socklen_t;
-    let sun_ptr = &sun as *const libc::sockaddr_un as *const libc::sockaddr;
-    // What was read is the caller's only while its call still waits.
-    r.valid().inspect_err(|_| unsafe {
-        libc::close(new);
-    })?;
-    let done = if connect {
-        connect_waiting(r, new, sun_ptr, sun_len, nonblock)
-    } else {
-        // The socket's file takes the mode of the socket itself without the caller's umask.
-        let mode = socket_mode(r.pid, sockfd) & !crate::sys::umask_of(r.pid);
-        unsafe { libc::fchmod(new, mode) };
-        check(unsafe { libc::bind(new, sun_ptr, sun_len) } as i64).map(|_| ())
-    };
-    done.inspect_err(|_| unsafe {
-        libc::close(new);
-    })?;
     note!(
         r.ctx,
         2,
@@ -678,52 +673,119 @@ fn do_sockaddr(r: &Req, sockfd: i32, addr: u64, len: usize, connect: bool) -> Re
         sockfd,
         String::from_utf8_lossy(&resolved.host)
     );
-    r.valid().inspect_err(|_| unsafe {
-        libc::close(new);
-    })?;
-    addfd_at(r.listener, r.id, new, sockfd, cloexec)?;
-    Ok(Outcome::Value(Ok(0)))
+    // What was read is the caller's only while its call still waits.
+    r.valid()?;
+    if !connect {
+        // The socket's file takes the mode of the socket itself without the caller's umask.
+        let mode = socket_mode(r.pid, sockfd) & !crate::sys::umask_of(r.pid);
+        unsafe { libc::fchmod(new.as_raw_fd(), mode) };
+        let sun_ptr = &sun as *const libc::sockaddr_un as *const libc::sockaddr;
+        check(unsafe { libc::bind(new.as_raw_fd(), sun_ptr, sun_len) } as i64)?;
+        addfd_at(r.listener, r.id, new.into_raw_fd(), sockfd, cloexec)?;
+        return Ok(Outcome::Value(Ok(0)));
+    }
+    let attempt = Connecting {
+        listener: r.listener,
+        id: r.id,
+        tid: r.pid,
+        sockfd,
+        cloexec,
+        nonblock,
+        new,
+        sun,
+        sun_len,
+        _parent: resolved,
+    };
+    if attempt.once()? {
+        attempt.install()?;
+        return Ok(Outcome::Value(Ok(0)));
+    }
+    std::thread::Builder::new()
+        .name("connect".into())
+        .stack_size(64 * 1024)
+        .spawn(move || {
+            let (listener, id) = (attempt.listener, attempt.id);
+            match attempt.wait().and_then(|()| attempt.install()) {
+                Err(super::notify::DROPPED) => {}
+                done => reply(listener, id, done.map(|()| 0)),
+            }
+        })
+        .map_err(io_errno)?;
+    Ok(Outcome::Replied)
 }
 
-/// Connects the non-blocking `new` for a tracee, waiting as a blocking socket does.
+/// A tracee's `connect`, made on a non-blocking socket that replaces its own.
 ///
-/// A `connect` waits while the listener's queue is full, and a signal ends that wait.  The
-/// tracee's own call cannot be interrupted once its notification is received, so the wait is
-/// made of attempts between which the tracee is looked at.
-///
-/// # Arguments
-/// * `r` - The notification.
-/// * `new` - The socket to connect, `O_NONBLOCK`; blocking again on return unless `nonblock`.
-/// * `addr` - The address.
-/// * `len` - Its length.
-/// * `nonblock` - The tracee's own socket is non-blocking.
-///
-/// # Errors
-/// The errno of `connect`, [`signal_due`]'s, or `DROPPED` for a tracee that is gone.
-fn connect_waiting(
-    r: &Req,
-    new: i32,
-    addr: *const libc::sockaddr,
-    len: libc::socklen_t,
+/// It waits as a blocking socket does while the listener's queue is full, on a thread of its
+/// own: a few clients of a program that has stopped accepting would otherwise hold every
+/// worker, and no call of any tracee would be served.  A signal ends the wait.  The tracee's own call
+/// cannot be interrupted once its notification is received, so the wait is made of attempts
+/// between which the tracee is looked at.
+struct Connecting {
+    listener: i32,
+    id: u64,
+    tid: u32,
+    /// The tracee's descriptor, which `new` replaces.
+    sockfd: i32,
+    cloexec: bool,
+    /// Whether the tracee's own socket is non-blocking.
     nonblock: bool,
-) -> Result<()> {
-    let mut pause = Duration::from_micros(250);
-    while unsafe { libc::connect(new, addr, len) } < 0 {
-        let e = errno();
-        if e != libc::EAGAIN || nonblock {
-            return Err(e);
+    new: OwnedFd,
+    sun: libc::sockaddr_un,
+    sun_len: libc::socklen_t,
+    /// Holds open the directory the address names the socket in.
+    _parent: Resolved,
+}
+
+impl Connecting {
+    /// One attempt.
+    ///
+    /// # Returns
+    /// `false` where the call has to wait.
+    ///
+    /// # Errors
+    /// The errno of `connect`.
+    fn once(&self) -> Result<bool> {
+        let addr = &self.sun as *const libc::sockaddr_un as *const libc::sockaddr;
+        match check(unsafe { libc::connect(self.new.as_raw_fd(), addr, self.sun_len) } as i64) {
+            Err(libc::EAGAIN) if !self.nonblock => Ok(false),
+            rc => rc.map(|_| true),
         }
-        r.valid()?;
-        if let Some(e) = signal_due(r.pid) {
-            return Err(e);
+    }
+
+    /// Attempts until one is decided.
+    ///
+    /// # Errors
+    /// The errno of `connect`, [`signal_due`]'s, or `DROPPED` for a tracee that is gone.
+    fn wait(&self) -> Result<()> {
+        let mut pause = Duration::from_micros(250);
+        while !self.once()? {
+            if !still_valid(self.listener, self.id) {
+                return Err(super::notify::DROPPED);
+            }
+            if let Some(e) = signal_due(self.tid) {
+                return Err(e);
+            }
+            std::thread::sleep(pause);
+            pause = (pause * 2).min(Duration::from_millis(20));
         }
-        std::thread::sleep(pause);
-        pause = (pause * 2).min(Duration::from_millis(20));
+        Ok(())
     }
-    if !nonblock {
-        check(unsafe { libc::fcntl(new, libc::F_SETFL, libc::O_RDWR) } as i64)?;
+
+    /// Puts the connected socket in place of the tracee's.
+    ///
+    /// # Errors
+    /// The errno of making it blocking or installing it, or `DROPPED`.
+    fn install(&self) -> Result<()> {
+        if !self.nonblock {
+            check(unsafe { libc::fcntl(self.new.as_raw_fd(), libc::F_SETFL, libc::O_RDWR) } as i64)?;
+        }
+        if !still_valid(self.listener, self.id) {
+            return Err(super::notify::DROPPED);
+        }
+        let copy = check(unsafe { libc::fcntl(self.new.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) } as i64)?;
+        addfd_at(self.listener, self.id, copy as i32, self.sockfd, self.cloexec)
     }
-    Ok(())
 }
 
 /// The errno that ends a tracee's wait where a signal is due to it, `None` where none is.
@@ -982,6 +1044,7 @@ pub fn do_open_path(r: &Req, dirfd: i32, path: &[u8], path_addr: u64, flags: i64
     if r.ctx.trap_mode() {
         // Pointed at the object the walk reached, or at its name in the directory the walk
         // pinned where a final symlink is not followed, not at a path the kernel walks again.
+        // A mount point has no such name, and O_NOFOLLOW would open the link to its descriptor.
         let pinned = if nofollow {
             resolved.pinned_parent()
         } else {
@@ -999,8 +1062,8 @@ pub fn do_open_path(r: &Req, dirfd: i32, path: &[u8], path_addr: u64, flags: i64
     if flags & libc::O_DIRECTORY as i64 != 0 && kind != libc::S_IFDIR {
         return Err(libc::ENOTDIR);
     }
-    let (dfd, c, nofollow) = resolved.at(true)?;
-    let base = libc::O_RDONLY | libc::O_CLOEXEC | if nofollow { libc::O_NOFOLLOW } else { 0 };
+    let (dfd, c, by_name) = resolved.at(true)?;
+    let base = libc::O_RDONLY | libc::O_CLOEXEC | if by_name { libc::O_NOFOLLOW } else { 0 };
     let direct = match kind {
         libc::S_IFDIR => Some(base | libc::O_DIRECTORY),
         libc::S_IFREG => Some(base),
@@ -1154,7 +1217,9 @@ fn transient_rewrite(r: &Req, addr: u64, orig: &[u8], host: &[u8], form: Form) -
     written.push(0);
     r.valid().map_err(fail)?;
     let cpu_before = cpu_time(r.pid);
-    r.ctx.mem.write_force(r.pid, addr, &written).map_err(fail)?;
+    let place = r.ctx.procs.string_place(r.pid as i32, addr);
+    let rewrites = &r.ctx.procs.rewrites;
+    rewrites.write(r.pid, place, orig, &written).map_err(fail)?;
     note!(
         r.ctx,
         2,
@@ -1166,7 +1231,7 @@ fn transient_rewrite(r: &Req, addr: u64, orig: &[u8], host: &[u8], form: Form) -
     );
     reply_continue(r.listener, r.id);
     wait_syscall_consumed(r, cpu_before);
-    restore_if_intact(r, r.pid, addr, orig, &written);
+    release(r, place);
     unstage(&placed);
     release_alias(name);
     Ok(Outcome::Replied)
@@ -1372,31 +1437,15 @@ fn rewrite_staged(r: &Req, addr: u64, host: &[u8]) -> Result<Outcome> {
     Ok(Outcome::Continue)
 }
 
-/// Puts `orig` back at `addr` in process `pid` if the memory still holds
-/// exactly the rewrite, i.e. `written` followed by the rest of `orig`.
-///
-/// A buffer that was freed or reused since the rewrite no longer matches
-/// and is left alone: writing into it would corrupt whatever lives there
-/// now (a reused stack frame, an allocator's free list).
-///
-/// # Arguments
-/// * `r` - The notification, for logging.
-/// * `pid` - Process whose memory holds the string.
-/// * `addr` - Address of the string.
-/// * `orig` - The original bytes.
-/// * `written` - The bytes written over the front of them.
-fn restore_if_intact(r: &Req, pid: u32, addr: u64, orig: &[u8], written: &[u8]) {
-    let mut cur = vec![0u8; orig.len()];
-    let intact = r.ctx.mem.read(pid, addr, &mut cur) == Ok(orig.len())
-        && cur[..written.len()] == *written
-        && cur[written.len()..] == orig[written.len()..];
-    if intact {
-        let _ = r.ctx.mem.write_force(pid, addr, orig);
-    } else {
+/// Ends this call's use of a rewritten string (see `rewrites`).
+fn release(r: &Req, place: Place) {
+    if !r.ctx.procs.rewrites.release(place) {
         note!(
             r.ctx,
             2,
-            "pid {pid} rewritten string at {addr:#x} not restored: memory reused"
+            "pid {} rewritten string at {:#x} not restored: memory reused",
+            place.0,
+            place.1
         );
     }
 }
@@ -1502,7 +1551,12 @@ mod tests {
         let a = acquire_alias().unwrap();
         let b = acquire_alias().unwrap();
         assert_ne!(a, b);
-        assert!(a != b'e' && a != b'r' && b != b'e' && b != b'r');
+        for taken in [shim::SHIM_NAME, layout::LOADER_NAME, layout::SHIM32_NAME, "r"] {
+            assert!(
+                !ALIAS_CHARS.contains(&taken.as_bytes()[0]) || taken.len() > 1,
+                "{taken}"
+            );
+        }
         release_alias(a);
         release_alias(b);
         let c = acquire_alias().unwrap();

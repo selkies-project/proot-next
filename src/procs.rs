@@ -20,6 +20,7 @@ use crate::fs::canon::fd_path;
 use crate::fs::translate::{Base, detranslate_path, read_link, split_deleted};
 use crate::state::View;
 use crate::sys::{Result, errno};
+use crate::syscall::rewrites::{Place, Rewrites};
 use std::collections::{HashMap, VecDeque};
 use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -141,13 +142,16 @@ pub struct TraceeInfo {
 /// The program a process is about to run through the exec shim.
 #[derive(Clone, Debug)]
 pub struct PendingExec {
+    /// The thread that made the exec.  Its process's other threads run on until the kernel
+    /// has replaced them, and their calls say nothing about the exec.
+    pub by: i32,
     /// Canonical guest path of the program.
     pub guest: Vec<u8>,
     /// Host path handed to the kernel.
     pub host: Vec<u8>,
-    /// The path string rewritten in a `vfork` parent's memory: its address,
-    /// the original bytes and the bytes written over them.
-    pub restore: Option<(i32, u64, Vec<u8>, Vec<u8>)>,
+    /// The path string rewritten for the exec, in the process's own memory or in that of
+    /// the parent it was `vfork`ed from.
+    pub restore: Option<Place>,
     /// The view the process enters at the real exec, with its working
     /// directory there (a nested proot or bwrap launch).
     pub enter: Option<(Arc<View>, Vec<u8>)>,
@@ -181,6 +185,8 @@ pub struct ProcTable {
     /// on every notification costs nothing while there is none.
     shim: AtomicUsize,
     reaper: Mutex<Option<Reaper>>,
+    /// Path strings of tracees that stand rewritten.
+    pub rewrites: Rewrites,
 }
 
 impl ProcTable {
@@ -198,6 +204,7 @@ impl ProcTable {
             orphans: Mutex::new(VecDeque::new()),
             shim: AtomicUsize::new(0),
             reaper: Mutex::new(None),
+            rewrites: Rewrites::default(),
         }
     }
 
@@ -292,6 +299,9 @@ impl ProcTable {
         let tgid = self.tgid(tid);
         self.settle_forks(tgid, tid);
         let mut info = self.info(tgid);
+        if let Some(pending) = &mut info.pending {
+            pending.restore = None;
+        }
         info.vfork_parent = if vfork { Some(tgid) } else { None };
         info.forked_at = boot_ticks();
         self.forks
@@ -316,9 +326,13 @@ impl ProcTable {
         let Some(gone) = self.procs.write().unwrap().remove(&pid) else {
             return;
         };
-        if gone.pending.is_some() {
+        if let Some(pending) = gone.pending {
             self.shim.fetch_sub(1, Ordering::Relaxed);
+            if let Some(place) = pending.restore {
+                self.rewrites.release(place);
+            }
         }
+        self.rewrites.forget(pid);
         if let Some(q) = self.forks.lock().unwrap().remove(&pid) {
             let now = Instant::now();
             let mut orphans = self.orphans.lock().unwrap();
@@ -357,6 +371,19 @@ impl ProcTable {
         let mut found = ExecExpect::Any;
         self.update(tid, |t| found = std::mem::take(&mut t.exec_expect));
         found
+    }
+
+    /// Where the string at `addr` of thread `tid`'s memory is counted in [`ProcTable::rewrites`]:
+    /// under the process it was `vfork`ed from while it shares that one's memory.
+    pub fn string_place(&self, tid: i32, addr: u64) -> Place {
+        let mut owner = self.tgid(tid);
+        for _ in 0..MAX_ANCESTRY {
+            match self.info(owner).vfork_parent {
+                Some(parent) => owner = parent,
+                None => break,
+            }
+        }
+        (owner, addr)
     }
 
     /// Whether the process of thread `tid` still reads as dumpable.
@@ -878,6 +905,7 @@ mod tests {
         t.shim_enter(
             7,
             PendingExec {
+                by: 7,
                 guest: b"/bin/true".to_vec(),
                 host: b"/r/bin/true".to_vec(),
                 restore: None,

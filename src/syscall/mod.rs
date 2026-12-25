@@ -3,6 +3,7 @@
 pub mod direct;
 pub mod notify;
 pub mod nr;
+pub mod rewrites;
 pub mod traced;
 
 use nr::*;
