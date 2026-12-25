@@ -200,7 +200,16 @@ pub struct PendingExec {
 struct Reaper {
     epoll: i32,
     pidfds: HashMap<i32, i32>,
+    /// Goes off when the orphaned snapshots are to be looked through.
+    timer: i32,
 }
+
+/// What the reaper's epoll reports for its timer, where it has the pid for a process.
+const TIMER: u64 = u64::MAX;
+
+/// When a snapshot orphaned now is first looked at, and how long after that again.
+const CHILDLESS_AFTER: Duration = Duration::from_millis(100);
+const CHILDLESS_AGAIN: Duration = Duration::from_secs(1);
 
 /// A fork notified without ptrace, whose child is not known yet.
 #[derive(Clone, Debug)]
@@ -608,6 +617,9 @@ impl ProcTable {
             }
         }
         drop(attributing);
+        if !self.orphans.lock().unwrap().is_empty() {
+            self.look_through_orphans(CHILDLESS_AFTER);
+        }
         let mut r = self.reaper.lock().unwrap();
         if let Some(r) = r.as_mut()
             && let Some(fd) = r.pidfds.remove(&pid)
@@ -847,6 +859,56 @@ impl ProcTable {
             let left = self.forks.lock().unwrap().remove(&parent);
             let mut orphans = self.orphans.lock().unwrap();
             orphans.extend(left.into_iter().flatten().map(|f| (Instant::now(), f.state)));
+            drop(orphans);
+            self.look_through_orphans(CHILDLESS_AFTER);
+        }
+    }
+
+    /// Has the reaper drop the snapshots without a child `after` a while, or sooner if it is to
+    /// already.
+    fn look_through_orphans(&self, after: Duration) {
+        let Some(timer) = self.reaper.lock().unwrap().as_ref().map(|r| r.timer) else {
+            return;
+        };
+        let mut set: libc::itimerspec = unsafe { std::mem::zeroed() };
+        unsafe { libc::timerfd_gettime(timer, &mut set) };
+        let left = Duration::new(set.it_value.tv_sec as u64, set.it_value.tv_nsec as u32);
+        if left.is_zero() || left > after {
+            set.it_value.tv_sec = after.as_secs() as _;
+            set.it_value.tv_nsec = after.subsec_nanos() as _;
+            unsafe { libc::timerfd_settime(timer, 0, &set, std::ptr::null_mut()) };
+        }
+    }
+
+    /// Drops the orphaned snapshots whose child has ended without a call: no process is left that
+    /// started as it did and is not known.  One holds its view, with the locks and descriptors of
+    /// a nested sandbox, and nothing else may ever ask for it.
+    fn drop_the_childless(&self) {
+        let _attributing = self.attributing.lock().unwrap();
+        if self.orphans.lock().unwrap().is_empty() {
+            return;
+        }
+        // Ours last: a child whose adopter ends meanwhile comes to us.
+        let mut parents: Vec<i32> = self.procs.read().unwrap().keys().copied().collect();
+        parents.push(std::process::id() as i32);
+        let starts: Vec<u64> = parents
+            .into_iter()
+            .flat_map(all_children)
+            .filter(|pid| !self.procs.read().unwrap().contains_key(pid) && !has_ended(*pid))
+            .filter_map(start_ticks)
+            .collect();
+        let now = boot_ticks();
+        let mut orphans = self.orphans.lock().unwrap();
+        orphans.retain(|(since, s)| {
+            // Nor did it start after its parent was seen to have ended.
+            let ended = now.map(|now| now.saturating_sub(ticks(since.elapsed())) + FORK_SLACK_TICKS);
+            let mut starts = starts.iter();
+            starts.any(|&start| started_in(start, s.forked_at) && ended.is_none_or(|end| start <= end))
+        });
+        let left = !orphans.is_empty();
+        drop(orphans);
+        if left {
+            self.look_through_orphans(CHILDLESS_AGAIN);
         }
     }
 
@@ -965,9 +1027,19 @@ impl ProcTable {
         if epoll < 0 {
             return Err(errno());
         }
+        let timer =
+            unsafe { libc::timerfd_create(libc::CLOCK_MONOTONIC, libc::TFD_CLOEXEC | libc::TFD_NONBLOCK) };
+        let mut ev = libc::epoll_event {
+            events: libc::EPOLLIN as u32,
+            u64: TIMER,
+        };
+        if timer < 0 || unsafe { libc::epoll_ctl(epoll, libc::EPOLL_CTL_ADD, timer, &mut ev) } < 0 {
+            return Err(errno());
+        }
         *table.reaper.lock().unwrap() = Some(Reaper {
             epoll,
             pidfds: HashMap::new(),
+            timer,
         });
         let known: Vec<i32> = table.procs.read().unwrap().keys().copied().collect();
         for pid in known {
@@ -987,7 +1059,13 @@ impl ProcTable {
                         return;
                     }
                     for ev in &events[..n as usize] {
-                        t.forget(ev.u64 as u32 as i32);
+                        if ev.u64 == TIMER {
+                            let mut times = 0u64;
+                            unsafe { libc::read(timer, (&raw mut times).cast(), 8) };
+                            t.drop_the_childless();
+                        } else {
+                            t.forget(ev.u64 as u32 as i32);
+                        }
                     }
                 }
             })
@@ -1044,6 +1122,21 @@ const FORK_LATEST_TICKS: u64 = 200;
 fn children(tgid: i32, tid: i32) -> Option<Vec<i32>> {
     let list = crate::sys::proc_text(format!("/proc/{tgid}/task/{tid}/children")).ok()?;
     Some(list.split_whitespace().filter_map(|p| p.parse().ok()).collect())
+}
+
+/// The children of every thread of process `tgid`.
+fn all_children(tgid: i32) -> Vec<i32> {
+    let threads = std::fs::read_dir(format!("/proc/{tgid}/task")).into_iter();
+    let threads = threads
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().to_str()?.parse::<i32>().ok());
+    let listed: Option<Vec<Vec<i32>>> = threads.map(|tid| children(tgid, tid)).collect();
+    match listed {
+        Some(lists) => lists.concat(),
+        // No such list, or a thread that ended meanwhile.
+        None => children_by_parent(tgid),
+    }
 }
 
 /// The children of process `tgid`, for a kernel without the list of [`children`].
@@ -1124,8 +1217,13 @@ fn boot_ticks() -> Option<u64> {
     if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) } != 0 {
         return None;
     }
+    Some(ticks(Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)))
+}
+
+/// A time in the clock ticks of `/proc`.
+fn ticks(time: Duration) -> u64 {
     let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as u64;
-    Some(ts.tv_sec as u64 * hz + ts.tv_nsec as u64 * hz / 1_000_000_000)
+    time.as_secs() * hz + u64::from(time.subsec_nanos()) * hz / 1_000_000_000
 }
 
 /// The start time of process `pid`, in boot clock ticks.

@@ -835,6 +835,29 @@ umask 022; $B $S --umask 0027 sh -c umask
     }
 }
 
+/// A sandbox lets go of its `--sync-fd` and its lock where the last child of its command ended
+/// without a call that is served, as the `$(echo)` of a shell does.  In a nested launch without
+/// ptrace what was kept for that child held both, and the sandbox's own descriptors, until a
+/// supervisor that had started some 150 of them had none left.
+#[test]
+fn a_sandbox_lets_go_whatever_its_last_child_did() {
+    let tmp = tmpdir("bwrap-lets-go");
+    let d = tmp.path().canonicalize().unwrap();
+    let script = r#"
+command='x=$(echo a); (:); y=$(echo b)'; rm -f stop
+while [ ! -e stop ]; do (:); done &
+$B $S --sync-fd 5 sh -c "$command" 5>&1 >&2 | { timeout 5 cat > /dev/null; echo $?; }
+touch lock; $B $S --bind . /d --lock-file /d/lock sh -c "$command"; sleep 1.5
+touch stop; wait
+python3 -c 'import fcntl
+try: fcntl.lockf(open("lock", "a"), fcntl.LOCK_EX | fcntl.LOCK_NB); print("free")
+except OSError: print("locked")'
+"#;
+    for (out, err) in bwrap_script(&d, script) {
+        assert_eq!(out, "0\nfree", "{err}");
+    }
+}
+
 /// A launch inside a sandbox of a `--tmpfs` and read-only binds keeps to them: its own binds of
 /// `/` bring the outer mounts along, read-only ones read-only, and its own mounts hide them.
 #[test]
