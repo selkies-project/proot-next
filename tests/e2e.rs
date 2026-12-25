@@ -2365,10 +2365,6 @@ fn signals_landing_on_queued_notifications_do_not_stop_the_pool() {
 /// Python's `multiprocessing` hands that name to its clients, which failed to connect.
 #[test]
 fn a_bound_socket_is_named_by_its_guest_path() {
-    if guest_stub_forced() {
-        eprintln!("skipping: the guest stub does not stage the address");
-        return;
-    }
     let script = r#"import os, socket
 os.chdir('/mnt')
 for name in ('/mnt/s', 'relative'):

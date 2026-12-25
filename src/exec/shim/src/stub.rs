@@ -944,6 +944,7 @@ unsafe extern "C" fn handler(sig: i32, si: *mut u8, uc: *mut u8) {
             n if n == libc::SYS_rt_sigprocmask as isize => sigprocmask(uc.add(arch::UC_SIGMASK), a),
             n if n == libc::SYS_rt_sigaction as isize => sigaction(a),
             n if n == libc::SYS_execve as isize || n == libc::SYS_execveat as isize => exec(nr, a),
+            n if n == libc::SYS_getsockname as isize => getsockname(a),
             #[cfg(target_arch = "x86")]
             n if n as i64 == layout::SOCKETCALL_I386 => socketcall(a),
             _ => match layout::staging(nr as i64) {
@@ -1049,6 +1050,37 @@ unsafe fn forward(nr: isize, mut a: [usize; 6], spec: &[(usize, Stage)]) -> isiz
                 if from != to && !unsafe { give(from, to, done) } {
                     ret = err(libc::EFAULT);
                 }
+            }
+        }
+    }
+    release(slot);
+    ret
+}
+
+/// `getsockname`: the address has the length at argument 2, which the call sets.
+///
+/// # Arguments
+/// * `a` - Its arguments as the caller passed them.
+///
+/// # Returns
+/// The call's result.
+unsafe fn getsockname(mut a: [usize; 6]) -> isize {
+    let (address, length) = (a[1], a[2]);
+    let slot = claim();
+    let mut room = Bump::new(slot);
+    let mut ret = err(libc::EFAULT);
+    if let (Some(len), Some(name)) = (room.take(4), room.take(layout::SOCKADDR_MAX))
+        && unsafe { Reader::new().copy(length, len, 4) }.is_ok()
+    {
+        let space = unsafe { (len as *const u32).read() } as usize;
+        (a[1], a[2]) = (name, len);
+        ret = notify(libc::SYS_getsockname as isize, a);
+        if ret == 0 {
+            // The whole length is told, however much of the address there was space for.
+            let whole = unsafe { (len as *const u32).read() } as usize;
+            let given = space.min(whole).min(layout::SOCKADDR_MAX);
+            if !unsafe { give(name, address, given) && give(len, length, 4) } {
+                ret = err(libc::EFAULT);
             }
         }
     }

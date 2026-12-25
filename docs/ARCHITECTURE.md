@@ -739,9 +739,8 @@ lookups.
   the address is in memory, where the filter cannot see it, and stopping every
   `sendmsg` would cost each Wayland, X11 and D-Bus message.
 * `getpeername` and `recvfrom` name a unix socket by its host path, or by the
-  supervisor's descriptor it was bound through; so does `getsockname` in the
-  guest-stub mode and through i386's `socketcall`, which elsewhere gives the
-  path the guest bound.
+  supervisor's descriptor it was bound through; so does `getsockname` through
+  i386's `socketcall`, which elsewhere gives the path the guest bound.
 * Where the container refuses `process_vm_writev`, the supervisor writes through
   `/proc/<pid>/mem`, which takes no notice of a page's protection: a call that
   names a read-only page for its output succeeds and changes it.

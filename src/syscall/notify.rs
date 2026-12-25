@@ -1311,10 +1311,9 @@ fn do_getcwd(r: &Req) -> Result<Outcome> {
 
 /// `getsockname` of a unix socket: the path the guest bound it to (see `names`).
 ///
-/// The guest stub does not stage the address, so the kernel answers there, and wherever no
-/// socket was bound by a path other than the guest's.
+/// The kernel answers wherever no socket was bound by a path other than the guest's.
 fn do_getsockname(r: &Req) -> Result<Outcome> {
-    if r.ctx.trap_mode() || r.ctx.names.is_empty() {
+    if r.ctx.names.is_empty() {
         return Ok(Outcome::Continue);
     }
     let name = names::unix_socket(r.pid, r.arg(0) as i32).and_then(|inode| r.ctx.names.of(r.fs(), inode));

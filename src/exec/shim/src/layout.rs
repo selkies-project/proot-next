@@ -453,7 +453,7 @@ pub fn staging_x86_64(nr: i64) -> Option<&'static [(usize, Stage)]> {
 
 /// Whether the filter traps x86_64 syscall `nr` into the stub rather than
 /// notifying the supervisor directly: it has memory to stage, or the stub
-/// handles it (`execve`, `execveat`, `rt_sigaction`, `rt_sigprocmask`).
+/// handles it (`execve`, `execveat`, `rt_sigaction`, `rt_sigprocmask`, `getsockname`).
 ///
 /// # Arguments
 /// * `nr` - x86_64 syscall number.
@@ -461,7 +461,7 @@ pub fn staging_x86_64(nr: i64) -> Option<&'static [(usize, Stage)]> {
 /// # Returns
 /// `true` for a trapped syscall.
 pub fn trapped_x86_64(nr: i64) -> bool {
-    staging_x86_64(nr).is_some() || matches!(nr, 59 | 322 | 13 | 14)
+    staging_x86_64(nr).is_some() || matches!(nr, 59 | 322 | 13 | 14 | 51)
 }
 
 /// The memory an i386 syscall uses, as (argument index, staging) pairs.
@@ -545,7 +545,7 @@ pub const SOCKETCALL_I386: i64 = 102;
 
 /// Whether the filter traps i386 syscall `nr` into the stub rather than
 /// notifying the supervisor directly: it has memory to stage, or the stub
-/// handles it (`execve`, `execveat`, `rt_sigaction`, `rt_sigprocmask`).
+/// handles it (`execve`, `execveat`, `rt_sigaction`, `rt_sigprocmask`, `getsockname`).
 /// `socketcall` is trapped by its call number, apart from this list.
 ///
 /// # Arguments
@@ -554,7 +554,7 @@ pub const SOCKETCALL_I386: i64 = 102;
 /// # Returns
 /// `true` for a trapped syscall.
 pub fn trapped_i386(nr: i64) -> bool {
-    staging_i386(nr).is_some() || matches!(nr, 11 | 358 | 174 | 175)
+    staging_i386(nr).is_some() || matches!(nr, 11 | 358 | 174 | 175 | 367)
 }
 
 /// The memory an aarch64 syscall uses, as (argument index, staging) pairs.
@@ -614,7 +614,7 @@ pub fn staging_aarch64(nr: i64) -> Option<&'static [(usize, Stage)]> {
 
 /// Whether the filter traps aarch64 syscall `nr` into the stub rather than
 /// notifying the supervisor directly: it has memory to stage, or the stub
-/// handles it (`execve`, `execveat`, `rt_sigaction`, `rt_sigprocmask`).
+/// handles it (`execve`, `execveat`, `rt_sigaction`, `rt_sigprocmask`, `getsockname`).
 ///
 /// # Arguments
 /// * `nr` - aarch64 syscall number.
@@ -622,7 +622,7 @@ pub fn staging_aarch64(nr: i64) -> Option<&'static [(usize, Stage)]> {
 /// # Returns
 /// `true` for a trapped syscall.
 pub fn trapped_aarch64(nr: i64) -> bool {
-    staging_aarch64(nr).is_some() || matches!(nr, 221 | 281 | 134 | 135)
+    staging_aarch64(nr).is_some() || matches!(nr, 221 | 281 | 134 | 135 | 204)
 }
 
 /// The memory a 32-bit ARM (EABI) syscall uses, as (argument index,
@@ -709,7 +709,7 @@ pub fn staging_arm(nr: i64) -> Option<&'static [(usize, Stage)]> {
 /// # Returns
 /// `true` for a trapped syscall.
 pub fn trapped_arm(nr: i64) -> bool {
-    staging_arm(nr).is_some() || matches!(nr, 11 | 387 | 174 | 175)
+    staging_arm(nr).is_some() || matches!(nr, 11 | 387 | 174 | 175 | 286)
 }
 
 /// Whether the filter traps syscall `nr` of the host's 64-bit ABI.
