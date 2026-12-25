@@ -531,7 +531,16 @@ kernel wakes the receiver on the processor the calling thread is leaving, and
 the caller back there, warm without spinning.  With several threads calling this
 draws them all to one processor (`make -j8` on two took a third longer), so the
 leader sets it once one thread has made 64 calls in a row and clears it at the
-first call of another.  A `find` alone then takes 4 to 14% less.
+first call of another.  In that time the leader wakes no follower to take the
+token, which cost as much as a call: it is back before the next one.  One
+follower stays on watch and takes the token when the leader has served the same
+call for 5 to 10 ms, as on a slow filesystem or one the guest itself serves.  A
+`find` alone then takes a quarter to a third less time.  On crowded processors
+it would take more, and more calls would be ended by a signal before they are
+received: there two threads that take turns get twice the time of one.  The
+follower on watch reads how long the leader could run but did not
+(`schedstat`), and above a quarter of the time the leader hands over again, for
+0.1 s at first and up to 3 s where it is no better after that.
 
 ## Path translation
 

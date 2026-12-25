@@ -10,22 +10,36 @@
 //! From Linux 6.6 the kernel can wake the leader on the processor the calling
 //! thread is leaving, and the caller back on the leader's: warm without
 //! spinning.  That is asked for while one thread makes all the calls ([`Caller`]).
+//!
+//! In that time nobody is woken to take the token either, which would cost as much as the call: the
+//! leader is back before the next one.  Should a call keep it, on a slow filesystem or one that the
+//! guest itself serves, the follower on watch takes the token after [`WATCH`] or two.  It also sees
+//! where the processors are crowded: two threads that take turns get twice the time there, and the
+//! leader hands over again ([`Crowded`]).
 
 use crate::state::Ctx;
 use crate::sys::*;
 use crate::syscall::undelivered::Answer;
 use std::os::fd::{FromRawFd, OwnedFd};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 /// The listener pool; see [`start`].
 pub struct Pool {
     listener: i32,
     token: Mutex<Caller>,
-    park: Mutex<()>,
+    park: Mutex<Crowded>,
     cv: Condvar,
     parked: AtomicUsize,
+    /// Whether one thread makes all the calls, as the leader last saw it.
+    alone: AtomicBool,
+    /// Whether a parked follower is on watch over the leader.
+    watched: AtomicBool,
+    /// Calls the leader took without waking a follower.
+    kept: AtomicU64,
+    /// Thread id of the leader that took the last of them.
+    leader: AtomicI32,
     closed: AtomicBool,
     /// Current spin budget in microseconds, 0..=spin_us.
     budget: AtomicU64,
@@ -33,6 +47,40 @@ pub struct Pool {
 
 /// Longest a follower spins for the token before parking, in microseconds.
 const FOLLOWER_SPIN_US: u64 = 20;
+
+/// How often the follower on watch looks whether the leader still serves the same call.
+const WATCH: Duration = Duration::from_millis(5);
+
+/// For how long the leader is to hand over because it waited for a processor.
+struct Crowded {
+    until: Instant,
+    /// How long the last time was; doubled where it is no better after it.
+    pause: Duration,
+}
+
+/// The first and the longest such pause.
+const PAUSES: (Duration, Duration) = (Duration::from_millis(100), Duration::from_secs(3));
+
+impl Crowded {
+    /// Whether the leader, that could run but did not for `waited` of the last `elapsed`, is short of
+    /// a processor, which is then noted.  Woken on the caller's processor it waits for the caller to
+    /// leave it at each call, up to a tenth of the time.
+    fn found(&mut self, waited: Duration, elapsed: Duration) -> bool {
+        let crowded = waited * 4 > elapsed;
+        if crowded {
+            self.pause = (self.pause * 2).clamp(PAUSES.0, PAUSES.1);
+            self.until = Instant::now() + self.pause;
+        }
+        crowded
+    }
+}
+
+/// How long thread `tid` of this process could run but had no processor, since it started.
+fn waited_to_run(tid: i32) -> Option<Duration> {
+    let stat = std::fs::read_to_string(format!("/proc/self/task/{tid}/schedstat")).ok()?;
+    let ns = stat.split_ascii_whitespace().nth(1)?.parse().ok()?;
+    Some(Duration::from_nanos(ns))
+}
 
 /// Who makes the calls, which decides where the kernel wakes the leader (Linux 6.6).
 ///
@@ -45,6 +93,8 @@ struct Caller {
     tid: u32,
     /// Calls it made in a row.
     in_a_row: u32,
+    /// Whether these are enough to take it for the only one.
+    alone: bool,
     /// Whether the leader is woken on the caller's processor now.
     wakes_here: bool,
     /// Whether the kernel does not know how to.
@@ -62,16 +112,16 @@ impl Caller {
         } else {
             (self.tid, self.in_a_row) = (tid, 0);
         }
-        let alone = self.in_a_row >= ALONE;
-        if alone != self.wakes_here && !self.refused {
-            let flags = if alone {
+        self.alone = self.in_a_row >= ALONE;
+        if self.alone != self.wakes_here && !self.refused {
+            let flags = if self.alone {
                 SECCOMP_USER_NOTIF_FD_SYNC_WAKE_UP
             } else {
                 0
             };
             let rc = unsafe { libc::ioctl(listener, SECCOMP_IOCTL_NOTIF_SET_FLAGS as _, flags) };
             self.refused = rc != 0;
-            self.wakes_here = alone && !self.refused;
+            self.wakes_here = self.alone && !self.refused;
         }
     }
 }
@@ -135,6 +185,7 @@ fn wait_ready(listener: i32, budget: u64) -> bool {
 }
 
 fn thread_main(listener: i32, pool: Arc<Pool>, ctx: Arc<Ctx>, spin_us: u64) {
+    let tid = unsafe { libc::gettid() };
     loop {
         if pool.closed.load(Ordering::Acquire) {
             return;
@@ -151,15 +202,9 @@ fn thread_main(listener: i32, pool: Arc<Pool>, ctx: Arc<Ctx>, spin_us: u64) {
                 }
                 std::hint::spin_loop();
             }
-            // Park until the leader steps down.  Re-check the token under the
-            // park lock so a notify sent just before we parked is not lost.
-            let pg = pool.park.lock().unwrap();
-            if let Ok(g) = pool.token.try_lock() {
+            if let Some(g) = pool.park() {
                 break 'tok g;
             }
-            pool.parked.fetch_add(1, Ordering::AcqRel);
-            let _ = pool.cv.wait_timeout(pg, Duration::from_secs(1)).unwrap();
-            pool.parked.fetch_sub(1, Ordering::AcqRel);
             if pool.closed.load(Ordering::Acquire) {
                 return;
             }
@@ -174,8 +219,14 @@ fn thread_main(listener: i32, pool: Arc<Pool>, ctx: Arc<Ctx>, spin_us: u64) {
         if let Some(r) = &req {
             caller.called(listener, r.pid);
         }
+        let alone = caller.alone;
+        pool.alone.store(alone, Ordering::Relaxed);
+        if alone {
+            pool.kept.fetch_add(1, Ordering::Relaxed);
+            pool.leader.store(tid, Ordering::Relaxed);
+        }
         drop(caller);
-        if pool.parked.load(Ordering::Acquire) > 0 {
+        if pool.parked.load(Ordering::SeqCst) > 0 && !(alone && pool.watched.load(Ordering::SeqCst)) {
             let _pg = pool.park.lock().unwrap();
             pool.cv.notify_one();
         }
@@ -191,6 +242,81 @@ fn thread_main(listener: i32, pool: Arc<Pool>, ctx: Arc<Ctx>, spin_us: u64) {
 }
 
 impl Pool {
+    fn new(listener: i32, spin_us: u64) -> Pool {
+        Pool {
+            listener,
+            token: Mutex::new(Caller::default()),
+            park: Mutex::new(Crowded {
+                until: Instant::now(),
+                pause: Duration::ZERO,
+            }),
+            cv: Condvar::new(),
+            parked: AtomicUsize::new(0),
+            alone: AtomicBool::new(false),
+            watched: AtomicBool::new(false),
+            kept: AtomicU64::new(0),
+            leader: AtomicI32::new(0),
+            closed: AtomicBool::new(false),
+            budget: AtomicU64::new(spin_us),
+        }
+    }
+
+    /// Watches the leader until it serves one call for long, waits for the next for long, or is short
+    /// of a processor.
+    fn watch<'a>(&'a self, mut lock: MutexGuard<'a, Crowded>) -> MutexGuard<'a, Crowded> {
+        let since = Instant::now();
+        let mut before = None;
+        loop {
+            let (kept, looked) = (self.kept.load(Ordering::Relaxed), Instant::now());
+            let (l, wait) = self.cv.wait_timeout(lock, WATCH).unwrap();
+            lock = l;
+            if !wait.timed_out() || kept == self.kept.load(Ordering::Relaxed) {
+                return lock;
+            }
+            let leader = self.leader.load(Ordering::Relaxed);
+            let now = waited_to_run(leader).map(|waited| (leader, waited));
+            if let (Some((was, before)), Some((leader, waited))) = (before, now)
+                && was == leader
+                && lock.found(waited.saturating_sub(before), looked.elapsed())
+            {
+                return lock;
+            }
+            if since.elapsed() > PAUSES.1 {
+                lock.pause = Duration::ZERO;
+            }
+            before = now;
+        }
+    }
+
+    /// Waits for the leader to step down, or on watch to be kept by a call.
+    ///
+    /// The leader looks at `parked` and `watched` after it let go of the token, and this thread at
+    /// the token after it set them: one of the two sees the other, and the lock held until the wait
+    /// keeps a wake-up from coming before it.
+    ///
+    /// # Returns
+    /// The token, or `None` where it is to be tried for again.
+    fn park(&self) -> Option<MutexGuard<'_, Caller>> {
+        let mut lock = self.park.lock().unwrap();
+        self.parked.fetch_add(1, Ordering::SeqCst);
+        let mut token = self.token.try_lock().ok();
+        if token.is_none()
+            && self.alone.load(Ordering::Relaxed)
+            && Instant::now() >= lock.until
+            && !self.watched.swap(true, Ordering::SeqCst)
+        {
+            lock = self.watch(lock);
+            // Kept by one call, or waiting for the next: that one wakes a follower.
+            self.watched.store(false, Ordering::SeqCst);
+            token = self.token.try_lock().ok();
+        }
+        if token.is_none() {
+            drop(self.cv.wait_timeout(lock, Duration::from_secs(1)).unwrap());
+        }
+        self.parked.fetch_sub(1, Ordering::SeqCst);
+        token
+    }
+
     /// Blocks until the pool has shut down, i.e. no process uses the filter any more.
     ///
     /// The wait is on the listener's `POLLHUP`, which closes the pool too: a thread already
@@ -223,15 +349,7 @@ impl Pool {
 /// The pool, to wait for its shutdown.
 pub fn start(listener: i32, ctx: Arc<Ctx>) -> Arc<Pool> {
     let spin_us = ctx.config.spin_us;
-    let pool = Arc::new(Pool {
-        listener,
-        token: Mutex::new(Caller::default()),
-        park: Mutex::new(()),
-        cv: Condvar::new(),
-        parked: AtomicUsize::new(0),
-        closed: AtomicBool::new(false),
-        budget: AtomicU64::new(spin_us),
-    });
+    let pool = Arc::new(Pool::new(listener, spin_us));
     let threads = ctx.config.threads.max(1);
     for i in 0..threads {
         let (pool, ctx) = (pool.clone(), ctx.clone());
@@ -427,4 +545,59 @@ pub fn addfd(listener: i32, id: u64, fd: i32, cloexec: bool) -> Result<i32> {
 /// Call after reading tracee memory and before acting on it.
 pub fn still_valid(listener: i32, id: u64) -> bool {
     unsafe { libc::ioctl(listener, SECCOMP_IOCTL_NOTIF_ID_VALID as _, &id as *const _) == 0 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A follower leaves the token to a leader that waits for the next call, and takes it where one
+    /// call keeps the leader, long before it would look again by itself.
+    #[test]
+    fn a_follower_on_watch_takes_over_from_a_kept_leader() {
+        let pool = Arc::new(Pool::new(-1, 0));
+        pool.alone.store(true, Ordering::Relaxed);
+        let follower = |pool: Arc<Pool>| std::thread::spawn(move || pool.park().is_some());
+
+        let leader = pool.token.lock().unwrap();
+        let idle = follower(pool.clone());
+        while !idle.is_finished() {
+            pool.cv.notify_all();
+            std::thread::yield_now();
+        }
+        assert!(!idle.join().unwrap(), "took the token of a leader that waits");
+        drop(leader);
+
+        // On a busy machine the watch may be over before the leader is kept.
+        let took = (0..50).any(|_| {
+            let leader = pool.token.lock().unwrap();
+            let kept = follower(pool.clone());
+            while !pool.watched.load(Ordering::SeqCst) && !kept.is_finished() {
+                std::thread::yield_now();
+            }
+            drop(leader);
+            kept.join().unwrap()
+        });
+        assert!(took, "left a kept leader's token");
+        assert_eq!(pool.parked.load(Ordering::SeqCst), 0);
+    }
+
+    /// A leader short of a processor hands over for a while, longer each time.
+    #[test]
+    fn a_leader_that_waits_for_a_processor_hands_over() {
+        let ms = Duration::from_millis;
+        let mut crowded = Crowded {
+            until: Instant::now(),
+            pause: Duration::ZERO,
+        };
+        assert!(!crowded.found(ms(1), ms(5)));
+        assert!(crowded.found(ms(2), ms(5)));
+        assert_eq!(crowded.pause, PAUSES.0);
+        assert!(crowded.until > Instant::now());
+        for _ in 0..10 {
+            assert!(crowded.found(ms(4), ms(5)));
+        }
+        assert_eq!(crowded.pause, PAUSES.1);
+        assert!(waited_to_run(std::process::id() as i32).is_some());
+    }
 }
