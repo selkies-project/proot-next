@@ -25,9 +25,10 @@
 //! A memfd of [`MAIL_SIZE`] bytes mapped at a fixed address in every guest
 //! process, a different one in 64-bit and 32-bit processes, and anywhere in
 //! the supervisor.  The first page holds one `u32` owner per slot, the
-//! thread id of the stub that claimed it or 0, and from [`TAKEN`] one more
-//! per slot, set once the supervisor has a call that may wait for a peer;
-//! the slots follow, [`SLOT_SIZE`] bytes each.  A stub copies the
+//! thread id of the stub that claimed it or 0, from [`FRAMES`] one word per
+//! slot, which tells the owner whether it still uses it, and from [`TAKEN`] one
+//! more `u32` per slot, set once the supervisor has a call that may wait for a
+//! peer; the slots follow, [`SLOT_SIZE`] bytes each.  A stub copies the
 //! memory a syscall reads into its slot, points the arguments there, makes
 //! the call from the notify gate, and copies what the call wrote back to the
 //! caller's buffers.  Path strings get [`PATH_AREA`] bytes each so the supervisor can replace one
@@ -110,10 +111,18 @@ pub const GATE_CODE: &[u8] = &[0x00, 0x00, 0x00, 0xef, 0x1e, 0xff, 0x2f, 0xe1];
 /// guest process; a stub that finds none free waits for one.
 pub const SLOTS: usize = 128;
 
+/// Offset in the mailbox of the eight bytes per slot that hold the complement
+/// of the address of the signal frame the slot was claimed in, or 0.
+pub const FRAMES: usize = PAGE / 4;
+
 /// Offset in the mailbox of the `u32` per slot that tells an `EINTR` of the
 /// call itself, which waits for a peer, from one of a
 /// signal that came before the supervisor had received the notification.
 pub const TAKEN: usize = PAGE / 2;
+
+/// Errno, none of the kernel's, that answers a call made from a slot that is
+/// not the caller's: it is to be staged again in another.
+pub const NOT_YOURS: i32 = 4000;
 
 /// Size of one slot.
 pub const SLOT_SIZE: usize = 128 * 1024;
@@ -215,7 +224,7 @@ const _: () = {
     assert!(GATE64 + PAGE as u64 <= MAIL64 && GATE32 + PAGE as u64 <= MAIL32);
     assert!(MAIL64 + (MAIL_SIZE as u64) < if ARM { 1 << 39 } else { 1 << 47 });
     assert!(MAIL32 + (MAIL_SIZE as u64) < 0xf000_0000);
-    assert!(SLOTS * 4 <= TAKEN && TAKEN + SLOTS * 4 <= PAGE);
+    assert!(SLOTS * 4 <= FRAMES && FRAMES + SLOTS * 8 <= TAKEN && TAKEN + SLOTS * 4 <= PAGE);
     assert!(2 * PATH_AREA + XATTR_MAX <= SLOT_SIZE);
 };
 

@@ -4648,3 +4648,65 @@ fn write_program(path: &Path, bytes: &[u8]) {
     std::fs::write(path, bytes).unwrap();
     std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
 }
+
+/// Runs cases of `tests/probes/interrupted.c` natively, where every one is to be right, in the
+/// guest-stub mode and under ptrace.
+fn interrupted(cases: &[&str]) {
+    let tmp = tmpdir("interrupted");
+    let bin = compile_probe("interrupted", tmp.path());
+    let want = stdout(&Command::new(&bin).args(cases).output().unwrap());
+    let all: Vec<String> = cases.iter().map(|c| format!("{c}: ok")).collect();
+    assert_eq!(want, all.join("\n"), "natively");
+    let mut modes = vec![("PROOT_GUEST_STUB", "force")];
+    if !no_ptrace_suite() {
+        modes.push(("PROOT_NO_PTRACE", "0"));
+    }
+    for (key, value) in modes {
+        let o = Command::new(proot())
+            .env(key, value)
+            .args(["-r", "/", bin.to_str().unwrap()])
+            .args(cases)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(stdout(&o), want, "{key}: {}", String::from_utf8_lossy(&o.stderr));
+    }
+}
+
+/// A signal handler that interrupted a call may leave it by a jump, or fork, and the call then
+/// goes on in the child too.  In the guest-stub mode 128 such jumps held every slot of the
+/// mailbox, and all guests hung; and the child went on in its parent's slot.
+#[test]
+fn a_call_a_signal_interrupts_leaves_no_trace() {
+    interrupted(&[
+        "jump",
+        "jump out of an open",
+        "fork",
+        "fork, restarting",
+        "fork on a stack of its own",
+    ]);
+}
+
+/// A call that a signal handler interrupted by switching to another thread of the program's own
+/// is that thread's when it goes on, in every mode (`tests/probes/preempted.c`).
+#[test]
+fn a_call_interrupted_by_a_switch_of_stacks_goes_on_as_its_own() {
+    let tmp = tmpdir("preempted");
+    let bin = compile_probe("preempted", tmp.path());
+    let dir = |name: &str| {
+        let d = tmp.path().join(name);
+        std::fs::create_dir(&d).unwrap();
+        d
+    };
+    let native = Command::new(&bin).arg(dir("native")).output().unwrap();
+    assert_eq!(stdout(&native), "ok", "natively");
+    for (key, value) in [("PROOT_GUEST_STUB", "force"), ("PROOT_NO_PTRACE", "1")] {
+        let o = Command::new(proot())
+            .env(key, value)
+            .args(["-r", "/", bin.to_str().unwrap(), dir(key).to_str().unwrap()])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(stdout(&o), "ok", "{key}: {}", String::from_utf8_lossy(&o.stderr));
+    }
+}

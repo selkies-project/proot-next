@@ -318,14 +318,26 @@ build under Proton Experimental) while the gates were at `0x6e70_0000_0000`.
 ### Mailbox
 
 A 16 MiB memfd, mapped `MAP_SHARED` at a fixed address in every guest and
-anywhere in the supervisor.  Its first page holds one owner per slot and one
-flag, set when the supervisor has received a call that may wait for a peer; then
-come 128 slots of 128 KiB.  A thread claims a slot by writing its thread id
+anywhere in the supervisor.  Its first page holds, for each slot, its owner,
+the signal frame it was claimed in, and a flag, set when the supervisor has
+received a call that may wait for a peer; then come 128 slots of 128 KiB.
+A thread claims a slot by writing its thread id
 into the owner with a compare-and-swap and frees it by writing 0; a thread
 that finds every slot taken takes back those whose owner no longer exists
 (`kill(tid, 0)` answers `ESRCH`) and otherwise yields until one frees.
 Each invocation of the handler claims its own slot, so a signal handler
-that interrupts it can make trapped syscalls of its own.
+that interrupts it can make trapped syscalls of its own.  One that jumps
+(`siglongjmp`) instead of returning leaves the slot claimed.  The thread takes
+it over at a call whose signal frame lies where that of the claim was, which
+is recorded beside the owner: only then has it ended for certain, as handlers
+that switch between stacks (`swapcontext`) go on with interrupted calls later.
+A thread that holds more than three gives up the first when all are taken, and
+that call, should it still go on, is staged again.  One that forks has the
+child go on with the interrupted call as well, in a slot that is the
+parent's; the child counts the fork in its own memory, sees that the count
+is not that of its claim, and stages the call again in a slot of its own.
+Where the kernel restarts the call itself, for a handler with `SA_RESTART`,
+the supervisor sees that the slot is not the caller's and tells the stub.
 
 `tracee::mem` serves guest addresses inside the mailbox from the
 supervisor's mapping and answers `EFAULT` for every other address, so the
@@ -460,8 +472,12 @@ mailbox descriptor it inherited.
 - A `SIGSYS` sent to a program that blocks it is not held back.
 - A vfork child that changes the `SIGSYS` action changes it for its parent
   too, since the recorded action lives in shared memory.
-- A program that longjmps out of a signal handler that interrupted the
-  stub leaves a slot claimed until the thread exits.
+- 128 calls that wait in the kernel with a path, such as opens of FIFOs
+  without another end, hold every slot, and the calls of all guests wait for
+  one of them.
+- The main thread's trapped calls run on one alternate stack, so a program
+  whose signal handlers switch between stacks (`swapcontext`) on that thread
+  crashes, unless it has turned the alternate stack off.  Other threads do not.
 
 ### Status
 

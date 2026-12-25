@@ -18,7 +18,30 @@
 #[allow(dead_code)]
 pub mod layout;
 
+use crate::abi::Abi;
 use crate::sys::errno;
+
+/// The arguments of a call that the stub replaces with addresses in its slot of the mailbox,
+/// unless they are NULL.  Any other may hold anything, an address of the mailbox included.
+///
+/// # Arguments
+/// * `abi` - The caller's ABI.
+/// * `nr` - Syscall number of that ABI.
+///
+/// # Returns
+/// Their indices.
+pub fn staged_args(abi: Abi, nr: i64) -> impl Iterator<Item = usize> {
+    let (staged, own) = match abi {
+        Abi::X86_64 => (layout::staging_x86_64(nr), [(59, 0), (322, 1), (51, 1)]),
+        Abi::I386 => (layout::staging_i386(nr), [(11, 0), (358, 1), (367, 1)]),
+        Abi::Aarch64 => (layout::staging_aarch64(nr), [(221, 0), (281, 1), (204, 1)]),
+        Abi::Arm => (layout::staging_arm(nr), [(11, 0), (387, 1), (286, 1)]),
+    };
+    let socketcall = abi.socketcall_nr().map(|nr| (nr, 1));
+    let own = own.into_iter().chain(socketcall).filter(move |&(n, _)| n == nr);
+    let staged = staged.unwrap_or_default().iter().map(|&(i, _)| i);
+    staged.chain(own.map(|(_, i)| i))
+}
 
 /// The mailbox memfd.  The supervisor's mapping lives as long as the process.
 #[derive(Debug)]
@@ -277,6 +300,30 @@ mod tests {
         }
         for nr in [nr::GETUID, nr::FCHOWN, nr::SETUID] {
             assert!(!trapped_x86_64(nr), "{nr}");
+        }
+    }
+
+    /// `fork` and `umask` have no memory in a slot, whatever their unused registers hold; `openat`
+    /// has it at its path, and an exec at its path too.
+    #[test]
+    fn a_call_is_from_a_slot_by_the_arguments_the_stub_stages() {
+        use crate::abi::Abi;
+        let args = |abi, nr| super::staged_args(abi, nr).collect::<Vec<_>>();
+        for (abi, fork, umask, openat, execve) in [
+            (Abi::X86_64, 57, 95, 257, 59),
+            (Abi::I386, 2, 60, 295, 11),
+            (Abi::Aarch64, 220, 166, 56, 221),
+            (Abi::Arm, 2, 60, 322, 11),
+        ] {
+            assert!(
+                args(abi, fork).is_empty() && args(abi, umask).is_empty(),
+                "{abi:?}"
+            );
+            assert_eq!(
+                (args(abi, openat), args(abi, execve)),
+                (vec![1], vec![0]),
+                "{abi:?}"
+            );
         }
     }
 

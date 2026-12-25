@@ -34,7 +34,7 @@
 //! since the thread pointer belongs to the program.
 
 use crate::layout::{self, Len, Produced, Stage};
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 /// `si_code` of a `SIGSYS` raised by a seccomp filter.
 const SYS_SECCOMP: i32 = 1;
@@ -83,6 +83,17 @@ mod arch {
         "mov eax, 15",
         "syscall",
     );
+
+    /// The interrupted stack pointer.
+    ///
+    /// # Arguments
+    /// * `g` - The saved registers.
+    ///
+    /// # Safety
+    /// `g` must be valid.
+    pub unsafe fn stack(g: *const usize) -> usize {
+        unsafe { g.add(15).read() }
+    }
 
     /// Makes a syscall from the gate at `at`.
     ///
@@ -198,6 +209,17 @@ mod arch {
     pub unsafe fn gate(at: usize, nr: isize, a: [usize; 6]) -> isize {
         unsafe { proot_stub_gate(at, nr, a.as_ptr()) }
     }
+
+    /// The interrupted stack pointer.
+    ///
+    /// # Arguments
+    /// * `g` - The saved registers.
+    ///
+    /// # Safety
+    /// `g` must be valid.
+    pub unsafe fn stack(g: *const usize) -> usize {
+        unsafe { g.add(7).read() }
+    }
 }
 
 /// What differs between the aarch64 stub and the others.
@@ -259,6 +281,17 @@ mod arch {
             );
         }
         ret
+    }
+
+    /// The interrupted stack pointer.
+    ///
+    /// # Arguments
+    /// * `g` - The saved registers.
+    ///
+    /// # Safety
+    /// `g` must be valid.
+    pub unsafe fn stack(g: *const usize) -> usize {
+        unsafe { g.add(31).read() }
     }
 
     /// Makes code just written at `start` visible to instruction fetch:
@@ -362,6 +395,17 @@ mod arch {
         unsafe { proot_stub_gate(at, nr, a.as_ptr()) }
     }
 
+    /// The interrupted stack pointer.
+    ///
+    /// # Arguments
+    /// * `g` - The saved registers.
+    ///
+    /// # Safety
+    /// `g` must be valid.
+    pub unsafe fn stack(g: *const usize) -> usize {
+        unsafe { g.add(13).read() }
+    }
+
     /// Makes code just written at `start` visible to instruction fetch,
     /// through the kernel's `cacheflush`.
     ///
@@ -431,6 +475,10 @@ impl KernelAction {
         self.mask = [m as u32, (m >> 32) as u32];
     }
 }
+
+/// Counts, in a process's own memory, the forks that led to it: a trapped call that a signal
+/// handler interrupted to fork goes on in the child too, where its slot is the parent's.
+static FORKS: AtomicU32 = AtomicU32::new(0);
 
 /// The program's own `SIGSYS` action.
 static mut CHAINED: KernelAction = KernelAction::DEFAULT;
@@ -620,6 +668,17 @@ fn owners() -> &'static [AtomicU32; layout::SLOTS] {
     unsafe { &*(layout::MAIL_ADDR as *const [AtomicU32; layout::SLOTS]) }
 }
 
+/// Per slot, the complement of the address of the signal frame it was claimed in, or 0.
+///
+/// # Returns
+/// The words, in the mailbox's first page.
+fn frames() -> &'static [[AtomicUsize; 8 / core::mem::size_of::<usize>()]; layout::SLOTS] {
+    unsafe {
+        &*((layout::MAIL_ADDR + layout::FRAMES)
+            as *const [[AtomicUsize; 8 / core::mem::size_of::<usize>()]; layout::SLOTS])
+    }
+}
+
 /// Makes a syscall that needs no memory and that the filter sends to the
 /// supervisor, again where a signal came before the supervisor had received
 /// the notification: `fork` and `umask` never give `EINTR`.
@@ -636,76 +695,194 @@ fn ask(nr: isize, a: [usize; 6]) -> isize {
     loop {
         let ret = notify(nr, a);
         if ret != err(libc::EINTR) {
+            #[cfg(target_arch = "aarch64")]
+            let forks = nr == libc::SYS_clone as isize;
+            #[cfg(not(target_arch = "aarch64"))]
+            let forks = nr == libc::SYS_clone as isize || nr == libc::SYS_fork as isize;
+            if ret == 0 && forks {
+                FORKS.fetch_add(1, Ordering::Relaxed);
+            }
             return ret;
         }
     }
 }
 
-/// Makes a syscall whose memory is in `slot` and that the filter sends to the
-/// supervisor.
-///
-/// A signal handled before the supervisor has received the notification ends
-/// the call with `EINTR` where the handler has no `SA_RESTART`, an answer
-/// `stat` or `mkdir` never gives: nothing has been done then, and the call is
-/// made again.  One the supervisor has and that may wait for a peer has
-/// its flag at [`layout::TAKEN`] set, and `EINTR` is its answer.
-///
-/// # Arguments
-/// * `slot` - The slot from [`claim`].
-/// * `nr` - Syscall number.
-/// * `a` - Its six arguments.
-///
-/// # Returns
-/// The raw result, a negative errno on failure.
-fn notify_from(slot: usize, nr: isize, a: [usize; 6]) -> isize {
-    let taken =
-        unsafe { &(*((layout::MAIL_ADDR + layout::TAKEN) as *const [AtomicU32; layout::SLOTS]))[slot] };
-    loop {
-        taken.store(0, Ordering::Relaxed);
-        let ret = notify(nr, a);
-        if ret != err(libc::EINTR) || taken.load(Ordering::Acquire) != 0 {
-            return ret;
+/// The signal frame a handler runs in.
+#[derive(Clone, Copy)]
+struct Frame {
+    /// Address of its `ucontext`, which tells it from the frames of other handlers.
+    base: usize,
+    /// Where it ends: all from the handler's own stack pointer up to here is the handler's.
+    end: usize,
+}
+
+impl Frame {
+    /// The frame of the calling handler.
+    ///
+    /// # Arguments
+    /// * `uc` - Its `ucontext`.
+    ///
+    /// # Safety
+    /// `uc` must be the one the kernel passed the handler.
+    unsafe fn of(uc: *mut u8) -> Frame {
+        const WORD: usize = core::mem::size_of::<usize>();
+        // The alternate stack as it was when the signal came: its address, flags and size.
+        let stack = unsafe { uc.add(2 * WORD) } as *const usize;
+        let (low, size) = unsafe { (stack.read(), stack.add(2).read()) };
+        let sp = unsafe { arch::stack(uc.add(arch::UC_GREGS) as *const usize) };
+        let end = if size != 0 && !(low..=low + size).contains(&sp) {
+            low + size
+        } else {
+            sp
+        };
+        Frame {
+            base: uc as usize,
+            end,
         }
     }
 }
 
-/// Claims a free slot for the calling thread, waiting for one if none is.
-///
-/// A slot whose owner thread no longer exists is taken back.
-///
-/// # Returns
-/// The slot number.
-fn claim() -> usize {
-    let tid = sys(libc::SYS_gettid as isize, [0; 6]) as u32;
-    let owners = owners();
-    let start = tid as usize % layout::SLOTS;
-    loop {
-        for k in 0..layout::SLOTS {
-            let i = (start + k) % layout::SLOTS;
-            if owners[i].load(Ordering::Relaxed) == 0
-                && owners[i]
-                    .compare_exchange(0, tid, Ordering::Acquire, Ordering::Relaxed)
-                    .is_ok()
+/// How many slots a thread may hold when every slot is taken, for calls that signal handlers
+/// interrupted, before it loses the first of them.
+const HELD: usize = 3;
+
+/// How often a thread looks for a free slot before it takes one of its own.
+const PATIENCE: usize = 1000;
+
+/// A slot of the mailbox, the calling thread's until it is released.
+#[derive(Clone, Copy)]
+struct Slot {
+    /// Its number.
+    index: usize,
+    /// [`Frame::base`] of the handler that claimed it.
+    frame: usize,
+    /// [`FORKS`] when it was claimed.
+    forks: u32,
+}
+
+impl Slot {
+    /// Claims a free slot for the calling thread, waiting for one if none is.
+    ///
+    /// A handler that a jump out of a signal handler left for good has not released its slot.
+    /// The slot is taken over once the calling handler's frame lies where that one's was.
+    /// Nothing less tells: a thread whose signal handlers switch between stacks goes on later
+    /// with calls of which the frames may be anywhere.  With every slot taken, one whose owner
+    /// thread no longer exists is taken back, and a thread that holds more than [`HELD`] gives
+    /// up the first.
+    ///
+    /// # Arguments
+    /// * `frame` - The calling handler's.
+    ///
+    /// # Returns
+    /// The slot.
+    fn claim(frame: Frame) -> Slot {
+        let tid = sys(libc::SYS_gettid as isize, [0; 6]) as u32;
+        let owners = owners();
+        let start = tid as usize % layout::SLOTS;
+        let within = (&tid as *const u32 as usize)..frame.end;
+        let slot = |index| Slot {
+            index,
+            frame: frame.base,
+            forks: FORKS.load(Ordering::Relaxed),
+        };
+        let take = |i: usize, left: usize| {
+            frames()[i][0]
+                .compare_exchange(left, !frame.base, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        };
+        let mut looks = 0;
+        loop {
+            let mut held = 0;
+            let mut first = None;
+            for k in 0..layout::SLOTS {
+                let i = (start + k) % layout::SLOTS;
+                let owner = owners[i].load(Ordering::Relaxed);
+                if owner == 0
+                    && owners[i]
+                        .compare_exchange(0, tid, Ordering::Acquire, Ordering::Relaxed)
+                        .is_ok()
+                {
+                    frames()[i][0].store(!frame.base, Ordering::Relaxed);
+                    return slot(i);
+                }
+                if owner == tid {
+                    let left = frames()[i][0].load(Ordering::Relaxed);
+                    if within.contains(&!left) && take(i, left) {
+                        return slot(i);
+                    }
+                    held += 1;
+                    first = first.or(Some((i, left)));
+                }
+            }
+            looks += 1;
+            if let Some((i, left)) = first
+                && held > HELD
+                && looks > PATIENCE
+                && take(i, left)
             {
-                return i;
+                return slot(i);
             }
-        }
-        for owner in owners.iter() {
-            let o = owner.load(Ordering::Relaxed);
-            if o != 0 && sys(libc::SYS_kill as isize, [o as usize, 0, 0, 0, 0, 0]) == err(libc::ESRCH) {
-                let _ = owner.compare_exchange(o, 0, Ordering::Relaxed, Ordering::Relaxed);
+            for (owner, from) in owners.iter().zip(frames()) {
+                let o = owner.load(Ordering::Relaxed);
+                if o != 0 && sys(libc::SYS_kill as isize, [o as usize, 0, 0, 0, 0, 0]) == err(libc::ESRCH) {
+                    from[0].store(0, Ordering::Relaxed);
+                    let _ = owner.compare_exchange(o, 0, Ordering::Relaxed, Ordering::Relaxed);
+                }
             }
+            sys(libc::SYS_sched_yield as isize, [0; 6]);
         }
-        sys(libc::SYS_sched_yield as isize, [0; 6]);
     }
-}
 
-/// Gives a slot back.
-///
-/// # Arguments
-/// * `slot` - A slot from [`claim`].
-fn release(slot: usize) {
-    owners()[slot].store(0, Ordering::Release);
+    /// Whether the slot is still that of the handler that claimed it: not in the child of a
+    /// `fork` made by a signal handler since, nor when it was taken over.
+    ///
+    /// # Returns
+    /// `false` where the call has to be staged again, in another slot.
+    fn is_ours(self) -> bool {
+        self.forks == FORKS.load(Ordering::Relaxed)
+            && frames()[self.index][0].load(Ordering::Relaxed) == !self.frame
+    }
+
+    /// Gives the slot back.
+    fn release(self) {
+        if self.is_ours() {
+            frames()[self.index][0].store(0, Ordering::Relaxed);
+            owners()[self.index].store(0, Ordering::Release);
+        }
+    }
+
+    /// Makes a syscall whose memory is in the slot and that the filter sends to
+    /// the supervisor.
+    ///
+    /// A signal handled before the supervisor has received the notification ends
+    /// the call with `EINTR` where the handler has no `SA_RESTART`, an answer
+    /// `stat` or `mkdir` never gives: nothing has been done then, and the call is
+    /// made again.  One the supervisor has and that may wait for a peer has
+    /// its flag at [`layout::TAKEN`] set, and `EINTR` is its answer.
+    ///
+    /// # Arguments
+    /// * `nr` - Syscall number.
+    /// * `a` - Its six arguments.
+    ///
+    /// # Returns
+    /// The raw result, a negative errno on failure, or `None` where the slot is
+    /// not this process's and the call was not made.
+    fn notify(self, nr: isize, a: [usize; 6]) -> Option<isize> {
+        let taken = unsafe {
+            &(*((layout::MAIL_ADDR + layout::TAKEN) as *const [AtomicU32; layout::SLOTS]))[self.index]
+        };
+        while self.is_ours() {
+            taken.store(0, Ordering::Relaxed);
+            let ret = notify(nr, a);
+            if ret == err(layout::NOT_YOURS) {
+                break;
+            }
+            if ret != err(libc::EINTR) || taken.load(Ordering::Acquire) != 0 {
+                return Some(ret);
+            }
+        }
+        None
+    }
 }
 
 /// Hands out the space of one slot.
@@ -720,12 +897,12 @@ impl Bump {
     /// The whole of a slot.
     ///
     /// # Arguments
-    /// * `slot` - A slot from [`claim`].
+    /// * `slot` - The slot.
     ///
     /// # Returns
     /// The slot's space, all of it free.
-    fn new(slot: usize) -> Bump {
-        let cur = layout::slot_addr(slot);
+    fn new(slot: Slot) -> Bump {
+        let cur = layout::slot_addr(slot.index);
         Bump {
             cur,
             end: cur + layout::SLOT_SIZE,
@@ -989,15 +1166,16 @@ unsafe extern "C" fn handler(sig: i32, si: *mut u8, uc: *mut u8) {
         for (i, r) in arch::ARG_REGS.iter().enumerate() {
             a[i] = g.add(*r).read();
         }
+        let frame = Frame::of(uc);
         let ret = match nr {
             n if n == libc::SYS_rt_sigprocmask as isize => sigprocmask(uc.add(arch::UC_SIGMASK), a),
             n if n == libc::SYS_rt_sigaction as isize => sigaction(a),
-            n if n == libc::SYS_execve as isize || n == libc::SYS_execveat as isize => exec(nr, a),
-            n if n == libc::SYS_getsockname as isize => getsockname(a),
+            n if n == libc::SYS_execve as isize || n == libc::SYS_execveat as isize => exec(frame, nr, a),
+            n if n == libc::SYS_getsockname as isize => getsockname(frame, a),
             #[cfg(target_arch = "x86")]
-            n if n as i64 == layout::SOCKETCALL_I386 => socketcall(a),
+            n if n as i64 == layout::SOCKETCALL_I386 => socketcall(frame, a),
             _ => match layout::staging(nr as i64) {
-                Some(spec) => forward(nr, a, spec),
+                Some(spec) => forward(frame, nr, a, spec),
                 None => ask(nr, a),
             },
         };
@@ -1009,14 +1187,16 @@ unsafe extern "C" fn handler(sig: i32, si: *mut u8, uc: *mut u8) {
 /// output back.
 ///
 /// # Arguments
+/// * `frame` - The handler's.
 /// * `nr` - Syscall number.
-/// * `a` - Its arguments as the caller passed them.
+/// * `args` - Its arguments as the caller passed them.
 /// * `spec` - Its memory, from [`layout::staging`].
 ///
 /// # Returns
 /// The syscall's result.
-unsafe fn forward(nr: isize, mut a: [usize; 6], spec: &[(usize, Stage)]) -> isize {
-    let slot = claim();
+unsafe fn forward(frame: Frame, nr: isize, args: [usize; 6], spec: &[(usize, Stage)]) -> isize {
+    let mut a = args;
+    let slot = Slot::claim(frame);
     let mut room = Bump::new(slot);
     let mut from = Reader::new();
     let mut outs = [(0usize, 0usize, 0usize, Produced::Whole); 3];
@@ -1087,7 +1267,10 @@ unsafe fn forward(nr: isize, mut a: [usize; 6], spec: &[(usize, Stage)]) -> isiz
         }
     }
     if ret == 0 {
-        ret = notify_from(slot, nr, a);
+        ret = match slot.notify(nr, a) {
+            Some(ret) => ret,
+            None => return unsafe { forward(frame, nr, args, spec) },
+        };
         if ret >= 0 {
             for &(to, from, n, produced) in &outs[..nouts] {
                 let done = match produced {
@@ -1102,20 +1285,22 @@ unsafe fn forward(nr: isize, mut a: [usize; 6], spec: &[(usize, Stage)]) -> isiz
             }
         }
     }
-    release(slot);
+    slot.release();
     ret
 }
 
 /// `getsockname`: the address has the length at argument 2, which the call sets.
 ///
 /// # Arguments
-/// * `a` - Its arguments as the caller passed them.
+/// * `frame` - The handler's.
+/// * `args` - Its arguments as the caller passed them.
 ///
 /// # Returns
 /// The call's result.
-unsafe fn getsockname(mut a: [usize; 6]) -> isize {
+unsafe fn getsockname(frame: Frame, args: [usize; 6]) -> isize {
+    let mut a = args;
     let (address, length) = (a[1], a[2]);
-    let slot = claim();
+    let slot = Slot::claim(frame);
     let mut room = Bump::new(slot);
     let mut ret = err(libc::EFAULT);
     if let (Some(len), Some(name)) = (room.take(4), room.take(layout::SOCKADDR_MAX))
@@ -1123,7 +1308,10 @@ unsafe fn getsockname(mut a: [usize; 6]) -> isize {
     {
         let space = unsafe { (len as *const u32).read() } as usize;
         (a[1], a[2]) = (name, len);
-        ret = notify_from(slot, libc::SYS_getsockname as isize, a);
+        ret = match slot.notify(libc::SYS_getsockname as isize, a) {
+            Some(ret) => ret,
+            None => return unsafe { getsockname(frame, args) },
+        };
         if ret == 0 {
             // The whole length is told, however much of the address there was space for.
             let whole = unsafe { (len as *const u32).read() } as usize;
@@ -1133,7 +1321,7 @@ unsafe fn getsockname(mut a: [usize; 6]) -> isize {
             }
         }
     }
-    release(slot);
+    slot.release();
     ret
 }
 
@@ -1141,12 +1329,13 @@ unsafe fn getsockname(mut a: [usize; 6]) -> isize {
 /// the address it points to staged; other calls are not trapped.
 ///
 /// # Arguments
+/// * `frame` - The handler's.
 /// * `a` - The call number and the address of its argument array.
 ///
 /// # Returns
 /// The call's result.
 #[cfg(target_arch = "x86")]
-unsafe fn socketcall(a: [usize; 6]) -> isize {
+unsafe fn socketcall(frame: Frame, a: [usize; 6]) -> isize {
     const BIND: usize = 2;
     const CONNECT: usize = 3;
     let (call, args) = (a[0], a[1]);
@@ -1162,13 +1351,13 @@ unsafe fn socketcall(a: [usize; 6]) -> isize {
     if len > layout::SOCKADDR_MAX {
         return err(libc::EINVAL);
     }
-    let slot = claim();
+    let slot = Slot::claim(frame);
     let mut room = Bump::new(slot);
     let staged = match (addr, room.take(len)) {
         (0, _) | (_, None) => addr,
         (_, Some(dst)) => {
             if unsafe { from.copy(addr, dst, len) }.is_err() {
-                release(slot);
+                slot.release();
                 return err(libc::EFAULT);
             }
             dst
@@ -1182,11 +1371,14 @@ unsafe fn socketcall(a: [usize; 6]) -> isize {
                 w.add(1).write(staged);
                 w.add(2).write(len);
             }
-            notify_from(slot, layout::SOCKETCALL_I386 as isize, [call, arr, 0, 0, 0, 0])
+            match slot.notify(layout::SOCKETCALL_I386 as isize, [call, arr, 0, 0, 0, 0]) {
+                Some(ret) => ret,
+                None => return unsafe { socketcall(frame, a) },
+            }
         }
         None => err(libc::EINVAL),
     };
-    release(slot);
+    slot.release();
     ret
 }
 
@@ -1237,18 +1429,19 @@ unsafe fn stage_vector(
 /// since the shim receives the vectors from the kernel.
 ///
 /// # Arguments
+/// * `frame` - The handler's.
 /// * `nr` - The `execve` or `execveat` number.
 /// * `a` - The caller's arguments.
 ///
 /// # Returns
 /// The error of a refused or failed exec; a successful one does not return.
-unsafe fn exec(nr: isize, a: [usize; 6]) -> isize {
+unsafe fn exec(frame: Frame, nr: isize, a: [usize; 6]) -> isize {
     let (path, argv, envp) = if nr == libc::SYS_execveat as isize {
         (1, 2, 3)
     } else {
         (0, 1, 2)
     };
-    let slot = claim();
+    let slot = Slot::claim(frame);
     let mut room = Bump::new(slot);
     let mut from = Reader::new();
     let mut b = a;
@@ -1256,7 +1449,7 @@ unsafe fn exec(nr: isize, a: [usize; 6]) -> isize {
     if a[path] != 0 {
         let dst = room.take(layout::PATH_AREA).unwrap_or(0);
         if let Err(e) = unsafe { from.copy_str(a[path], dst, layout::PATH_AREA) } {
-            release(slot);
+            slot.release();
             return err(if e == Unstaged::Full {
                 libc::ENAMETOOLONG
             } else {
@@ -1281,7 +1474,7 @@ unsafe fn exec(nr: isize, a: [usize; 6]) -> isize {
     let (v, e) = match staged {
         Ok(staged) => staged,
         Err(e) => {
-            release(slot);
+            slot.release();
             return err(if e == Unstaged::Full {
                 libc::E2BIG
             } else {
@@ -1291,8 +1484,10 @@ unsafe fn exec(nr: isize, a: [usize; 6]) -> isize {
     };
     b[argv] = v;
     b[envp] = e;
-    let mail = notify_from(slot, nr, b);
-    release(slot);
+    let Some(mail) = slot.notify(nr, b) else {
+        return unsafe { exec(frame, nr, a) };
+    };
+    slot.release();
     let checked = nr == libc::SYS_execveat as isize && a[4] & layout::AT_EXECVE_CHECK != 0;
     if mail < 0 || checked {
         return mail;

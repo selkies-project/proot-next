@@ -11,7 +11,8 @@
 //! `guest_stub`), whose guest addresses are then served from the
 //! supervisor's own mapping of it, and every other address is `EFAULT`.
 
-use crate::guest_stub::layout;
+use crate::abi::Abi;
+use crate::guest_stub::{layout, staged_args};
 use crate::sys::{PATH_MAX, Result, errno};
 
 /// The kernel's limit on one argument or environment string of an exec
@@ -73,26 +74,53 @@ fn in_window(addr: u64, len: usize) -> Option<Result<(*mut u8, usize)>> {
     Some(Ok(((local + off) as *mut u8, len.min(size - off))))
 }
 
+/// The slot of the mailbox a call's memory is in.
+///
+/// # Returns
+/// Where the mailbox is mapped here, and the slot's number.
+fn slot(abi: Abi, nr: i64, args: &[u64; 6]) -> Option<(usize, usize)> {
+    let windows = WINDOWS.get()?;
+    staged_args(abi, nr).find_map(|i| {
+        let &(guest, _, local) = windows
+            .iter()
+            .find(|&&(g, size, _)| (g + layout::PAGE as u64..g + size as u64).contains(&args[i]))?;
+        let off = (args[i] - guest) as usize - layout::PAGE;
+        Some((local, off / layout::SLOT_SIZE))
+    })
+}
+
 impl Mem {
     /// Tells the stub that made a call with arguments `args` from its slot of the mailbox that the
     /// supervisor has it: an `EINTR` is its answer from here, where otherwise the stub makes it
     /// again (see `layout::TAKEN`).  Nothing outside the guest-stub mode.
     ///
     /// # Arguments
+    /// * `abi` - The caller's ABI.
+    /// * `nr` - Syscall number of that ABI.
     /// * `args` - The call's arguments.
-    pub fn taken(&self, args: &[u64; 6]) {
-        let Some(windows) = WINDOWS.get() else { return };
-        let slot = args.iter().find_map(|&a| {
-            let &(guest, _, local) = windows
-                .iter()
-                .find(|&&(g, size, _)| a >= g + layout::PAGE as u64 && a < g + size as u64)?;
-            Some((local, (a - guest) as usize - layout::PAGE))
-        });
-        if let Some((local, off)) = slot {
-            let i = off / layout::SLOT_SIZE;
+    pub fn taken(&self, abi: Abi, nr: i64, args: &[u64; 6]) {
+        if let Some((local, i)) = slot(abi, nr, args) {
             let flag = (local + layout::TAKEN) as *const AtomicU32;
             unsafe { (*flag.add(i)).store(1, Ordering::Release) };
         }
+    }
+
+    /// Whether a call comes from a slot of the mailbox that is not its caller's: the child of a
+    /// `fork` made by a signal handler, which goes on with the call that handler interrupted.
+    ///
+    /// # Arguments
+    /// * `tid` - The caller.
+    /// * `abi` - The caller's ABI.
+    /// * `nr` - Syscall number of that ABI.
+    /// * `args` - The call's arguments.
+    ///
+    /// # Returns
+    /// `true` where the stub is to stage the call again (see [`layout::NOT_YOURS`]).
+    pub fn is_anothers(&self, tid: u32, abi: Abi, nr: i64, args: &[u64; 6]) -> bool {
+        slot(abi, nr, args).is_some_and(|(local, i)| {
+            let owner = local as *const AtomicU32;
+            unsafe { (*owner.add(i)).load(Ordering::Relaxed) != tid }
+        })
     }
 
     /// Reads `buf.len()` bytes at `addr` in `pid`'s address space.

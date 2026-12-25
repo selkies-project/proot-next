@@ -125,7 +125,7 @@ impl<'a> Req<'a> {
     /// tracer or the stub makes a call again that a signal ended.
     pub fn taken(&self) {
         self.ctx.procs.taken(self.pid as i32, self.id, self.call());
-        self.ctx.mem.taken(&self.args);
+        self.ctx.mem.taken(self.abi, self.raw_nr as i64, &self.args);
     }
 
     /// The view the calling process lives in.
@@ -345,6 +345,10 @@ pub fn handle(ctx: &Ctx, listener: i32, req: &SeccompNotif) {
         reply(listener, req.id, Ok(0));
         return;
     }
+    if ctx.mem.is_anothers(req.pid, abi, raw_nr, &req.data.args) {
+        reply(listener, req.id, Err(crate::guest_stub::layout::NOT_YOURS));
+        return;
+    }
     let (nr, variant) = if ctx.no_ptrace && abi.socketcall_nr() == Some(raw_nr) {
         (SOCKETCALL, Variant::Same)
     } else {
@@ -405,7 +409,7 @@ fn carry_out(r: &Req, nr: i64) -> Option<Answer> {
         Ok(Outcome::Continue) => {
             // From here a signal interrupts the kernel's own wait, for a FIFO's other end.
             if matches!(nr, OPEN | CREAT | OPENAT | OPENAT2) {
-                r.ctx.mem.taken(&r.args);
+                r.ctx.mem.taken(r.abi, r.raw_nr as i64, &r.args);
             }
             reply_continue(r.listener, r.id);
             None
