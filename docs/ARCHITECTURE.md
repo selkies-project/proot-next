@@ -48,9 +48,10 @@ flag, gives up with `Cannot fork`.  From Linux 5.19 the kernel holds such a
 signal back once the notification is received
 (`SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV`), which leaves the microseconds until
 then.  Under ptrace on x86_64 the tracer, which sees the signal first, has the
-call made again whatever the handler's flags; in the guest-stub mode the stub
-does.  Neither repeats a call that waits, the open of a FIFO or a `connect`, once
-the supervisor has it: the stub is told so in the mailbox.
+call made again whatever the handler's flags.  In the guest-stub mode the stub
+holds signals back until a call is answered, but for an open and a `connect`,
+which may wait for a peer: those it makes again.  Neither repeats one that does
+wait, once the supervisor has it: the stub is told so in the mailbox.
 
 An older kernel lets the signal end a call the supervisor is carrying out, and the
 call is made again, by the kernel itself where the handler has `SA_RESTART`.  A
@@ -371,9 +372,14 @@ from the signal frame, then, by the table in `layout.rs`:
    the saved result register (`rax`, `eax`, `x0`, `r0`).
 
 The other saved registers are never touched, so the program finds them as
-a syscall leaves them.  The handler runs with `SA_NODEFER` and makes its
-own syscalls through the allow gate with inline assembly: the thread
-pointer belongs to the program, so no libc.
+a syscall leaves them.  The handler makes its own syscalls through the allow
+gate with inline assembly: the thread pointer belongs to the program, so no
+libc.  It runs with every signal but `SIGSYS` blocked, which costs nothing, as
+the kernel sets the mask with the frame.  A handler of the program's that forked
+while a path is copied into the slot would leave a child that goes on copying
+into it when its parent has long made another call from there.  The program's
+own mask is set again around an open and a `connect`, once all is staged, and
+before an exec.
 
 `SIGSYS` must never be blocked when a trap fires: the kernel then resets
 the handler and kills the process.  Programs block every signal routinely
@@ -857,7 +863,8 @@ lookups.
   stub is there, and for `vfork` without ptrace: of the calls made
   while children end all the time under a `SIGCHLD` handler without
   `SA_RESTART`, up to three in a hundred, more before Linux 5.19.
-* A change is made twice where its answer and a signal come at the same moment:
+* Outside the guest-stub mode, whose stub holds signals back, a change is made
+  twice where its answer and a signal come at the same moment:
   the kernel tells the supervisor that the answer was taken, drops it, and has
   the call made again.  Under a signal every 100 us that is a few calls in a
   thousand before Linux 5.19, fewer later.

@@ -48,6 +48,9 @@ const SIG_DFL: usize = 0;
 const SIG_IGN: usize = 1;
 /// Mask bit of `SIGSYS`.
 const SIGSYS_BIT: u64 = 1 << (SIGSYS - 1);
+/// Every signal but `SIGSYS`, which the stub's handler runs with blocked: one handled while a call
+/// is staged could fork, and the child would go on staging it in its parent's slot.
+const HELD_BACK: u64 = !SIGSYS_BIT;
 /// Mask bits the kernel never lets a thread block.
 const UNBLOCKABLE: u64 = (1 << (libc::SIGKILL - 1)) | (1 << (libc::SIGSTOP - 1));
 /// Size of the alternate signal stack given to the main thread.
@@ -827,7 +830,7 @@ pub fn install(mail_fd: i32) -> Result<(), i32> {
         flags: (libc::SA_SIGINFO | libc::SA_ONSTACK | libc::SA_NODEFER | libc::SA_RESTART) as usize
             | SA_RESTORER,
         restorer: proot_stub_restore as *const () as usize,
-        mask: [0, 0],
+        mask: [HELD_BACK as u32, (HELD_BACK >> 32) as u32],
     };
     let mut old = KernelAction::DEFAULT;
     let rc = sys(
@@ -890,8 +893,7 @@ fn frames() -> &'static [[AtomicUsize; 8 / core::mem::size_of::<usize>()]; layou
 }
 
 /// Makes a syscall that needs no memory and that the filter sends to the
-/// supervisor, again where a signal came before the supervisor had received
-/// the notification: `fork` and `umask` never give `EINTR`.
+/// supervisor.
 ///
 /// A `fork` returns here in the child too, on its copy of the stack.
 ///
@@ -902,19 +904,53 @@ fn frames() -> &'static [[AtomicUsize; 8 / core::mem::size_of::<usize>()]; layou
 /// # Returns
 /// The raw result, a negative errno on failure.
 fn ask(nr: isize, a: [usize; 6]) -> isize {
-    loop {
-        let ret = notify(nr, a);
-        if ret != err(libc::EINTR) {
-            #[cfg(target_arch = "aarch64")]
-            let forks = nr == libc::SYS_clone as isize;
-            #[cfg(not(target_arch = "aarch64"))]
-            let forks = nr == libc::SYS_clone as isize || nr == libc::SYS_fork as isize;
-            if ret == 0 && forks {
-                FORKS.fetch_add(1, Ordering::Relaxed);
-            }
-            return ret;
-        }
+    let ret = notify(nr, a);
+    #[cfg(target_arch = "aarch64")]
+    let forks = nr == libc::SYS_clone as isize;
+    #[cfg(not(target_arch = "aarch64"))]
+    let forks = nr == libc::SYS_clone as isize || nr == libc::SYS_fork as isize;
+    if ret == 0 && forks {
+        FORKS.fetch_add(1, Ordering::Relaxed);
     }
+    ret
+}
+
+/// Whether a syscall may wait in the kernel, or for the supervisor, as long as a peer likes: an
+/// open does for a FIFO's other end, a `connect` for room in the queue.
+///
+/// # Arguments
+/// * `nr` - Syscall number.
+///
+/// # Returns
+/// `true` where signals have to reach the program meanwhile.
+fn may_wait(nr: isize) -> bool {
+    const OPENAT2: i64 = 437;
+    let nr = nr as i64;
+    #[cfg(target_arch = "aarch64")]
+    let older = false;
+    #[cfg(not(target_arch = "aarch64"))]
+    let older = nr == libc::SYS_open as i64 || nr == libc::SYS_creat as i64;
+    #[cfg(target_arch = "x86")]
+    let older = older || nr == layout::SOCKETCALL_I386;
+    older || nr == libc::SYS_openat as i64 || nr == OPENAT2 || nr == libc::SYS_connect as i64
+}
+
+/// Sets the calling thread's signal mask.
+///
+/// # Arguments
+/// * `mask` - The mask.
+fn set_mask(mask: u64) {
+    sys(
+        libc::SYS_rt_sigprocmask as isize,
+        [
+            libc::SIG_SETMASK as usize,
+            &mask as *const u64 as usize,
+            0,
+            SIGSET_SIZE,
+            0,
+            0,
+        ],
+    );
 }
 
 /// The signal frame a handler runs in.
@@ -924,6 +960,8 @@ struct Frame {
     base: usize,
     /// Where it ends: all from the handler's own stack pointer up to here is the handler's.
     end: usize,
+    /// The program's signal mask.
+    mask: u64,
 }
 
 impl Frame {
@@ -948,6 +986,7 @@ impl Frame {
         Frame {
             base: uc as usize,
             end,
+            mask: unsafe { (uc.add(arch::UC_SIGMASK) as *const u64).read_unaligned() },
         }
     }
 }
@@ -964,8 +1003,8 @@ const PATIENCE: usize = 1000;
 struct Slot {
     /// Its number.
     index: usize,
-    /// [`Frame::base`] of the handler that claimed it.
-    frame: usize,
+    /// The frame of the handler that claimed it.
+    frame: Frame,
     /// [`FORKS`] when it was claimed.
     forks: u32,
 }
@@ -986,13 +1025,12 @@ impl Slot {
     /// # Returns
     /// The slot.
     fn claim(frame: Frame) -> Slot {
-        let tid = sys(libc::SYS_gettid as isize, [0; 6]) as u32;
+        let mut tid = sys(libc::SYS_gettid as isize, [0; 6]) as u32;
         let owners = owners();
-        let start = tid as usize % layout::SLOTS;
-        let within = (&tid as *const u32 as usize)..frame.end;
+        let within = (&owners as *const _ as usize)..frame.end;
         let slot = |index| Slot {
             index,
-            frame: frame.base,
+            frame,
             forks: FORKS.load(Ordering::Relaxed),
         };
         let take = |i: usize, left: usize| {
@@ -1002,6 +1040,7 @@ impl Slot {
         };
         let mut looks = 0;
         loop {
+            let start = tid as usize % layout::SLOTS;
             let mut held = 0;
             let mut first = None;
             for k in 0..layout::SLOTS {
@@ -1039,7 +1078,11 @@ impl Slot {
                     let _ = owner.compare_exchange(o, 0, Ordering::Relaxed, Ordering::Relaxed);
                 }
             }
+            // Signals reach the program while it waits, and one may have it fork.
+            set_mask(frame.mask);
             sys(libc::SYS_sched_yield as isize, [0; 6]);
+            set_mask(HELD_BACK);
+            tid = sys(libc::SYS_gettid as isize, [0; 6]) as u32;
         }
     }
 
@@ -1050,7 +1093,7 @@ impl Slot {
     /// `false` where the call has to be staged again, in another slot.
     fn is_ours(self) -> bool {
         self.forks == FORKS.load(Ordering::Relaxed)
-            && frames()[self.index][0].load(Ordering::Relaxed) == !self.frame
+            && frames()[self.index][0].load(Ordering::Relaxed) == !self.frame.base
     }
 
     /// Gives the slot back.
@@ -1064,11 +1107,12 @@ impl Slot {
     /// Makes a syscall whose memory is in the slot and that the filter sends to
     /// the supervisor.
     ///
-    /// A signal handled before the supervisor has received the notification ends
-    /// the call with `EINTR` where the handler has no `SA_RESTART`, an answer
-    /// `stat` or `mkdir` never gives: nothing has been done then, and the call is
-    /// made again.  One the supervisor has and that may wait for a peer has
-    /// its flag at [`layout::TAKEN`] set, and `EINTR` is its answer.
+    /// Signals are let through only for one that [`may_wait`].  One handled
+    /// before the supervisor has received the notification ends the call with
+    /// `EINTR` where the handler has no `SA_RESTART`, an answer an `open` of a
+    /// regular file never gives: nothing has been done then, and the call is made
+    /// again.  One the supervisor has and that does wait has its flag at
+    /// [`layout::TAKEN`] set, and `EINTR` is its answer.
     ///
     /// # Arguments
     /// * `nr` - Syscall number.
@@ -1081,9 +1125,16 @@ impl Slot {
         let taken = unsafe {
             &(*((layout::MAIL_ADDR + layout::TAKEN) as *const [AtomicU32; layout::SLOTS]))[self.index]
         };
+        let waits = may_wait(nr);
         while self.is_ours() {
             taken.store(0, Ordering::Relaxed);
+            if waits {
+                set_mask(self.frame.mask);
+            }
             let ret = notify(nr, a);
+            if waits {
+                set_mask(HELD_BACK);
+            }
             if ret == err(layout::NOT_YOURS) {
                 break;
             }
@@ -1710,10 +1761,13 @@ unsafe fn exec(frame: Frame, nr: isize, a: [usize; 6]) -> isize {
     if mail < 0 || checked {
         return mail;
     }
+    // What it runs inherits the mask.
+    set_mask(frame.mask);
     let rc = sys(
         libc::SYS_execve as isize,
         [layout::SHIM_PATH.as_ptr() as usize, a[argv], a[envp], 0, 0, 0],
     );
+    set_mask(HELD_BACK);
     sys(libc::SYS_close as isize, [mail as usize, 0, 0, 0, 0, 0]);
     rc
 }
@@ -1746,20 +1800,8 @@ unsafe fn wait(uc: *mut u8, a: [usize; 6], at: MaskAt) {
     let beside = if unsafe { Frame::of(uc) }.end != sp {
         sp
     } else {
-        // The frame is on the stack the program goes on with, and nothing may take the place below
-        // it until it is left.
-        let all = !SIGSYS_BIT;
-        sys(
-            libc::SYS_rt_sigprocmask as isize,
-            [
-                libc::SIG_SETMASK as usize,
-                &all as *const u64 as usize,
-                0,
-                SIGSET_SIZE,
-                0,
-                0,
-            ],
-        );
+        // The frame is on the stack the program goes on with.  Nothing takes the place below it
+        // until it is left, as signals are held back.
         (&from as *const Reader as usize) - BELOW
     };
     let keep = (beside - RED_ZONE - whole) & !15;
@@ -1886,6 +1928,9 @@ unsafe fn chain(sig: i32, si: *mut u8, uc: *mut u8) {
             sys(libc::SYS_tgkill as isize, [pid, tid, SIGSYS, 0, 0, 0]);
         }
         h => {
+            // As the kernel would have it run.
+            let mask = unsafe { (uc.add(arch::UC_SIGMASK) as *const u64).read_unaligned() };
+            set_mask((mask | act.mask()) & !SIGSYS_BIT);
             if act.flags & libc::SA_RESETHAND as usize != 0 {
                 unsafe { chained.write(KernelAction::DEFAULT) };
             }

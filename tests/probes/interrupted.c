@@ -8,6 +8,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sched.h>
 #include <setjmp.h>
 #include <signal.h>
 #include <stdio.h>
@@ -18,6 +19,7 @@
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 static char dir[] = "/tmp/interrupted-XXXXXX";
@@ -45,6 +47,13 @@ static void jump(int sig) {
     siglongjmp(back, 1);
 }
 
+/* SIGALRM after `first` microseconds, and every `every` from then on. */
+static void alarms(int first, int every) {
+    struct itimerval t = {{0, every}, {0, first}};
+    setitimer(ITIMER_REAL, &t, NULL);
+}
+
+/* Comes again a while after it is done, however long that takes. */
 static void fork_here(int sig) {
     int saved = errno;
     (void)sig;
@@ -55,6 +64,8 @@ static void fork_here(int sig) {
         wrong++;
     else
         handled++;
+    if (pid != 0)
+        alarms(1000, 0);
     errno = saved;
 }
 
@@ -62,12 +73,6 @@ static void handle(void (*handler)(int), int flags) {
     struct sigaction act = {.sa_handler = handler, .sa_flags = flags};
     sigemptyset(&act.sa_mask);
     sigaction(SIGALRM, &act, NULL);
-}
-
-/* SIGALRM after `first` microseconds, and every `every` from then on. */
-static void alarms(int first, int every) {
-    struct itimerval t = {{0, every}, {0, first}};
-    setitimer(ITIMER_REAL, &t, NULL);
 }
 
 enum wait { SIGSUSPEND, PPOLL, PSELECT, EPOLL_PWAIT };
@@ -130,12 +135,26 @@ static int jumps(int on_fifo) {
     return served();
 }
 
+/* On this processor and another at most, where a child often goes on only when its parent is
+ * further. */
+static void crowd(void) {
+    cpu_set_t may, two;
+    int here = sched_getcpu();
+    sched_getaffinity(0, sizeof may, &may);
+    CPU_ZERO(&two);
+    for (int i = 0; i < CPU_SETSIZE && CPU_COUNT(&two) < 2; i++)
+        if (CPU_ISSET((here + i) % CPU_SETSIZE, &may))
+            CPU_SET((here + i) % CPU_SETSIZE, &two);
+    sched_setaffinity(0, sizeof two, &two);
+}
+
 /* Both processes go on with the call the handler interrupted. */
 static int forks(int flags) {
     int failed = 0, children = 0, bad = 0, status;
+    crowd();
     handle(fork_here, flags);
-    alarms(2000, 2000);
-    while (handled < 100) {
+    alarms(1000, 0);
+    for (time_t end = time(NULL) + 3; handled < 400 && time(NULL) < end;) {
         int lost = !served();
         if (in_child) {
             for (int i = 0; i < 20; i++)
