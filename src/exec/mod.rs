@@ -14,8 +14,10 @@
 //!    kernel had loaded the program.  Any other, a 32-bit one or one where
 //!    the loader cannot run, is re-targeted at the host copy of its dynamic
 //!    loader, with the program's guest path as the dynamic loader's argument;
-//! 3. the new argv is written on the tracee's stack and the registers point
-//!    at it.  `envp` is untouched.
+//! 3. the new path, the entries that go before the caller's `argv[1..]` and a
+//!    pointer array of these and of the caller's own strings are written to an
+//!    area of the tracee's memory mapped for it (see `tracee::scratch`), and
+//!    the registers point at them.  `envp` is untouched.
 //!
 //! Set `PROOT_EXEC_DEBUG=1` to print every rewritten exec on stderr.
 //!
@@ -72,10 +74,11 @@ const MAX_SHEBANG_DEPTH: usize = 4;
 pub struct ExecPlan {
     /// Host path to exec.
     pub exec_path: Vec<u8>,
-    /// The complete argument vector to exec it with.
+    /// The argument vector to exec it with, whole where the caller's was in hand
+    /// ([`ArgSource::Given`]), else the first `prefix` entries.
     pub argv: Vec<Vec<u8>>,
     /// Entries at the front of `argv` that did not come from the caller's
-    /// `argv[1..]`; the rest is the caller's tail, unchanged.
+    /// `argv[1..]`, which follows them unchanged.
     pub prefix: usize,
     /// Whether `exec_path` or `argv` differ from what the tracee asked.
     pub changed: bool,
@@ -167,6 +170,57 @@ impl ExecPlan {
     }
 }
 
+/// Where an exec's argument vector is.
+pub enum ArgSource {
+    /// The `argv` the tracee passed: its address (0 for none) and the pointer width of the
+    /// tracee's ABI.
+    Address { argv: u64, ptr_size: usize },
+    /// A vector already in hand.
+    Given(Vec<Vec<u8>>),
+}
+
+impl ArgSource {
+    /// The first entry, which is what a plan needs of the vector of an ordinary exec.
+    ///
+    /// # Returns
+    /// The string; `None` for a NULL or an empty vector.
+    fn first(&self, ctx: &Ctx, pid: u32) -> Result<Option<Vec<u8>>> {
+        match self {
+            ArgSource::Address { argv: 0, .. } => Ok(None),
+            ArgSource::Address { argv, ptr_size } => match ctx.mem.read_ptr(pid, *argv, *ptr_size)? {
+                0 => Ok(None),
+                p => read_arg(ctx, pid, p).map(Some),
+            },
+            ArgSource::Given(v) => Ok(v.first().cloned()),
+        }
+    }
+
+    /// The whole vector, never empty: the kernel runs a program with an empty one as if
+    /// `argv[0]` were `""`.
+    fn all(self, ctx: &Ctx, pid: u32) -> Result<Vec<Vec<u8>>> {
+        let mut argv = match self {
+            ArgSource::Address { argv: 0, .. } => Vec::new(),
+            ArgSource::Address { argv, ptr_size } => ctx
+                .mem
+                .read_ptr_array_sized(pid, argv, MAX_ARGV, ptr_size)?
+                .iter()
+                .map(|&p| read_arg(ctx, pid, p))
+                .collect::<Result<_>>()?,
+            ArgSource::Given(v) => v,
+        };
+        if argv.is_empty() {
+            argv.push(Vec::new());
+        }
+        Ok(argv)
+    }
+}
+
+/// Reads one argument string, too long a one failing as the kernel fails it.
+fn read_arg(ctx: &Ctx, pid: u32, addr: u64) -> Result<Vec<u8>> {
+    ctx.read_string(pid, addr, MAX_ARG_STRLEN)
+        .map_err(|e| if e == libc::ENAMETOOLONG { libc::E2BIG } else { e })
+}
+
 /// Works out what to exec for a program the tracee named.
 ///
 /// `#!` scripts are expanded into interpreter plus argument, repeatedly,
@@ -202,7 +256,7 @@ impl ExecPlan {
 /// * `pid` - Tracee thread id.
 /// * `dirfd` - Base of a relative `user_path`.
 /// * `user_path` - Program path as the tracee passed it.
-/// * `argv` - The tracee's argument vector (empty when it passed NULL).
+/// * `argv` - The tracee's argument vector.
 /// * `deref_final` - Follow a symlink in the final component of the program path.
 /// * `env` - The tracee's environment, read only for a nested launch.
 ///
@@ -215,7 +269,7 @@ pub fn plan(
     pid: u32,
     dirfd: i32,
     user_path: &[u8],
-    argv: Vec<Vec<u8>>,
+    argv: ArgSource,
     deref_final: bool,
     env: EnvSource,
 ) -> Result<ExecPlan> {
@@ -231,7 +285,7 @@ pub fn plan(
 /// * `pid` - Tracee thread id.
 /// * `dirfd` - Base of a relative `user_path`.
 /// * `user_path` - Program path as the tracee passed it.
-/// * `argv` - The tracee's argument vector (empty when it passed NULL).
+/// * `args` - The tracee's argument vector.
 /// * `deref_final` - Follow a symlink in the final component of the program path.
 /// * `env` - The tracee's environment, read only for a nested launch.
 ///
@@ -244,17 +298,15 @@ pub fn plan_in(
     pid: u32,
     dirfd: i32,
     user_path: &[u8],
-    mut argv: Vec<Vec<u8>>,
+    args: ArgSource,
     deref_final: bool,
     env: EnvSource,
 ) -> Result<ExecPlan> {
     let fs = &view.fs;
-    let argv_was_null = argv.is_empty();
-    if argv.is_empty() {
-        // The kernel runs a program with an empty argv as if argv[0] were "".
-        argv.push(Vec::new());
-    }
-    let tail = argv.len() - 1;
+    let first = args.first(ctx, pid)?;
+    let argv_was_null = first.is_none();
+    // What goes before the caller's `argv[1..]`; `argv[0]` is `""` where there is none.
+    let mut argv = vec![first.unwrap_or_default()];
 
     // 1. Program path, then #! expansion.
     let resolved = translate(fs, pid, dirfd, user_path, deref_final)?;
@@ -294,14 +346,14 @@ pub fn plan_in(
         &argv[0],
         understood && depth == 0,
     ) {
-        return nested::plan(ctx, view, pid, front, argv, env);
+        return nested::plan(ctx, view, pid, front, args.all(ctx, pid)?, env);
     }
     let mut changed = depth > 0 || argv_was_null;
     let native = matches!(&kind, Ok(FileKind::Elf64(info)) if info.machine == HOST_MACHINE);
     let loader = shim::loader_path().filter(|_| native && !fs.identity && !ctx.trap_mode());
     let mut identity = None;
     let mut nothing = false;
-    let (exec_path, new_argv): (Vec<u8>, Vec<Vec<u8>>) = match kind {
+    let (exec_path, mut new_argv): (Vec<u8>, Vec<Vec<u8>>) = match kind {
         Ok(FileKind::Elf64(info)) | Ok(FileKind::Elf32(info)) => match (info.interp, loader) {
             (Some(_), Some(loader)) => {
                 let alias = loader_alias(loader.as_os_str().as_bytes(), exec_name(user_path, &guest_prog))
@@ -360,8 +412,12 @@ pub fn plan_in(
     if exec_path != user_path {
         changed = true;
     }
+    let prefix = new_argv.len();
+    if let ArgSource::Given(given) = args {
+        new_argv.extend(given.into_iter().skip(1));
+    }
     Ok(ExecPlan {
-        prefix: new_argv.len() - tail,
+        prefix,
         exec_path,
         argv: new_argv,
         changed,
@@ -375,11 +431,14 @@ pub fn plan_in(
     })
 }
 
-/// Rewrites an `execve`/`execveat` so the kernel loads host-side files only.
+/// Plans an `execve`/`execveat` so the kernel loads host-side files only.
 ///
 /// # Arguments
 /// * `ctx` - Shared supervisor state.
-/// * `regs` - Registers at the stop; edits are committed by the caller.
+/// * `regs` - Registers at the stop.
+///
+/// # Returns
+/// The exec to make instead, or `None` to let the tracee's own go on.
 ///
 /// An empty path is left for the kernel to refuse, unless `AT_EMPTY_PATH`
 /// makes it name `dirfd`: then the plan is made from the descriptor's own
@@ -389,7 +448,7 @@ pub fn plan_in(
 /// `ELOOP` for too many nested `#!`, otherwise the errno of reading the tracee
 /// or translating a path.  A missing or unreadable program is not an error:
 /// the translated path is left for the kernel to judge.
-pub fn handle_execve(ctx: &Ctx, regs: &mut Regs) -> Result<()> {
+pub fn handle_execve(ctx: &Ctx, regs: &Regs) -> Result<Option<Rewritten>> {
     let pid = regs.pid() as u32;
     // What an earlier exec that failed expected is not this one's.
     ctx.procs.expect_exec(pid as i32, None, false);
@@ -407,7 +466,7 @@ pub fn handle_execve(ctx: &Ctx, regs: &mut Regs) -> Result<()> {
     let user_path = ctx.mem.read_cstr(pid, regs.arg(path_idx))?;
     let (dirfd, user_path) = if user_path.is_empty() {
         if !is_at || at_flags & libc::AT_EMPTY_PATH == 0 {
-            return Ok(());
+            return Ok(None);
         }
         (
             libc::AT_FDCWD,
@@ -416,7 +475,10 @@ pub fn handle_execve(ctx: &Ctx, regs: &mut Regs) -> Result<()> {
     } else {
         (dirfd, user_path)
     };
-    let argv = read_argv(ctx, pid, regs.arg(argv_idx), ptr_size)?;
+    let argv = ArgSource::Address {
+        argv: regs.arg(argv_idx),
+        ptr_size,
+    };
     let env = EnvSource::Address {
         envp: regs.arg(argv_idx + 1),
         ptr_size,
@@ -429,34 +491,100 @@ pub fn handle_execve(ctx: &Ctx, regs: &mut Regs) -> Result<()> {
         ctx.procs.expect_exec(pid as i32, plan.identity, plan.nothing);
     }
 
-    // 3. Materialize path and argv in the tracee, unless nothing changed.
+    // 3. What to materialize in the tracee, unless nothing changed.
     if !is_at && !plan.changed {
-        return Ok(());
+        return Ok(None);
     }
     debug_exec(pid, &plan);
-    let (exec_path, argv): (Vec<u8>, Vec<Vec<u8>>) = if plan.trampoline.is_some() {
+    let (path, front, tail) = if plan.trampoline.is_some() {
         let shim_path = shim::install().map_err(|_| libc::ENOENT)?.join(shim::SHIM_NAME);
         let shim_path = shim_path.as_os_str().as_bytes().to_vec();
         shim::write_record(ctx.tgid(pid as i32), &plan, None)?;
-        ctx.procs.shim_enter(pid as i32, pending_of(&plan, pid as i32));
-        (shim_path.clone(), vec![shim_path])
+        ctx.procs.shim_enter(pid as i32, pending_of(&plan, regs.pid()));
+        (shim_path.clone(), vec![shim_path], Vec::new())
     } else {
-        (plan.exec_path.clone(), plan.argv.clone())
+        let argv = regs.arg(argv_idx);
+        let mut tail = if argv == 0 {
+            Vec::new()
+        } else {
+            ctx.mem.read_ptr_array_sized(pid, argv, MAX_ARGV, ptr_size)?
+        };
+        tail.drain(..tail.len().min(1));
+        (plan.exec_path, plan.argv, tail)
     };
-    let (path_addr, argv_addr) = push_argv(ctx, regs, &exec_path, &argv, ptr_size)?;
-    if is_at {
-        regs.set_arg(0, libc::AT_FDCWD as i64 as u64);
-        regs.set_arg(1, path_addr);
-        regs.set_arg(2, argv_addr);
-        regs.set_arg(
-            4,
-            (at_flags & !(libc::AT_EMPTY_PATH | libc::AT_SYMLINK_NOFOLLOW)) as u64,
-        );
-    } else {
-        regs.set_arg(0, path_addr);
-        regs.set_arg(1, argv_addr);
+    Ok(Some(Rewritten {
+        path,
+        front,
+        tail,
+        is_at,
+        ptr_size,
+    }))
+}
+
+/// An exec to be made with another path and vector than the tracee's.
+pub struct Rewritten {
+    /// The program for the kernel.
+    path: Vec<u8>,
+    /// The entries before the caller's.
+    front: Vec<Vec<u8>>,
+    /// Addresses of the caller's own `argv[1..]`, which stay where they are.
+    tail: Vec<u64>,
+    /// `execveat` rather than `execve`.
+    is_at: bool,
+    /// Pointer width of the tracee's ABI (4 or 8).
+    ptr_size: usize,
+}
+
+impl Rewritten {
+    /// Bytes [`Rewritten::place`] writes.
+    pub fn size(&self) -> usize {
+        let strings: usize = self.front.iter().map(|a| a.len() + 1).sum();
+        self.table() + strings + self.path.len() + 1
     }
-    Ok(())
+
+    /// Bytes of the pointer array, its terminator included.
+    fn table(&self) -> usize {
+        (self.front.len() + self.tail.len() + 1) * self.ptr_size
+    }
+
+    /// Writes the vector and the path into the tracee's memory, the NUL-terminated pointer array
+    /// first, and points the syscall's arguments at them.
+    ///
+    /// # Arguments
+    /// * `ctx` - Shared supervisor state.
+    /// * `regs` - Registers at the entry of the exec.
+    /// * `at` - Address of [`Rewritten::size`] bytes, aligned to a pointer.
+    pub fn place(&self, ctx: &Ctx, regs: &mut Regs, at: u64) -> Result<()> {
+        let mut buf = vec![0u8; self.size()];
+        let mut entry = 0;
+        let mut point = |buf: &mut [u8], addr: u64| {
+            buf[entry..entry + self.ptr_size].copy_from_slice(&addr.to_le_bytes()[..self.ptr_size]);
+            entry += self.ptr_size;
+        };
+        let mut off = self.table();
+        for a in &self.front {
+            point(&mut buf, at + off as u64);
+            buf[off..off + a.len()].copy_from_slice(a);
+            off += a.len() + 1;
+        }
+        for &addr in &self.tail {
+            point(&mut buf, addr);
+        }
+        buf[off..off + self.path.len()].copy_from_slice(&self.path);
+        ctx.mem.write(regs.pid() as u32, at, &buf)?;
+        let path = at + off as u64;
+        if self.is_at {
+            regs.set_arg(0, libc::AT_FDCWD as i64 as u64);
+            regs.set_arg(1, path);
+            regs.set_arg(2, at);
+            let flags = (libc::AT_EMPTY_PATH | libc::AT_SYMLINK_NOFOLLOW) as u64;
+            regs.set_arg(4, regs.arg(4) & !flags);
+        } else {
+            regs.set_arg(0, path);
+            regs.set_arg(1, at);
+        }
+        Ok(())
+    }
 }
 
 /// What to remember about a process between its exec of the trampoline and
@@ -496,26 +624,6 @@ pub fn finish_pending(ctx: &Ctx, tgid: i32, pending: PendingExec) {
     }
 }
 
-/// Reads the tracee's argument vector.
-///
-/// # Arguments
-/// * `ctx` - Shared supervisor state.
-/// * `pid` - Tracee thread id.
-/// * `argv_ptr` - Address of the pointer array, or 0.
-/// * `ptr_size` - Pointer width of the tracee's ABI.
-///
-/// # Returns
-/// The strings; empty for a NULL `argv`.
-pub fn read_argv(ctx: &Ctx, pid: u32, argv_ptr: u64, ptr_size: usize) -> Result<Vec<Vec<u8>>> {
-    if argv_ptr == 0 {
-        return Ok(Vec::new());
-    }
-    let ptrs = ctx.mem.read_ptr_array_sized(pid, argv_ptr, MAX_ARGV, ptr_size)?;
-    ptrs.iter()
-        .map(|&p| ctx.read_string(pid, p, MAX_ARG_STRLEN))
-        .collect()
-}
-
 /// Prints the rewritten exec when `PROOT_EXEC_DEBUG` is set.
 ///
 /// # Arguments
@@ -547,52 +655,6 @@ pub(super) fn exec_name<'a>(user_path: &'a [u8], guest_prog: &'a [u8]) -> &'a [u
         b"" => guest_prog,
         name => name,
     }
-}
-
-/// Writes a path and an argv array onto the tracee's stack.
-///
-/// Layout, from the returned base upwards: the NUL-terminated pointer array
-/// (entries `ptr_size` bytes wide, base 16-byte aligned), then every string,
-/// then the path.
-///
-/// # Arguments
-/// * `ctx` - Shared supervisor state.
-/// * `regs` - Registers whose stack pointer locates the scratch area.
-/// * `path` - Program path for the kernel.
-/// * `argv` - Argument strings, without NULs.
-/// * `ptr_size` - Pointer width of the calling process's ABI (4 or 8).
-///
-/// # Returns
-/// `(path address, argv address)` in the tracee.
-fn push_argv(
-    ctx: &Ctx,
-    regs: &mut Regs,
-    path: &[u8],
-    argv: &[Vec<u8>],
-    ptr_size: usize,
-) -> Result<(u64, u64)> {
-    let table = (argv.len() + 1) * ptr_size;
-    let strings: usize = argv.iter().map(|a| a.len() + 1).sum::<usize>() + path.len() + 1;
-    let total = table + strings;
-    // Below the red zone, without moving the stack pointer: no exit stop is
-    // taken, so a lowered rsp would survive a failed execve and crash the tracee.
-    let base = regs.sp().saturating_sub(crate::sys::RED_ZONE_SIZE + total as u64) & !0xf;
-    let mut buf = vec![0u8; total];
-    let mut off = table;
-    for (i, a) in argv.iter().enumerate() {
-        let addr = base + off as u64;
-        if ptr_size == 8 {
-            buf[i * 8..i * 8 + 8].copy_from_slice(&addr.to_le_bytes());
-        } else {
-            buf[i * 4..i * 4 + 4].copy_from_slice(&(addr as u32).to_le_bytes());
-        }
-        buf[off..off + a.len()].copy_from_slice(a);
-        off += a.len() + 1;
-    }
-    let path_addr = base + off as u64;
-    buf[off..off + path.len()].copy_from_slice(path);
-    ctx.mem.write(regs.pid() as u32, base, &buf)?;
-    Ok((path_addr, base))
 }
 
 /// A symlink to `host_interp` whose basename is the program's, for `execve`.

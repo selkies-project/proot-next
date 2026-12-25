@@ -18,6 +18,7 @@ regression shows up here before it shows up in a browser or a game.
 | `tmpfilelink.c` | host, `cc` | An `O_TMPFILE` published as Qt's `QSaveFile` does it, by `linkat` of its `/proc/self/fd` link with `AT_SYMLINK_FOLLOW`, lands through a binding, and the link itself is refused without the flag, as natively. Built by the test, checked natively first. |
 | `pathcalls.c` | host, `cc` | The calls that take a path answer as the kernel's: modes under a umask, a slash or a dot after a name, the limits of `openat2`, `/proc/self` in a process and a thread, directories moved, removed or closed off under a descriptor, unknown flags, a session's terminal, and the working directory of a child. Built by the test, checked natively first. |
 | `samestring.c` | host, `cc` | One path string of the program's serves several calls at once: threads that spawn it, and a `stat` right after the `inotify_add_watch` that had it rewritten. Built by the test, checked natively first. |
+| `execcases.c` | host, `cc` | Execs with the edge cases programs meet, one per name given: long and many arguments, execs from a child that runs in its parent's memory on a small stack, and what `execve` refuses. Built by the tests, checked natively first in each. |
 
 `build.sh` builds the two Rust probes into `tests/probes/bin/`, which the
 tests look for; a missing probe makes its test skip with a message rather

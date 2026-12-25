@@ -245,6 +245,15 @@ impl Mem {
         self.read_ptr_array_sized(pid, addr, max, 8)
     }
 
+    /// Reads one pointer of `width` bytes (4 or 8).
+    pub fn read_ptr(&self, pid: u32, addr: u64, width: usize) -> Result<u64> {
+        let mut buf = [0u8; 8];
+        match self.read(pid, addr, &mut buf[..width])? {
+            n if n == width => Ok(u64::from_le_bytes(buf)),
+            _ => Err(libc::EFAULT),
+        }
+    }
+
     /// Reads a NUL-terminated pointer array whose entries are `width` bytes (4 or 8).
     ///
     /// # Arguments

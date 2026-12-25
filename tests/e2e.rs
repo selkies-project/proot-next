@@ -705,6 +705,65 @@ fn a_string_rewritten_for_one_call_serves_the_others() {
     }
 }
 
+/// Runs cases of `tests/probes/execcases.c` natively and in every mode, and compares.
+///
+/// # Arguments
+/// * `cases` - Names of the cases.
+/// * `native` - What a line of the native answer holds, where the test rests on it.
+fn exec_cases(cases: &[&str], native: &str) {
+    let tmp = tmpdir("execcases");
+    let d = tmp.path().to_path_buf();
+    let bin = compile_probe("execcases", &d);
+    let empty = |name: &str| {
+        let dir = d.join(name);
+        std::fs::create_dir(&dir).unwrap();
+        dir
+    };
+    let mut cmd = Command::new(&bin);
+    let want = stdout(&cmd.arg(empty("native")).args(cases).output().unwrap());
+    assert!(want.contains(native), "natively: {want}");
+    for (mode, run) in [
+        ("default", run as fn(&[&str]) -> Output),
+        ("no-ptrace", run_no_ptrace),
+        ("guest-stub", run_guest_stub),
+    ] {
+        let dir = empty(mode);
+        let mut args = vec!["-r", "/", "-b", "/etc:/pn-x", bin.to_str().unwrap()];
+        args.push(dir.to_str().unwrap());
+        args.extend_from_slice(cases);
+        let o = run(&args);
+        let got = stdout(&o).replace(dir.to_str().unwrap(), d.join("native").to_str().unwrap());
+        for (want, got) in want.lines().zip(got.lines()) {
+            assert_eq!(got, want, "{mode}");
+        }
+        assert_eq!(got, want, "{mode}: {}", String::from_utf8_lossy(&o.stderr));
+    }
+}
+
+/// An exec's arguments reach the program whole, however many: under ptrace the vector was
+/// copied below the stack pointer, so one of more than what the stack had grown to failed with
+/// `EFAULT`, and one made on a small stack, as Go and `posix_spawn` make it in a child that
+/// shares its parent's memory, overwrote what the parent had there.
+#[test]
+fn an_exec_takes_arguments_of_any_length_and_changes_no_memory_of_the_programs() {
+    exec_cases(
+        &[
+            "args-1000",
+            "args-100000",
+            "args-1.5M",
+            "args-3M",
+            "args-none",
+            "args-null",
+            "arg-longest",
+            "path-longest",
+            "spawn-long",
+            "borrowed-stack",
+            "borrowed-again",
+        ],
+        "status 0, bytes changed below its stack: 0",
+    );
+}
+
 /// A read-only binding answers as a read-only mount does: what exists opens for reading with
 /// `O_CREAT` (`flock` opens its file that way), is there for `mkdir`, and is not writable to
 /// `access`.

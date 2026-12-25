@@ -36,7 +36,7 @@
 
 use crate::exec::nested::EnvSource;
 use crate::exec::shim::Trapped;
-use crate::exec::{self, ExecPlan, shim};
+use crate::exec::{self, ArgSource, ExecPlan, shim};
 use crate::fs::canon::{RETRY, Resolved};
 use crate::fs::translate::{guest_dirfd_path, read_link, strip_deleted};
 use crate::guest_stub::layout;
@@ -193,7 +193,10 @@ fn do_execve(r: &Req, is_at: bool) -> Result<Outcome> {
         (libc::AT_FDCWD, 0, 1, 0)
     };
     let user_path = r.path(path_idx)?;
-    let argv = exec::read_argv(r.ctx, r.pid, r.arg(argv_idx), r.abi.ptr_size())?;
+    let argv = ArgSource::Address {
+        argv: r.arg(argv_idx),
+        ptr_size: r.abi.ptr_size(),
+    };
     let env = EnvSource::Address {
         envp: r.arg(argv_idx + 1),
         ptr_size: r.abi.ptr_size(),
@@ -292,7 +295,10 @@ fn do_execve_trapped(r: &Req, is_at: bool) -> Result<Outcome> {
     };
     let truncated = r.arg(layout::EXEC_TRUNCATED_ARG) != 0;
     let user_path = r.path(path_idx)?;
-    let argv = exec::read_argv(r.ctx, r.pid, r.arg(argv_idx), r.abi.ptr_size())?;
+    let argv = ArgSource::Address {
+        argv: r.arg(argv_idx),
+        ptr_size: r.abi.ptr_size(),
+    };
     let env = EnvSource::Address {
         envp: r.arg(argv_idx + 1),
         ptr_size: r.abi.ptr_size(),
@@ -348,7 +354,7 @@ pub fn plan_first_trapped(
         pid as u32,
         libc::AT_FDCWD,
         path,
-        argv,
+        ArgSource::Given(argv),
         true,
         EnvSource::Given(env),
     )?;

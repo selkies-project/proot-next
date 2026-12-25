@@ -3,3 +3,4 @@
 pub mod mem;
 pub mod ptrace;
 pub mod regs;
+pub mod scratch;

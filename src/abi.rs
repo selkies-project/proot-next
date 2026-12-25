@@ -69,6 +69,15 @@ impl Abi {
         }
     }
 
+    /// The `mmap` of this ABI that takes six register arguments.
+    pub fn mmap_nr(self) -> i64 {
+        match self {
+            Abi::X86_64 => 9,
+            Abi::Aarch64 => 222,
+            Abi::I386 | Abi::Arm => 192,
+        }
+    }
+
     /// Maps a syscall number of this ABI onto the canonical (x86_64) number.
     ///
     /// # Arguments

@@ -5,16 +5,25 @@
 //! honest), clone/fork events (to copy bookkeeping to the child), and
 //! `PTRACE_EVENT_STOP` for group-stops and freshly attached children.  A
 //! group-stop gets `PTRACE_LISTEN` so job control keeps working; every other
-//! stop is resumed.  Signal-delivery stops are forwarded unchanged, the arguments
-//! of the syscall they interrupt the guest's own again.
+//! stop is resumed.  An exec whose path and vector the tracer writes may first
+//! be turned into an `mmap` of room for them, whose return is the one syscall
+//! exit the tracer stops at; the exec is then made again.  Signal-delivery
+//! stops are forwarded unchanged, the arguments of the syscall they interrupt
+//! the guest's own again.
 
+use crate::exec::Rewritten;
 use crate::note;
 use crate::state::Ctx;
 use crate::sys::{errno, strerror};
 use crate::syscall::traced;
 use crate::tracee::ptrace;
 use crate::tracee::regs::{Moved, Regs};
+use crate::tracee::scratch::Scratch;
+use std::collections::HashMap;
 use std::sync::Arc;
+
+/// The signal of a stop at a syscall's return (`PTRACE_O_TRACESYSGOOD`).
+const SYSCALL_STOP: i32 = libc::SIGTRAP | 0x80;
 
 /// Runs the loop until every tracee has exited.
 ///
@@ -38,6 +47,7 @@ pub fn run(ctx: &Arc<Ctx>, root: i32) -> i32 {
     let mut unregistered: std::collections::HashSet<i32> = std::collections::HashSet::new();
     // Tracees whose last traced syscall had its arguments replaced.
     let mut moved: std::collections::HashMap<i32, Moved> = std::collections::HashMap::new();
+    let mut execs = Execs::default();
     loop {
         let mut status = 0;
         let pid = unsafe { libc::waitpid(-1, &mut status, libc::__WALL) };
@@ -62,12 +72,13 @@ pub fn run(ctx: &Arc<Ctx>, root: i32) -> i32 {
             ctx.forget(pid);
             tracees.remove(&pid);
             moved.remove(&pid);
+            execs.gone(pid);
             // A creator killed in its fork stop never reports the event: a
             // child left waiting for it goes on with no state copied.
             unregistered.retain(|&child| {
                 let waits = creator(child).is_some_and(|c| tracees.contains(&c));
                 if !waits {
-                    resume(ctx, child);
+                    cont(ctx, child, 0);
                 }
                 waits
             });
@@ -90,7 +101,20 @@ pub fn run(ctx: &Arc<Ctx>, root: i32) -> i32 {
         match event {
             libc::PTRACE_EVENT_SECCOMP => match Regs::fetch(pid) {
                 Ok(mut regs) => {
-                    traced::handle(ctx, &mut regs);
+                    if execs.entering(pid, &regs) {
+                        cont(ctx, pid, 0);
+                        continue;
+                    }
+                    if let Some(exec) = traced::handle(ctx, &mut regs)
+                        && execs.place(ctx, &mut regs, exec)
+                    {
+                        if let Err(e) = ptrace::cont_to_exit(pid)
+                            && e != libc::ESRCH
+                        {
+                            note!(ctx, 1, "pid {pid}: syscall: {}", strerror(e));
+                        }
+                        continue;
+                    }
                     if let Err(e) = regs.commit() {
                         note!(ctx, 1, "pid {pid}: setregs: {}", strerror(e));
                     }
@@ -106,8 +130,9 @@ pub fn run(ctx: &Arc<Ctx>, root: i32) -> i32 {
                     let child = child as i32;
                     tracees.insert(child);
                     ctx.fork(pid, child);
+                    execs.forked(ctx.tgid(pid), child, event);
                     if unregistered.remove(&child) {
-                        resume(ctx, child);
+                        cont(ctx, child, 0);
                     }
                 }
             }
@@ -117,11 +142,10 @@ pub fn run(ctx: &Arc<Ctx>, root: i32) -> i32 {
                 // keeps the record set by the execve handler.  The new image has run
                 // nothing yet: one that is not the object the view resolved for
                 // the exec, a parent swapped since, is killed here.
+                let former = ptrace::geteventmsg(pid).map_or(pid, |former| former as i32);
+                execs.done(pid, former);
                 moved.remove(&pid);
-                if let Ok(former) = ptrace::geteventmsg(pid)
-                    && former as i32 != pid
-                {
-                    let former = former as i32;
+                if former != pid {
                     ctx.forget(former);
                     tracees.remove(&former);
                     moved.remove(&former);
@@ -164,6 +188,7 @@ pub fn run(ctx: &Arc<Ctx>, root: i32) -> i32 {
                     continue;
                 }
             }
+            0 if sig == SYSCALL_STOP => execs.mapped(ctx, pid),
             0 => {
                 // Signal-delivery stop: the tracee gets exactly what it was sent.
                 deliver = sig;
@@ -248,21 +273,122 @@ pub fn run(ctx: &Arc<Ctx>, root: i32) -> i32 {
             }
             _ => {}
         }
-        if let Err(e) = ptrace::cont(pid, deliver)
-            && e != libc::ESRCH
-        {
-            note!(ctx, 1, "pid {pid}: cont: {}", strerror(e));
-        }
+        cont(ctx, pid, deliver);
     }
     exit_code
 }
 
-/// Resumes a tracee held at its first stop.
-fn resume(ctx: &Ctx, pid: i32) {
-    if let Err(e) = ptrace::cont(pid, 0)
+/// Resumes a stopped tracee, delivering `sig` (0 for none).
+fn cont(ctx: &Ctx, pid: i32, sig: i32) {
+    if let Err(e) = ptrace::cont(pid, sig)
         && e != libc::ESRCH
     {
         note!(ctx, 1, "pid {pid}: cont: {}", strerror(e));
+    }
+}
+
+/// The execs under way whose path and vector the tracer writes.
+#[derive(Default)]
+struct Execs {
+    /// Room in the tracees' memory.
+    scratch: Scratch,
+    /// Threads mapping an area in place of the exec they made, with their registers at its entry.
+    mapping: HashMap<i32, (Regs, Rewritten)>,
+    /// Threads sent back to make the exec again, with the path and vector it now names.
+    ready: HashMap<i32, [u64; 3]>,
+}
+
+impl Execs {
+    /// The arguments an exec is told apart by.
+    fn args(regs: &Regs) -> [u64; 3] {
+        [regs.arg(0), regs.arg(1), regs.arg(2)]
+    }
+
+    /// Whether the traced syscall thread `pid` enters is the exec it was sent back to make.
+    /// Any other ends what the thread's last exec left.
+    fn entering(&mut self, pid: i32, regs: &Regs) -> bool {
+        if self.ready.remove(&pid) == Some(Self::args(regs)) {
+            return true;
+        }
+        self.scratch.release(pid);
+        false
+    }
+
+    /// Writes an exec into an area of the tracee's memory, or has the tracee map one first.
+    ///
+    /// # Arguments
+    /// * `ctx` - Shared supervisor state.
+    /// * `regs` - Registers at the entry of the exec.
+    /// * `exec` - The path and vector to make it with.
+    ///
+    /// # Returns
+    /// `true` when the thread is to run to the return of the `mmap` it now makes, its registers
+    /// set; else the caller sets them.
+    fn place(&mut self, ctx: &Ctx, regs: &mut Regs, exec: Rewritten) -> bool {
+        let pid = regs.pid();
+        let tgid = ctx.tgid(pid);
+        while let Some(at) = self.scratch.take(tgid, pid, exec.size()) {
+            if exec.place(ctx, regs, at).is_ok() {
+                return false;
+            }
+            self.scratch.drop_area(tgid, at);
+        }
+        let entry = regs.clone();
+        regs.map_instead(Scratch::size(exec.size()));
+        if let Err(e) = regs.commit() {
+            note!(ctx, 1, "pid {pid}: setregs: {}", strerror(e));
+        }
+        self.mapping.insert(pid, (entry, exec));
+        true
+    }
+
+    /// Serves the return of the `mmap` thread `pid` made: writes the exec there and sends the
+    /// thread back to make it, or fails the exec.
+    fn mapped(&mut self, ctx: &Ctx, pid: i32) {
+        let Some((mut entry, exec)) = self.mapping.remove(&pid) else {
+            return;
+        };
+        let done = Regs::fetch(pid).and_then(|mut regs| {
+            let placed = regs.result().and_then(|at| {
+                self.scratch
+                    .add(ctx.tgid(pid), pid, at, Scratch::size(exec.size()));
+                exec.place(ctx, &mut entry, at)
+            });
+            match placed {
+                Ok(()) => {
+                    self.ready.insert(pid, Self::args(&entry));
+                    regs.make_again(&entry);
+                }
+                Err(e) => regs.fail_instead(&entry, e),
+            }
+            regs.commit()
+        });
+        if let Err(e) = done {
+            note!(ctx, 1, "pid {pid}: exec: {}", strerror(e));
+        }
+    }
+
+    /// Follows a new child into the memory it runs in.
+    fn forked(&mut self, parent: i32, child: i32, event: i32) {
+        match event {
+            libc::PTRACE_EVENT_VFORK => self.scratch.share(parent, child),
+            libc::PTRACE_EVENT_FORK => self.scratch.copy(parent, child),
+            _ => {}
+        }
+    }
+
+    /// Ends the exec of process `pid`, made by its thread `former`.
+    fn done(&mut self, pid: i32, former: i32) {
+        self.gone(former);
+        self.gone(pid);
+    }
+
+    /// Forgets a thread or process that is gone, or whose memory an exec replaced.
+    fn gone(&mut self, pid: i32) {
+        self.mapping.remove(&pid);
+        self.ready.remove(&pid);
+        self.scratch.release(pid);
+        self.scratch.forget(pid);
     }
 }
 

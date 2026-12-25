@@ -25,7 +25,7 @@
 //! syscalls the filter notifies (`-0`, `-k`) cannot be served unless the
 //! outer launch already notifies them, and are refused with a message.
 
-use super::{ExecPlan, Trampoline};
+use super::{ArgSource, ExecPlan, Trampoline};
 use crate::cli::{self, CliError, host::Host};
 use crate::config::{Binding, Config};
 use crate::fs::Fs;
@@ -412,7 +412,7 @@ pub fn plan(
         pid,
         libc::AT_FDCWD,
         &command,
-        cmd_argv,
+        ArgSource::Given(cmd_argv),
         true,
         EnvSource::Given(inner_env),
     )?;

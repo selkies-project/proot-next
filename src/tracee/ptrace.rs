@@ -46,6 +46,11 @@ pub fn cont(pid: i32, sig: i32) -> Result<()> {
     check(unsafe { libc::ptrace(libc::PTRACE_CONT, pid, 0, sig as i64) }).map(|_| ())
 }
 
+/// Resumes a tracee stopped in a syscall until that syscall returns.
+pub fn cont_to_exit(pid: i32) -> Result<()> {
+    check(unsafe { libc::ptrace(libc::PTRACE_SYSCALL, pid, 0, 0) }).map(|_| ())
+}
+
 /// Reads the `siginfo` of the signal a tracee is stopped for.
 pub fn getsiginfo(pid: i32) -> Result<libc::siginfo_t> {
     let mut si: libc::siginfo_t = unsafe { std::mem::zeroed() };

@@ -576,6 +576,18 @@ calls into its program with a 32-bit displacement whenever the target is
 less than 4 GiB ahead then aborts once its code cache lands 2 to 4 GiB below
 the program.
 
+With ptrace, the path and the vector of the exec go into memory the tracee
+maps for them: the tracer turns the `execve` into an `mmap`, writes them at its
+return, and sends the thread back to make the exec (`tracee/scratch.rs`).
+Nothing the tracee has is known to be free: below the stack pointer lies the
+program's own memory where a thread runs on a small stack, as Go's does for a
+child that shares its parent's memory until it execs, and nothing at all past
+what the main stack has grown to, which the kernel stopped extending for
+writes from outside in Linux 6.5.  An area stays for the next exec, since such
+a child's lies in its parent.  Only the entries that go before the caller's
+`argv[1..]` are written; the rest of the new pointer array names the caller's
+own strings.
+
 Programs of another class or machine, and every program where `l` does not
 run, have the exec re-targeted at the host path of the guest's dynamic
 loader with the program as its argument (`--argv0` on glibc); that loader is

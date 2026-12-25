@@ -88,6 +88,28 @@ mod arch {
         }
     }
 
+    /// The result register at the return of a syscall.
+    pub fn ret(r: &Raw) -> i64 {
+        match abi(r) {
+            Abi::I386 => r.rax as i32 as i64,
+            _ => r.rax as i64,
+        }
+    }
+
+    /// Puts a thread stopped at a syscall's return back on the instruction that made it, `syscall`
+    /// or `int $0x80`, for syscall `nr`: a `sysenter` returns past an `int $0x80` too, by which
+    /// the kernel restarts it.
+    pub fn repeat(r: &mut Raw, nr: i64) {
+        r.rip = r.rip.wrapping_sub(2);
+        returned(r, nr);
+    }
+
+    /// Makes registers saved at a syscall's entry those of its return with `v`.
+    pub fn returned(r: &mut Raw, v: i64) {
+        r.rax = v as u64;
+        r.orig_rax = u64::MAX;
+    }
+
     pub fn sp(r: &Raw) -> u64 {
         r.rsp
     }
@@ -230,6 +252,33 @@ mod arch {
         }
     }
 
+    /// The result register at the return of a syscall.
+    pub fn ret(r: &Raw) -> i64 {
+        if r.compat {
+            r.regs[0] as i32 as i64
+        } else {
+            r.regs[0] as i64
+        }
+    }
+
+    /// Puts a thread stopped at a syscall's return back on the instruction that made it; the
+    /// number is still in its register.
+    pub fn repeat(r: &mut Raw, _nr: i64) {
+        const THUMB: u64 = 1 << 5;
+        let len = if r.compat && r.pstate & THUMB != 0 { 2 } else { 4 };
+        r.pc = r.pc.wrapping_sub(len);
+        if r.compat {
+            r.regs[15] = r.pc;
+        }
+        r.sysnum_override = None;
+    }
+
+    /// Makes registers saved at a syscall's entry those of its return with `v`.
+    pub fn returned(r: &mut Raw, v: i64) {
+        set_ret(r, v);
+        r.sysnum_override = None;
+    }
+
     pub fn sp(r: &Raw) -> u64 {
         r.sp
     }
@@ -306,6 +355,49 @@ impl Regs {
     /// Sets syscall argument `i` (0..6) in the register the tracee's ABI uses.
     pub fn set_arg(&mut self, i: usize, v: u64) {
         arch::set_arg(&mut self.cur, i, v);
+    }
+
+    /// Has the thread map `len` bytes of private memory in place of the syscall it is entering.
+    pub fn map_instead(&mut self, len: usize) {
+        let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;
+        let args = [
+            0,
+            len as u64,
+            (libc::PROT_READ | libc::PROT_WRITE) as u64,
+            flags as u64,
+            u64::MAX,
+            0,
+        ];
+        let nr = self.abi().mmap_nr();
+        arch::set_sysnum(&mut self.cur, nr);
+        for (i, v) in args.into_iter().enumerate() {
+            arch::set_arg(&mut self.cur, i, v);
+        }
+    }
+
+    /// The result of the syscall the thread is returning from.
+    ///
+    /// # Errors
+    /// The errno it failed with.
+    pub fn result(&self) -> Result<u64> {
+        match arch::ret(&self.cur) {
+            e @ -4095..0 => Err(-e as i32),
+            _ if self.abi().ptr_size() == 4 => Ok(arch::ret(&self.cur) as u32 as u64),
+            v => Ok(v as u64),
+        }
+    }
+
+    /// Has the thread, stopped at the return of a syscall made in place of the one it was
+    /// entering with `entry`, make that one from the start.
+    pub fn make_again(&mut self, entry: &Regs) {
+        self.cur = entry.cur;
+        arch::repeat(&mut self.cur, entry.sysnum());
+    }
+
+    /// Has the thread, stopped as for [`Regs::make_again`], see that syscall fail with `errno`.
+    pub fn fail_instead(&mut self, entry: &Regs, errno: i32) {
+        self.cur = entry.cur;
+        arch::returned(&mut self.cur, -i64::from(errno));
     }
 
     /// Current stack pointer.

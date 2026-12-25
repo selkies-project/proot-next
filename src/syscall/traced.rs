@@ -1,7 +1,7 @@
 //! Handlers for syscalls that take a ptrace stop: the path (or socket
 //! address) is rewritten in the tracee's memory and the syscall proceeds.
 
-use crate::exec::{self, shim};
+use crate::exec::{self, Rewritten, shim};
 use crate::fs::Fs;
 use crate::fs::translate::{detranslate_path, translate, translate_path};
 use crate::note;
@@ -24,7 +24,10 @@ const SUN_PATH_LEN: usize = 108;
 /// # Arguments
 /// * `ctx` - Shared supervisor state.
 /// * `regs` - Registers at the stop; edits are committed by the caller.
-pub fn handle(ctx: &Ctx, regs: &mut Regs) {
+///
+/// # Returns
+/// The exec to make in place of the tracee's, for the tracer to find room for.
+pub fn handle(ctx: &Ctx, regs: &mut Regs) -> Option<Rewritten> {
     let pid = regs.pid();
     ctx.release(pid);
     if let Some(pending) = ctx.procs.shim_pending(ctx.tgid(pid)) {
@@ -38,7 +41,7 @@ pub fn handle(ctx: &Ctx, regs: &mut Regs) {
                 ctx.procs.shim_leave(tgid);
                 exec::finish_pending(ctx, tgid, pending);
             }
-            return;
+            return None;
         }
         if pending.by == pid {
             ctx.procs.shim_leave(tgid);
@@ -57,14 +60,13 @@ pub fn handle(ctx: &Ctx, regs: &mut Regs) {
             );
             regs.fail(e);
         }
-        return;
+        return None;
     }
     // Handlers think in x86_64 terms; other ABIs report their own numbers.
-    let Some((nr, _)) = regs.abi().to_canonical(regs.sysnum()) else {
-        return;
-    };
+    let (nr, _) = regs.abi().to_canonical(regs.sysnum())?;
+    let mut exec = None;
     let r = match nr {
-        EXECVE | EXECVEAT => crate::exec::handle_execve(ctx, regs),
+        EXECVE | EXECVEAT => exec::handle_execve(ctx, regs).map(|e| exec = e),
         CHDIR | CHROOT => rewrite_path_to_object(ctx, fs, regs, 0),
         CONNECT | BIND => rewrite_sockaddr(ctx, fs, regs, nr == CONNECT),
         // Only O_PATH opens arrive here (the filter inspects the flags): their
@@ -91,6 +93,7 @@ pub fn handle(ctx: &Ctx, regs: &mut Regs) {
         );
         regs.fail(e);
     }
+    exec
 }
 
 /// Writes `bytes` plus a NUL onto the tracee's stack and returns the address.
