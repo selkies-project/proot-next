@@ -563,6 +563,8 @@ kept by the walk, since the kernel sees one component of it at a time.
 What a call creates gets the mode the tracee's umask leaves, read from
 `/proc/<tid>/status` and kept for a second or until any tracee calls `umask`; the
 supervisor's own umask is 0 from the first fork on.
+A FIFO that waits for its other end is waited on by a thread of its own where the tracee cannot
+open it itself, never by a worker of the pool.
 A device or a FIFO whose host path is the one the tracee passed is opened by
 the tracee itself: a terminal becomes the controlling one of the session that
 opens it, and `/dev/tty` is the opener's.

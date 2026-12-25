@@ -54,6 +54,12 @@ fn creates(flags: i64) -> bool {
     flags & libc::O_CREAT as i64 != 0 || flags & libc::O_TMPFILE as i64 == libc::O_TMPFILE as i64
 }
 
+/// Whether `open(2)` flags ask for a file that was not there.
+fn exclusive(flags: i64) -> bool {
+    let both = (libc::O_CREAT | libc::O_EXCL) as i64;
+    flags & both == both
+}
+
 /// Whether `open(2)` flags change an existing file, by writing to it or emptying it.
 fn writes(flags: i64) -> bool {
     flags & (libc::O_ACCMODE | libc::O_TRUNC) as i64 != 0
@@ -619,9 +625,8 @@ enum Opening {
 ///
 /// A device is opened by the tracee itself where the kernel takes its path as it is: a
 /// terminal becomes the controlling one of the process that opens it, `/dev/tty` is the
-/// opener's own, and a serial line may wait for its carrier.  So is a FIFO, on which the
-/// tracee and never a worker waits for the other end, through an alias where its path is
-/// not the host's.
+/// opener's own, and a serial line may wait for its carrier.  So is a FIFO that waits for
+/// its other end; where the tracee cannot, a thread of its own waits for it, and never a worker.
 ///
 /// # Arguments
 /// * `r` - The notification.
@@ -642,7 +647,13 @@ fn prepare_open(
     flags: i64,
     deref: bool,
 ) -> Result<Opening> {
-    let kind = resolved.mode_nofollow().ok().map(|m| m & libc::S_IFMT);
+    // A descriptor's `/proc` link is opened as what the descriptor is open on.
+    let looked = if deref && resolved.is_proc_fd_link() {
+        resolved.object(true).map(|(_, mode)| mode)
+    } else {
+        resolved.mode_nofollow()
+    };
+    let kind = looked.ok().map(|m| m & libc::S_IFMT);
     match kind {
         Some(libc::S_IFCHR | libc::S_IFBLK) => {
             if path_addr.is_some() && resolved.host == path {
@@ -651,21 +662,25 @@ fn prepare_open(
             return Ok(Opening::Here(flags));
         }
         Some(libc::S_IFIFO) => {
+            // It is not to be there: the kernel says so before it waits.
+            if exclusive(flags) {
+                return Ok(Opening::Here(flags));
+            }
             // Opened for both, a FIFO waits for no one.
-            let waits =
-                flags & libc::O_NONBLOCK as i64 == 0 && flags & libc::O_ACCMODE as i64 != libc::O_RDWR as i64;
-            if waits && let Some(addr) = path_addr {
+            if flags & libc::O_NONBLOCK as i64 != 0 || flags & libc::O_ACCMODE as i64 == libc::O_RDWR as i64 {
+                return Ok(Opening::Here(flags & !(libc::O_CREAT as i64)));
+            }
+            if let Some(addr) = path_addr {
                 if resolved.host == path {
                     return Ok(Opening::Answered(Outcome::Continue));
                 }
-                if !r.ctx.no_ptrace {
-                    return direct::open_fifo_waiting(r, resolved, flags as i32).map(Opening::Answered);
-                }
-                if let Ok(outcome) = direct::open_fifo_in_tracee(r, path, addr, &resolved.host, !deref) {
+                if r.ctx.trap_mode()
+                    && let Ok(outcome) = direct::open_fifo_in_tracee(r, addr, &resolved.host)
+                {
                     return Ok(Opening::Answered(outcome));
                 }
             }
-            return Ok(Opening::Here(flags & !(libc::O_CREAT as i64)));
+            return direct::open_fifo_waiting(r, resolved, flags as i32).map(Opening::Answered);
         }
         _ => {}
     }
@@ -692,7 +707,7 @@ fn refuse_directory_name(r: &Req, dirfd: i32, path: &[u8], flags: i64) -> Result
     if flags & libc::O_CREAT as i64 == 0 || !path.ends_with(b"/") {
         return Ok(());
     }
-    let dots = if flags & libc::O_EXCL as i64 != 0 {
+    let dots = if exclusive(flags) {
         libc::EEXIST
     } else {
         libc::EISDIR
@@ -720,8 +735,7 @@ fn do_open(r: &Req, dirfd: i32, path: &[u8], path_addr: u64, flags: i64, mode: i
         return direct::do_open_path(r, dirfd, path, path_addr, flags);
     }
     refuse_directory_name(r, dirfd, path, flags)?;
-    let o_excl_create = flags & libc::O_CREAT as i64 != 0 && flags & libc::O_EXCL as i64 != 0;
-    let deref = flags & libc::O_NOFOLLOW as i64 == 0 && !o_excl_create;
+    let deref = flags & libc::O_NOFOLLOW as i64 == 0 && !exclusive(flags);
     let cloexec = flags & libc::O_CLOEXEC as i64 != 0;
     retrying(|| {
         let resolved = r.translate_within(dirfd, path, deref, creating(flags))?;
@@ -1060,8 +1074,7 @@ fn do_openat2(r: &Req) -> Result<Outcome> {
         flags &= !(libc::O_PATH as i64);
     }
     refuse_directory_name(r, r.dirfd(0), &path, flags)?;
-    let o_excl_create = flags & libc::O_CREAT as i64 != 0 && flags & libc::O_EXCL as i64 != 0;
-    let deref = flags & libc::O_NOFOLLOW as i64 == 0 && !o_excl_create;
+    let deref = flags & libc::O_NOFOLLOW as i64 == 0 && !exclusive(flags);
     // A lookup the caller restricted keeps its own path, which an alias would take outside it.
     let path_addr = (resolve == 0 && !stands_in).then(|| r.arg(1));
     let makes = creates(flags);

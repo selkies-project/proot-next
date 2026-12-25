@@ -3956,6 +3956,48 @@ fn readers_waiting_on_bound_fifos_leave_the_supervisor_serving() {
     );
 }
 
+/// An open that waits on a FIFO holds no worker, whatever its flags and by whatever path
+/// (`tests/probes/fifos.c`; its native output is the answer): four `openat2`s held to a limit, or
+/// opens through a descriptor's link, stopped every guest, four plain ones without ptrace for two
+/// seconds, and one with `O_EXCL` waited under ptrace where the file was there.
+#[test]
+fn opens_that_wait_on_a_fifo_hold_up_no_one_else() {
+    let tmp = tmpdir("fifos");
+    let d = tmp.path().to_path_buf();
+    let bin = compile_probe("fifos", &d);
+    let empty = |name: &str| {
+        let dir = d.join(name);
+        std::fs::create_dir(&dir).unwrap();
+        dir
+    };
+    let want = stdout(&Command::new(&bin).arg(empty("native")).output().unwrap());
+    assert!(want.ends_with("/proc/self/fd: after a signal: EINTR"), "{want}");
+    let mut modes = vec![("PROOT_NO_PTRACE", "1")];
+    if cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
+        modes.push(("PROOT_GUEST_STUB", "force"));
+    }
+    if !no_ptrace_suite() {
+        modes.push(("PROOT_NO_PTRACE", "0"));
+    }
+    for (key, value) in modes {
+        let bind = format!("{}:/mnt", empty(&format!("{key}{value}")).display());
+        let o = Command::new("timeout")
+            .args(["-s", "KILL", "40"])
+            .arg(proot())
+            .env(key, value)
+            .args(["-r", "/", "-b", &bind, bin.to_str().unwrap(), "/mnt"])
+            .stdin(Stdio::null())
+            .output()
+            .expect("spawn proot");
+        assert_eq!(
+            stdout(&o),
+            want,
+            "{key}={value}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+    }
+}
+
 /// A FIFO reached through a binding opens once its other end does, in every mode: for a reader
 /// and for a writer, whichever comes first, with an idle writer and one already gone, and with
 /// data whole; the descriptors block, and a signal ends the wait.

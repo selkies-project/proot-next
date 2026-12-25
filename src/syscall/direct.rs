@@ -38,7 +38,7 @@ use crate::exec::nested::EnvSource;
 use crate::exec::program::Named;
 use crate::exec::shim::Trapped;
 use crate::exec::{self, ArgSource, ExecPlan, shim};
-use crate::fs::canon::{RETRY, Resolved};
+use crate::fs::canon::{RETRY, Resolved, fd_path};
 use crate::fs::translate::{link_target, read_link};
 use crate::guest_stub::layout;
 use crate::note;
@@ -891,37 +891,27 @@ fn do_inotify_add_watch(r: &Req) -> Result<Outcome> {
     transient_rewrite(r, r.arg(1), &orig, &resolved.host, form)
 }
 
-/// Opens a FIFO in the tracee rather than in the supervisor: the tracee's path is rewritten to
-/// a transient alias of `host`, so the kernel opens it in the tracee, which waits there for the
-/// other end as it would without proot, and no worker serving every tracee waits with it.
+/// Has a tracee of the guest-stub mode open a FIFO itself: the path its stub staged is
+/// replaced by the host's, and the kernel waits there for the other end as it would natively.
 ///
 /// # Arguments
 /// * `r` - The notification.
-/// * `path` - Path as the tracee passed it.
-/// * `path_addr` - Where that string lives in the tracee.
+/// * `path_addr` - Where the staged path is.
 /// * `host` - The FIFO's host path.
-/// * `nofollow` - Whether the open does not follow a final symlink, which an alias to the
-///   parent then keeps.
-pub fn open_fifo_in_tracee(
-    r: &Req,
-    path: &[u8],
-    path_addr: u64,
-    host: &[u8],
-    nofollow: bool,
-) -> Result<Outcome> {
-    let mut orig = path.to_vec();
-    orig.push(0);
-    let form = if nofollow { Form::Dir } else { Form::File };
-    transient_rewrite(r, path_addr, &orig, host, form)
+///
+/// # Errors
+/// As [`rewrite_staged`].
+pub fn open_fifo_in_tracee(r: &Req, path_addr: u64, host: &[u8]) -> Result<Outcome> {
+    rewrite_staged(r, path_addr, host)
 }
 
-/// Opens a FIFO for a tracee under ptrace, waiting for the other end on a thread of its own.
+/// Opens a FIFO for a tracee, waiting for the other end on a thread of its own: a few readers
+/// of idle FIFOs would otherwise hold every worker, and no call of any tracee would be served.
 ///
-/// The alias [`open_fifo_in_tracee`] rewrites a path to is a name in the directory the
-/// no-ptrace modes pin, which a traced process is not in.  The thread opens without blocking
-/// and attempts again until the kernel would have let the open return: a reader is open, and
-/// counted as one, from the start, and waits for a writer to have come; a writer is refused
-/// with `ENXIO` until a reader has.  A signal due to the tracee ends the wait, as natively.
+/// The thread opens without blocking and attempts again until the kernel would have let the
+/// open return: a reader is open, and counted as one, from the start, and waits for a writer to
+/// have come; a writer is refused with `ENXIO` until a reader has.  A signal due to the tracee
+/// ends the wait, as natively.
 ///
 /// # Arguments
 /// * `r` - The notification, answered by the thread.
@@ -929,13 +919,10 @@ pub fn open_fifo_in_tracee(
 /// * `flags` - Host-form open flags, `O_RDONLY` or `O_WRONLY`.
 ///
 /// # Errors
-/// The errno of reaching the FIFO or starting the thread.
+/// The errno of reaching the FIFO or starting the thread, or [`RETRY`].
 pub fn open_fifo_waiting(r: &Req, resolved: &Resolved, flags: i32) -> Result<Outcome> {
-    let (pin, path) = match resolved.pinned_object() {
-        Some((fd, path)) => (Some(fd), path),
-        None => (None, resolved.host.clone()),
-    };
-    let path = CString::new(path).map_err(|_| libc::EINVAL)?;
+    let (pin, _) = resolved.object(true)?;
+    let path = fd_path(&pin);
     let (listener, id, tid) = (r.listener, r.id, r.pid);
     std::thread::Builder::new()
         .name("fifo".into())
