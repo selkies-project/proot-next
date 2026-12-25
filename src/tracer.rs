@@ -11,7 +11,7 @@
 //! stops are forwarded unchanged, the arguments of the syscall they interrupt
 //! the guest's own again.
 
-use crate::exec::Rewritten;
+use crate::exec::{Answer, Exe, Rewritten};
 use crate::note;
 use crate::state::Ctx;
 use crate::sys::{errno, strerror};
@@ -105,8 +105,8 @@ pub fn run(ctx: &Arc<Ctx>, root: i32) -> i32 {
                         cont(ctx, pid, 0);
                         continue;
                     }
-                    if let Some(exec) = traced::handle(ctx, &mut regs)
-                        && execs.place(ctx, &mut regs, exec)
+                    if let Some(answer) = traced::handle(ctx, &mut regs)
+                        && execs.start(ctx, &mut regs, answer)
                     {
                         if let Err(e) = ptrace::cont_to_exit(pid)
                             && e != libc::ESRCH
@@ -143,7 +143,7 @@ pub fn run(ctx: &Arc<Ctx>, root: i32) -> i32 {
                 // nothing yet: one that is not the object the view resolved for
                 // the exec, a parent swapped since, is killed here.
                 let former = ptrace::geteventmsg(pid).map_or(pid, |former| former as i32);
-                execs.done(pid, former);
+                execs.done(ctx, pid, former);
                 moved.remove(&pid);
                 if former != pid {
                     ctx.forget(former);
@@ -296,6 +296,8 @@ struct Execs {
     mapping: HashMap<i32, (Regs, Rewritten)>,
     /// Threads sent back to make the exec again, with the path and vector it now names.
     ready: HashMap<i32, [u64; 3]>,
+    /// The program each thread's exec under way loads.
+    loading: HashMap<i32, Exe>,
 }
 
 impl Execs {
@@ -311,7 +313,31 @@ impl Execs {
             return true;
         }
         self.scratch.release(pid);
+        self.loading.remove(&pid);
         false
+    }
+
+    /// Lets an exec go on.
+    ///
+    /// # Arguments
+    /// * `ctx` - Shared supervisor state.
+    /// * `regs` - Registers at its entry.
+    /// * `answer` - How it is to be made.
+    ///
+    /// # Returns
+    /// As [`Execs::place`].
+    fn start(&mut self, ctx: &Ctx, regs: &mut Regs, answer: Answer) -> bool {
+        match answer {
+            Answer::Checked => false,
+            Answer::AsAsked(exe) => {
+                self.loading.insert(regs.pid(), exe);
+                false
+            }
+            Answer::Instead(exe, exec) => {
+                self.loading.insert(regs.pid(), exe);
+                self.place(ctx, regs, exec)
+            }
+        }
     }
 
     /// Writes an exec into an area of the tracee's memory, or has the tracee map one first.
@@ -378,7 +404,10 @@ impl Execs {
     }
 
     /// Ends the exec of process `pid`, made by its thread `former`.
-    fn done(&mut self, pid: i32, former: i32) {
+    fn done(&mut self, ctx: &Ctx, pid: i32, former: i32) {
+        if let Some(exe) = self.loading.remove(&former) {
+            exe.record(ctx, pid);
+        }
         self.gone(former);
         self.gone(pid);
     }
@@ -387,6 +416,7 @@ impl Execs {
     fn gone(&mut self, pid: i32) {
         self.mapping.remove(&pid);
         self.ready.remove(&pid);
+        self.loading.remove(&pid);
         self.scratch.release(pid);
         self.scratch.forget(pid);
     }

@@ -25,6 +25,7 @@
 //! syscalls the filter notifies (`-0`, `-k`) cannot be served unless the
 //! outer launch already notifies them, and are refused with a message.
 
+use super::program::Named;
 use super::{ArgSource, ExecPlan, Trampoline};
 use crate::cli::{self, CliError, host::Host};
 use crate::config::{Binding, Config};
@@ -410,10 +411,8 @@ pub fn plan(
         ctx,
         &nested,
         pid,
-        libc::AT_FDCWD,
-        &command,
+        Named::path(&command),
         ArgSource::Given(cmd_argv),
-        true,
         EnvSource::Given(inner_env),
     )?;
     if let Some(t) = plan.trampoline.as_mut() {

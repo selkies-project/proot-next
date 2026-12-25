@@ -21,13 +21,15 @@ static char self[4096], dir[2048], *env[] = {"EXECCASES=show", NULL};
 // What a started program was given: this probe with EXECCASES in its environment.
 static int show(int argc, char **argv) {
     size_t bytes = 0;
+    char exe[4096] = "";
+    readlink("/proc/self/exe", exe, sizeof exe - 1);
     printf("argc %d", argc);
     for (int i = 0; i < argc; i++) {
         bytes += strlen(argv[i]) + 1;
         if (i < 14 && strlen(argv[i]) < 300)
             printf(" [%s]", argv[i]);
     }
-    printf(" bytes %zu\n", bytes);
+    printf(" bytes %zu exe %s\n", bytes, exe);
     return 0;
 }
 
@@ -47,6 +49,14 @@ static char *repeat(char c, size_t n) {
     memset(s, c, n);
     s[n] = 0;
     return s;
+}
+
+static int run_at(int dirfd, const char *path, char **argv, int flags) {
+    long rc = syscall(SYS_execveat, dirfd, path, argv, env, flags);
+    if (rc < 0)
+        return failed("execveat");
+    printf("returned %ld\n", rc);
+    return 0;
 }
 
 // A vector of `n` entries of `len` bytes.
@@ -93,6 +103,24 @@ static char *copy(const char *name, const char *from, const char *to, int mode) 
     if (from && (at = memmem(data, st.st_size, from, strlen(from))))
         memcpy(at, to, strlen(to));
     return file(name, data, st.st_size, mode);
+}
+
+// A memfd that holds the file at `path`.
+static int memfd(const char *path, int flags) {
+    int fd = memfd_create("cases", flags), from = open(path, O_RDONLY);
+    char data[65536];
+    ssize_t n;
+    while ((n = read(from, data, sizeof data)) > 0)
+        if (write(fd, data, n) != n)
+            failed("write");
+    close(from);
+    return fd;
+}
+
+static const char *fd_path(const char *in, int fd) {
+    static char path[64];
+    snprintf(path, sizeof path, "%s/%d", in, fd);
+    return path;
 }
 
 static char **shared_argv;
@@ -211,6 +239,87 @@ static int one(const char *name) {
             failed("open");
         run(p, two);
     }
+    CASE("at-program") {
+        copy("p", NULL, NULL, 0755);
+        run_at(open(dir, O_PATH), "p", two, 0);
+    }
+    CASE("at-script") {
+        text("s", "#!/bin/cat\nthe script\n", 0755);
+        run_at(open(dir, O_RDONLY), "s", (char *[]){"zero", NULL}, 0);
+    }
+    CASE("at-absolute") run_at(open("/etc", O_RDONLY), self, two, 0);
+    CASE("at-absolute-short") run_at(open("/etc", O_RDONLY), "/bin/echo", two, 0);
+    CASE("at-absolute-no-directory") run_at(-1, self, two, 0);
+    CASE("at-nothing") run_at(-1, "p", two, 0);
+    CASE("at-file") run_at(open(self, O_RDONLY), "p", two, 0);
+    CASE("at-keeps-the-directory") {
+        int fd = open(dir, O_RDONLY);
+        copy("p", NULL, NULL, 0755);
+        run_at(fd, "../../../../../../../../../../../bin/ls",
+               (char *[]){"ls", (char *)fd_path("/proc/self/fd", fd), NULL}, 0);
+    }
+    CASE("at-link") {
+        symlink(self, in("link"));
+        run_at(open(dir, O_RDONLY), "link", two, 0);
+    }
+    CASE("at-link-nofollow") {
+        symlink(self, in("link"));
+        run_at(open(dir, O_RDONLY), "link", two, AT_SYMLINK_NOFOLLOW);
+    }
+    CASE("at-program-nofollow") {
+        copy("p", NULL, NULL, 0755);
+        run_at(open(dir, O_RDONLY), "p", two, AT_SYMLINK_NOFOLLOW);
+    }
+    CASE("at-unknown-flag") run_at(AT_FDCWD, self, two, 0x40000);
+    CASE("at-check") run_at(AT_FDCWD, self, two, 0x10000);
+    CASE("at-check-refused") run_at(AT_FDCWD, copy("p", NULL, NULL, 0644), two, 0x10000);
+    CASE("at-empty-without-flag") run_at(open(self, O_RDONLY), "", two, 0);
+    CASE("fd-program") run_at(open(self, O_RDONLY | O_CLOEXEC), "", two, AT_EMPTY_PATH);
+    CASE("fd-program-by-path-only") run_at(open(self, O_PATH | O_CLOEXEC), "", two, AT_EMPTY_PATH);
+    CASE("fd-refused") run_at(open(copy("p", NULL, NULL, 0644), O_RDONLY), "", two, AT_EMPTY_PATH);
+    CASE("fd-link") {
+        symlink(self, in("link"));
+        run_at(open(in("link"), O_PATH | O_NOFOLLOW), "", two, AT_EMPTY_PATH);
+    }
+    CASE("fd-directory") run_at(open(dir, O_RDONLY), "", two, AT_EMPTY_PATH);
+    CASE("fd-cwd") run_at(AT_FDCWD, "", two, AT_EMPTY_PATH);
+    CASE("fd-none") run_at(77, "", two, AT_EMPTY_PATH);
+    CASE("fd-pipe") {
+        int fds[2];
+        pipe(fds);
+        run_at(fds[0], "", two, AT_EMPTY_PATH);
+    }
+    CASE("fd-memfd") run_at(memfd(self, 0), "", two, AT_EMPTY_PATH);
+    CASE("fd-memfd-cloexec") run_at(memfd(self, MFD_CLOEXEC), "", two, AT_EMPTY_PATH);
+    CASE("fd-memfd-script") {
+        int fd = memfd(text("s", "#!/bin/cat\nthe script\n", 0755), 0);
+        unlink(in("s"));
+        run_at(fd, "", (char *[]){"zero", NULL}, AT_EMPTY_PATH);
+    }
+    CASE("fd-deleted") {
+        int fd = open(copy("p", NULL, NULL, 0755), O_RDONLY | O_CLOEXEC);
+        unlink(in("p"));
+        run_at(fd, "", two, AT_EMPTY_PATH);
+    }
+    CASE("link-program") run(fd_path("/proc/self/fd", open(self, O_RDONLY)), two);
+    CASE("link-program-dev") run(fd_path("/dev/fd", open(self, O_RDONLY)), two);
+    CASE("link-memfd") {
+        int fd = memfd(self, 0), ro = open(fd_path("/proc/self/fd", fd), O_RDONLY);
+        close(fd);
+        run(fd_path("/proc/self/fd", ro), two);
+    }
+    CASE("link-exe") run("/proc/self/exe", two);
+    CASE("link-exe-of-a-memfd") {
+        // The memfd's program is this probe again, which runs the case below.
+        env[0] = "EXECCASES=again";
+        run_at(memfd(self, MFD_CLOEXEC), "", two, AT_EMPTY_PATH);
+    }
+    CASE("exe-after-a-failure") {
+        char exe[4096] = "";
+        execve(copy("p", NULL, NULL, 0755), vector(30, 100000), env);
+        readlink("/proc/self/exe", exe, sizeof exe - 1);
+        printf("%s, exe %s\n", strerrorname_np(errno), exe);
+    }
     CASE("noexec-mount") {
         char at[100];
         snprintf(at, sizeof at, "/dev/shm/execcases-%d", getpid());
@@ -236,7 +345,10 @@ static int one(const char *name) {
 }
 
 int main(int argc, char **argv) {
-    if (getenv("EXECCASES"))
+    char *how = getenv("EXECCASES");
+    if (how && !strcmp(how, "again"))
+        return run("/proc/self/exe", argv);
+    if (how)
         return show(argc, argv);
     self[readlink("/proc/self/exe", self, sizeof self - 1)] = 0;
     snprintf(dir, sizeof dir, "%s", argv[1]);

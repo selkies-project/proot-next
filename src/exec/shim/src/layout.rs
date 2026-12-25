@@ -150,6 +150,10 @@ pub const HELLO: i64 = HELLO32;
 /// staged.
 pub const EXEC_TRUNCATED_ARG: usize = 5;
 
+/// Flag of `execveat` by which it only says whether the exec could be made (Linux 6.14), which the
+/// supervisor then answers with 0 instead of a descriptor.
+pub const AT_EXECVE_CHECK: usize = 0x10000;
+
 /// Name of the 32-bit trampoline in the alias directory, next to `e`.
 pub const SHIM32_NAME: &str = "e32";
 

@@ -144,7 +144,8 @@ change registers, only answer, continue, or install a descriptor, so
   kernel's errno (a shell depends on `ENOEXEC` to run `#!`-less scripts
   itself; `binfmt_misc` entries are matched the kernel's way).  `execveat`
   with `AT_EMPTY_PATH` replaces the descriptor with one on the trampoline;
-  a dirfd-relative path also replaces the dirfd with the alias directory.
+  a path given with a dirfd is replaced by `/proc/self/cwd/e`, or where it is
+  too short for that by `e` with the dirfd replaced by the alias directory.
 * `inotify_add_watch` and the `O_PATH` opens that cannot be served with a
   read-only descriptor (sockets, devices, unreadable files, symlinks with
   `O_NOFOLLOW`; `O_DIRECTORY` on anything else is `ENOTDIR` before that, which
@@ -589,6 +590,13 @@ a child's lies in its parent.  Only the entries that go before the caller's
 `argv[1..]` are written; the rest of the new pointer array names the caller's
 own strings.
 
+A program named by a descriptor, through `AT_EMPTY_PATH` or its `/proc` link,
+goes by the path that leads to the open file.  Where none does, for a memfd or a
+file deleted since, the supervisor holds the file open for the program's life and
+the plan names its own link to it, `/proc/<supervisor>/fd/<n>`, which outlives
+the descriptor the exec may close; `/proc/self/exe` resolves to the same file and
+reads as the kernel names it.
+
 Programs of another class or machine, and every program where `l` does not
 run, have the exec re-targeted at the host path of the guest's dynamic
 loader with the program as its argument (`--argv0` on glibc); that loader is
@@ -715,8 +723,6 @@ lookups.
   answered from our own record and `cmdline` is served, but a tool outside
   the guest sees the alias.  A glibc older than 2.33 in a rootfs loses
   `--argv0`, and with it the resolved `$ORIGIN`.
-* `execveat` of a memfd (`AT_EMPTY_PATH` on a descriptor without a path)
-  fails; PRoot refuses it too.
 * bwrap: `--dev` binds the host `/dev`; `--uid/--gid`, `--unshare-*` and the
   capability options are no-ops; `--hostname` only affects `uname`, and not
   at all in a nested launch under an outer launch without `-k` or

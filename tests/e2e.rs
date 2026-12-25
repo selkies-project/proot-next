@@ -830,6 +830,62 @@ fn an_exec_of_a_file_open_for_writing_is_refused() {
     );
 }
 
+/// `execveat` finds its program as the kernel does: a script's interpreter is given a path it can
+/// open from its own directory, an absolute path is looked up whatever the descriptor is on, a
+/// symlink is refused under `AT_SYMLINK_NOFOLLOW`, and so is a flag there is none of.
+#[test]
+fn execveat_finds_its_program_as_the_kernel_does() {
+    exec_cases(
+        &[
+            "at-program",
+            "at-script",
+            "at-absolute",
+            "at-absolute-short",
+            "at-absolute-no-directory",
+            "at-nothing",
+            "at-file",
+            "at-link",
+            "at-link-nofollow",
+            "at-program-nofollow",
+            "at-unknown-flag",
+            "at-check",
+            "at-check-refused",
+            "at-empty-without-flag",
+        ],
+        "at-link-nofollow: execveat: ELOOP",
+    );
+}
+
+/// A program is run by its descriptor, with `execveat` or through `/proc/self/fd` and `/dev/fd`,
+/// whether or not a path leads to it: such an exec was killed under ptrace and refused elsewhere,
+/// and a memfd's or a deleted file's failed.  `/proc/self/exe` then names it, and runs it again.
+#[test]
+fn a_program_runs_by_its_descriptor() {
+    exec_cases(
+        &[
+            "fd-program",
+            "fd-program-by-path-only",
+            "fd-refused",
+            "fd-link",
+            "fd-directory",
+            "fd-cwd",
+            "fd-none",
+            "fd-pipe",
+            "fd-memfd",
+            "fd-memfd-cloexec",
+            "fd-memfd-script",
+            "fd-deleted",
+            "link-program",
+            "link-program-dev",
+            "link-memfd",
+            "link-exe",
+            "link-exe-of-a-memfd",
+            "exe-after-a-failure",
+        ],
+        "fd-memfd: argc 2",
+    );
+}
+
 /// A program that asks for an executable stack gets it from the loader too, as one with GCC's
 /// nested functions needs: it died of SIGSEGV calling one (`tests/probes/execstack.c`).
 #[test]

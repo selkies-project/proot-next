@@ -1196,7 +1196,8 @@ unsafe fn exec(nr: isize, a: [usize; 6]) -> isize {
     b[envp] = e;
     let mail = notify(nr, b);
     release(slot);
-    if mail < 0 {
+    let checked = nr == libc::SYS_execveat as isize && a[4] & layout::AT_EXECVE_CHECK != 0;
+    if mail < 0 || checked {
         return mail;
     }
     let rc = sys(

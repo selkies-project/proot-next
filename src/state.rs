@@ -203,11 +203,6 @@ impl Ctx {
         self.procs.info(tid)
     }
 
-    /// Records the executable the process of thread `tid` is now running.
-    pub fn set_exe(&self, tid: i32, guest: Vec<u8>, host: Vec<u8>) {
-        self.procs.set_exe(tid, guest, host);
-    }
-
     /// The virtual identity of the process of thread `tid` (root until changed).
     pub fn ids(&self, tid: i32) -> Ids {
         self.procs.ids(tid)

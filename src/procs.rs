@@ -115,6 +115,9 @@ pub struct TraceeInfo {
     pub exe_guest: Option<Vec<u8>>,
     /// Host path actually executed, for diagnostics.
     pub exe_host: Option<Vec<u8>>,
+    /// The executable, or the script it runs, held open where no path leads to it: a memfd, or a
+    /// file deleted before its exec, which then goes by the supervisor's `/proc` link to it.
+    pub exe_file: Option<Arc<OwnedFd>>,
     /// Working directory, kept here without ptrace (the kernel's own cwd is then
     /// pinned to the supervisor's alias directory).
     pub cwd: Option<Cwd>,
@@ -153,6 +156,8 @@ pub struct PendingExec {
     pub guest: Vec<u8>,
     /// Host path handed to the kernel.
     pub host: Vec<u8>,
+    /// What becomes [`TraceeInfo::exe_file`].
+    pub file: Option<Arc<OwnedFd>>,
     /// The path string rewritten for the exec, in the process's own memory or in that of
     /// the parent it was `vfork`ed from.
     pub restore: Option<Place>,
@@ -385,8 +390,15 @@ impl ProcTable {
     }
 
     /// Records the executable the process of `tid` now runs.
-    pub fn set_exe(&self, tid: i32, guest: Vec<u8>, host: Vec<u8>) {
+    ///
+    /// # Arguments
+    /// * `tid` - Thread or process id.
+    /// * `guest` - Canonical guest path of the executable.
+    /// * `host` - Its host path.
+    /// * `file` - What of the exec is held open, see [`TraceeInfo::exe_file`].
+    pub fn set_exe(&self, tid: i32, guest: Vec<u8>, host: Vec<u8>, file: Option<Arc<OwnedFd>>) {
         self.update(tid, |t| {
+            t.exe_file = file;
             t.exe_guest = Some(guest);
             t.exe_host = Some(host);
             t.undumpable = false;
@@ -842,7 +854,7 @@ mod tests {
     fn eager_table_copies_on_fork_and_forgets() {
         let me = std::process::id() as i32;
         let t = ProcTable::new(false);
-        t.set_exe(me, b"/bin/x".to_vec(), b"/host/x".to_vec());
+        t.set_exe(me, b"/bin/x".to_vec(), b"/host/x".to_vec(), None);
         t.fork(me, 4_000_001);
         assert_eq!(t.exe_of(4_000_001), Some(b"/bin/x".to_vec()));
         t.forget(4_000_001);
@@ -983,6 +995,7 @@ mod tests {
                 by: 7,
                 guest: b"/bin/true".to_vec(),
                 host: b"/r/bin/true".to_vec(),
+                file: None,
                 restore: None,
                 enter: None,
                 cmdline_prefix: None,

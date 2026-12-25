@@ -1284,6 +1284,8 @@ fn readlink_target(r: &Req, dirfd: i32, path: &[u8]) -> Result<Vec<u8>> {
     }
     Ok(match proc_magic_link(&guest) {
         Some((pid, true)) => match r.ctx.tracee(pid).exe_guest {
+            // A program without a path goes by our descriptor, whose link names it.
+            Some(exe) if crate::exec::program::is_held(&exe) => detranslate_path(r.fs(), &read_link(&exe)?),
             Some(exe) => exe,
             None => detranslate_path(r.fs(), &read()?),
         },

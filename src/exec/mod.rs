@@ -42,7 +42,7 @@ pub mod program;
 pub mod shebang;
 pub mod shim;
 
-use crate::fs::translate::{detranslate_path, guest_dirfd_path, translate};
+use crate::fs::translate::translate;
 use crate::procs::PendingExec;
 use crate::state::{Ctx, View};
 use crate::sys::Result;
@@ -51,8 +51,9 @@ use crate::tracee::mem::MAX_ARG_STRLEN;
 use crate::tracee::regs::Regs;
 use elf::FileKind;
 use nested::EnvSource;
-use program::Program;
+use program::{Named, Program};
 use std::collections::HashMap;
+use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Component;
 use std::sync::{Arc, Mutex};
@@ -88,6 +89,9 @@ pub struct ExecPlan {
     pub guest_prog: Vec<u8>,
     /// Host path of the program (after `#!` expansion).
     pub host_prog: Vec<u8>,
+    /// Files the paths above lead to through the supervisor's own descriptors, held open for
+    /// the program's life: a program without a path, or a script whose interpreter reads it.
+    pub file: Option<Arc<OwnedFd>>,
     /// Whether the program's format was recognized (ELF or `#!`).
     pub understood: bool,
     /// Process setup the trampoline carries out before the exec (a nested
@@ -160,6 +164,7 @@ impl ExecPlan {
             changed: true,
             guest_prog: Vec::new(),
             host_prog: Vec::new(),
+            file: None,
             understood: true,
             trampoline: Some(trampoline),
             user_path: Vec::new(),
@@ -237,8 +242,7 @@ fn read_arg(ctx: &Ctx, pid: u32, addr: u64) -> Result<Vec<u8>> {
 /// executable, so one that accepts `--argv0` gets the canonical path and the
 /// name as typed separately; one without it uses the path as `argv[0]`, on
 /// which multi-call binaries (busybox) dispatch, so it gets the name as
-/// typed unless that name is dirfd-relative and meaningless after the
-/// rewrite.
+/// typed.
 ///
 /// Either loader is reached through an alias named as the tracee named the
 /// program, which is where the kernel takes `comm` from, so a script keeps
@@ -252,26 +256,16 @@ fn read_arg(ctx: &Ctx, pid: u32, addr: u64) -> Result<Vec<u8>> {
 /// # Arguments
 /// * `ctx` - Shared supervisor state.
 /// * `pid` - Tracee thread id.
-/// * `dirfd` - Base of a relative `user_path`.
-/// * `user_path` - Program path as the tracee passed it.
+/// * `named` - The program as the tracee named it.
 /// * `argv` - The tracee's argument vector.
-/// * `deref_final` - Follow a symlink in the final component of the program path.
 /// * `env` - The tracee's environment, read only for a nested launch.
 ///
 /// # Errors
 /// The errno the kernel would refuse the exec with, but for a format the plan does not
 /// understand: `understood` is false then, and the kernel is left to judge it.
-pub fn plan(
-    ctx: &Ctx,
-    pid: u32,
-    dirfd: i32,
-    user_path: &[u8],
-    argv: ArgSource,
-    deref_final: bool,
-    env: EnvSource,
-) -> Result<ExecPlan> {
+pub fn plan(ctx: &Ctx, pid: u32, named: Named, argv: ArgSource, env: EnvSource) -> Result<ExecPlan> {
     let view = ctx.view(pid as i32);
-    plan_in(ctx, &view, pid, dirfd, user_path, argv, deref_final, env)
+    plan_in(ctx, &view, pid, named, argv, env)
 }
 
 /// [`plan`] in a given view.
@@ -280,23 +274,18 @@ pub fn plan(
 /// * `ctx` - Shared supervisor state.
 /// * `view` - The view to translate in.
 /// * `pid` - Tracee thread id.
-/// * `dirfd` - Base of a relative `user_path`.
-/// * `user_path` - Program path as the tracee passed it.
+/// * `named` - The program as the tracee named it.
 /// * `args` - The tracee's argument vector.
-/// * `deref_final` - Follow a symlink in the final component of the program path.
 /// * `env` - The tracee's environment, read only for a nested launch.
 ///
 /// # Errors
 /// As [`plan`].
-#[allow(clippy::too_many_arguments)]
 pub fn plan_in(
     ctx: &Ctx,
     view: &View,
     pid: u32,
-    dirfd: i32,
-    user_path: &[u8],
+    named: Named,
     args: ArgSource,
-    deref_final: bool,
     env: EnvSource,
 ) -> Result<ExecPlan> {
     let fs = &view.fs;
@@ -306,8 +295,14 @@ pub fn plan_in(
     let mut argv = vec![first.unwrap_or_default()];
 
     // 1. Program path, then #! expansion.
-    let mut prog = Program::find(fs, pid, dirfd, user_path, deref_final)?;
-    let mut argv0_user = user_path.to_vec();
+    let mut prog = named.find(fs, pid)?;
+    let user_path = match &prog.file {
+        // Named by its descriptor alone, and nameless: what a script's interpreter can open.
+        Some(_) if named.path.is_empty() && matches!(prog.kind, FileKind::Shebang(_)) => prog.host.clone(),
+        _ => named.name(fs, pid)?,
+    };
+    let mut file = prog.file.take();
+    let mut argv0_user = user_path.clone();
     let mut depth = 0;
     while let FileKind::Shebang(line) = &prog.kind {
         if depth == MAX_SHEBANG_DEPTH {
@@ -325,19 +320,21 @@ pub fn plan_in(
         argv = new_argv;
         argv0_user = sb.interp.clone();
         prog = Program::find(fs, pid, libc::AT_FDCWD, &sb.interp, true)?;
+        file = file.or(prog.file.take());
     }
     let Program {
         host: host_prog,
+        guest: guest_prog,
         identity: prog_identity,
         kind,
+        ..
     } = prog;
 
     // 2. Decide what the kernel should load.
-    let guest_prog = detranslate_path(fs, &host_prog);
     let understood = matches!(kind, FileKind::Elf64(_) | FileKind::Elf32(_));
     if let Some(front) = nested::detect(
         &host_prog,
-        user_path,
+        &user_path,
         &guest_prog,
         &argv[0],
         understood && depth == 0,
@@ -352,14 +349,14 @@ pub fn plan_in(
         FileKind::Elf64(info) | FileKind::Elf32(info) => match (info.interp, loader) {
             (Some(interp), Some(loader)) => {
                 program::check(&translate(fs, pid, libc::AT_FDCWD, &interp, true)?.host)?;
-                let alias = loader_alias(loader.as_os_str().as_bytes(), exec_name(user_path, &guest_prog))
+                let alias = loader_alias(loader.as_os_str().as_bytes(), exec_name(&user_path, &guest_prog))
                     .unwrap_or_else(|| loader.as_os_str().as_bytes().to_vec());
-                let execfn = if user_path.is_empty() {
-                    guest_prog.clone()
-                } else {
-                    user_path.to_vec()
-                };
-                let mut v = vec![alias.clone(), guest_prog.clone(), execfn, argv[0].clone()];
+                let mut v = vec![
+                    alias.clone(),
+                    guest_prog.clone(),
+                    user_path.clone(),
+                    argv[0].clone(),
+                ];
                 v.extend(argv[1..].iter().cloned());
                 changed = true;
                 (alias, v)
@@ -375,16 +372,14 @@ pub fn plan_in(
                     v.push(b"--argv0".to_vec());
                     v.push(argv[0].clone());
                 }
-                v.push(
-                    if !argv0_supported && (dirfd == libc::AT_FDCWD || argv0_user.first() == Some(&b'/')) {
-                        argv0_user.clone()
-                    } else {
-                        guest_prog.clone()
-                    },
-                );
+                v.push(if argv0_supported {
+                    guest_prog.clone()
+                } else {
+                    argv0_user.clone()
+                });
                 v.extend(argv[1..].iter().cloned());
                 changed = true;
-                let exec_as = loader_alias(&host_interp, exec_name(user_path, &guest_prog))
+                let exec_as = loader_alias(&host_interp, exec_name(&user_path, &guest_prog))
                     .unwrap_or_else(|| host_interp.clone());
                 v[0] = exec_as.clone();
                 (exec_as, v)
@@ -419,11 +414,39 @@ pub fn plan_in(
         changed,
         guest_prog,
         host_prog,
+        file,
         understood,
         trampoline: None,
-        user_path: user_path.to_vec(),
+        user_path,
         identity,
     })
+}
+
+/// What becomes of an exec at its ptrace stop.
+pub enum Answer {
+    /// It only asked whether it could be made, and could.
+    Checked,
+    /// It is made as it is.
+    AsAsked(Exe),
+    /// It is made with another path and vector.
+    Instead(Exe, Rewritten),
+}
+
+/// The program an exec replaces the process's with.
+pub struct Exe {
+    /// Canonical guest path.
+    guest: Vec<u8>,
+    /// Host path.
+    host: Vec<u8>,
+    /// The file, see [`ExecPlan::file`].
+    file: Option<Arc<OwnedFd>>,
+}
+
+impl Exe {
+    /// Records that process `pid` now runs the program.
+    pub fn record(self, ctx: &Ctx, pid: i32) {
+        ctx.procs.set_exe(pid, self.guest, self.host, self.file);
+    }
 }
 
 /// Plans an `execve`/`execveat` so the kernel loads host-side files only.
@@ -432,16 +455,9 @@ pub fn plan_in(
 /// * `ctx` - Shared supervisor state.
 /// * `regs` - Registers at the stop.
 ///
-/// # Returns
-/// The exec to make instead, or `None` to let the tracee's own go on.
-///
-/// An empty path is left for the kernel to refuse, unless `AT_EMPTY_PATH`
-/// makes it name `dirfd`: then the plan is made from the descriptor's own
-/// path, or the working directory's for `AT_FDCWD`.
-///
 /// # Errors
 /// The errno of reading the tracee, or as [`plan`].
-pub fn handle_execve(ctx: &Ctx, regs: &Regs) -> Result<Option<Rewritten>> {
+pub fn handle_execve(ctx: &Ctx, regs: &Regs) -> Result<Answer> {
     let pid = regs.pid() as u32;
     // What an earlier exec that failed expected is not this one's.
     ctx.procs.expect_exec(pid as i32, None);
@@ -453,20 +469,11 @@ pub fn handle_execve(ctx: &Ctx, regs: &Regs) -> Result<Option<Rewritten>> {
     } else {
         (libc::AT_FDCWD, 0, 1)
     };
-    let at_flags = if is_at { regs.arg(4) as i32 } else { 0 };
-    let deref_final = at_flags & libc::AT_SYMLINK_NOFOLLOW == 0;
-
     let user_path = ctx.mem.read_cstr(pid, regs.arg(path_idx))?;
-    let (dirfd, user_path) = if user_path.is_empty() {
-        if !is_at || at_flags & libc::AT_EMPTY_PATH == 0 {
-            return Ok(None);
-        }
-        (
-            libc::AT_FDCWD,
-            guest_dirfd_path(&ctx.view(pid as i32).fs, pid, dirfd)?,
-        )
-    } else {
-        (dirfd, user_path)
+    let named = Named {
+        dirfd,
+        path: &user_path,
+        flags: if is_at { regs.arg(4) as i32 } else { 0 },
     };
     let argv = ArgSource::Address {
         argv: regs.arg(argv_idx),
@@ -476,8 +483,15 @@ pub fn handle_execve(ctx: &Ctx, regs: &Regs) -> Result<Option<Rewritten>> {
         envp: regs.arg(argv_idx + 1),
         ptr_size,
     };
-    let plan = plan(ctx, pid, dirfd, &user_path, argv, deref_final, env)?;
-    ctx.set_exe(pid as i32, plan.guest_prog.clone(), plan.host_prog.clone());
+    let plan = plan(ctx, pid, named, argv, env)?;
+    if named.is_check() {
+        return Ok(Answer::Checked);
+    }
+    let exe = Exe {
+        guest: plan.guest_prog.clone(),
+        host: plan.host_prog.clone(),
+        file: plan.file.clone(),
+    };
     // Checked at the exec stop where the kernel loads the plan's program itself; through the
     // trampoline, which the kernel loads first, the trampoline checks it.
     if plan.trampoline.is_none() {
@@ -486,7 +500,7 @@ pub fn handle_execve(ctx: &Ctx, regs: &Regs) -> Result<Option<Rewritten>> {
 
     // 3. What to materialize in the tracee, unless nothing changed.
     if !is_at && !plan.changed {
-        return Ok(None);
+        return Ok(Answer::AsAsked(exe));
     }
     debug_exec(pid, &plan);
     let (path, front, tail) = if plan.trampoline.is_some() {
@@ -505,13 +519,16 @@ pub fn handle_execve(ctx: &Ctx, regs: &Regs) -> Result<Option<Rewritten>> {
         tail.drain(..tail.len().min(1));
         (plan.exec_path, plan.argv, tail)
     };
-    Ok(Some(Rewritten {
-        path,
-        front,
-        tail,
-        is_at,
-        ptr_size,
-    }))
+    Ok(Answer::Instead(
+        exe,
+        Rewritten {
+            path,
+            front,
+            tail,
+            is_at,
+            ptr_size,
+        },
+    ))
 }
 
 /// An exec to be made with another path and vector than the tracee's.
@@ -591,6 +608,7 @@ pub fn pending_of(plan: &ExecPlan, by: i32) -> PendingExec {
         by,
         guest: plan.guest_prog.clone(),
         host: plan.host_prog.clone(),
+        file: plan.file.clone(),
         restore: None,
         enter: plan
             .trampoline
@@ -609,7 +627,7 @@ pub fn pending_of(plan: &ExecPlan, by: i32) -> PendingExec {
 /// * `tgid` - The process.
 /// * `pending` - What was recorded at the rewritten exec.
 pub fn finish_pending(ctx: &Ctx, tgid: i32, pending: PendingExec) {
-    ctx.set_exe(tgid, pending.guest, pending.host);
+    ctx.procs.set_exe(tgid, pending.guest, pending.host, pending.file);
     ctx.procs
         .update(tgid, |t| t.cmdline_prefix = pending.cmdline_prefix);
     if let Some((view, cwd)) = pending.enter {

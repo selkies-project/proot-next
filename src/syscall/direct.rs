@@ -35,10 +35,11 @@
 //! descriptor installed for the trampoline, which the stub then execs itself.
 
 use crate::exec::nested::EnvSource;
+use crate::exec::program::Named;
 use crate::exec::shim::Trapped;
 use crate::exec::{self, ArgSource, ExecPlan, shim};
 use crate::fs::canon::{RETRY, Resolved};
-use crate::fs::translate::{guest_dirfd_path, read_link, strip_deleted};
+use crate::fs::translate::{read_link, strip_deleted};
 use crate::guest_stub::layout;
 use crate::note;
 use crate::procs::Cwd;
@@ -67,6 +68,9 @@ const RESTORE_TIMEOUT: Duration = Duration::from_secs(2);
 /// argument copy and the path walk, with a wide margin over the microseconds
 /// those take.
 const SETTLED_CPU: u64 = 100_000;
+
+/// The trampoline's path from any directory, by the kernel's working directory of every tracee.
+const SHIM_ROOTED: &[u8] = b"/proc/self/cwd/e\0";
 
 /// Characters available for transient alias names; `e` and `l` are the trampoline and the
 /// loader, and `r` begins the trampoline's records.
@@ -158,9 +162,9 @@ pub fn do_socketcall(r: &Req) -> Result<Outcome> {
 /// A program the kernel would refuse is refused by the plan, and here where
 /// it is for its format, so the caller survives with the errno.  The record is written, the process marked, and the path string
 /// replaced by `e`.  An `execveat` of a descriptor (`AT_EMPTY_PATH`) has
-/// that descriptor replaced by one on the trampoline instead; a relative
-/// `execveat` path has its `dirfd` replaced by the alias directory so `e`
-/// resolves there.  A `vfork` child's path string belongs to its parent and
+/// that descriptor replaced by one on the trampoline instead; an `execveat`
+/// path given with a `dirfd` is replaced by a path from the root, or where it
+/// is too short for that, by `e` and the `dirfd` by the alias directory.  A `vfork` child's path string belongs to its parent and
 /// is restored there later.
 ///
 /// A notification from a process already marked, and verified to be running
@@ -192,6 +196,11 @@ fn do_execve(r: &Req, is_at: bool) -> Result<Outcome> {
         (libc::AT_FDCWD, 0, 1, 0)
     };
     let user_path = r.path(path_idx)?;
+    let named = Named {
+        dirfd,
+        path: &user_path,
+        flags: at_flags,
+    };
     let argv = ArgSource::Address {
         argv: r.arg(argv_idx),
         ptr_size: r.abi.ptr_size(),
@@ -200,19 +209,15 @@ fn do_execve(r: &Req, is_at: bool) -> Result<Outcome> {
         envp: r.arg(argv_idx + 1),
         ptr_size: r.abi.ptr_size(),
     };
-    let empty_path = is_at && user_path.is_empty();
-    let plan = if empty_path {
-        if at_flags & libc::AT_EMPTY_PATH == 0 {
-            return Err(libc::ENOENT);
-        }
-        let guest = guest_dirfd_path(r.fs(), r.pid, dirfd)?;
-        exec::plan(r.ctx, r.pid, libc::AT_FDCWD, &guest, argv, true, env)?
-    } else {
-        let deref = at_flags & libc::AT_SYMLINK_NOFOLLOW == 0;
-        exec::plan(r.ctx, r.pid, dirfd, &user_path, argv, deref, env)?
-    };
+    let empty_path = user_path.is_empty();
+    let plan = exec::plan(r.ctx, r.pid, named, argv, env)?;
+    if named.is_check() {
+        return Ok(Outcome::Value(Ok(0)));
+    }
     if !is_at && !plan.changed {
-        r.ctx.set_exe(tgid, plan.guest_prog, plan.host_prog);
+        r.ctx
+            .procs
+            .set_exe(tgid, plan.guest_prog, plan.host_prog, plan.file);
         return Ok(Outcome::Continue);
     }
     if plan.trampoline.is_none() {
@@ -222,11 +227,16 @@ fn do_execve(r: &Req, is_at: bool) -> Result<Outcome> {
     exec::debug_exec(r.pid, &plan);
     shim::write_record(tgid, &plan, None)?;
     let mut pending = exec::pending_of(&plan, r.pid as i32);
+    // Relative to a descriptor the trampoline's short name leads elsewhere: where the string has
+    // room it is named from the root instead.
+    let from_dirfd = is_at && dirfd != libc::AT_FDCWD;
+    let rooted = from_dirfd && user_path.len() >= SHIM_ROOTED.len() - 1;
+    let name: &[u8] = if rooted { SHIM_ROOTED } else { b"e\0" };
     if !empty_path {
         let place = r.ctx.procs.string_place(r.pid as i32, r.arg(path_idx));
         let mut orig = user_path.clone();
         orig.push(0);
-        if let Err(e) = r.ctx.procs.rewrites.write(r.pid, place, &orig, b"e\0") {
+        if let Err(e) = r.ctx.procs.rewrites.write(r.pid, place, &orig, name) {
             if let Some(p) = shim::record_path(tgid) {
                 let _ = std::fs::remove_file(p);
             }
@@ -255,7 +265,7 @@ fn do_execve(r: &Req, is_at: bool) -> Result<Outcome> {
         addfd_at(r.listener, r.id, fd, dirfd, true).map_err(undo)?;
         return Ok(Outcome::Continue);
     }
-    if is_at && dirfd != libc::AT_FDCWD && user_path.first() != Some(&b'/') {
+    if from_dirfd && !rooted {
         let dir = shim_path
             .parent()
             .map(|d| d.as_os_str().as_bytes().to_vec())
@@ -294,6 +304,11 @@ fn do_execve_trapped(r: &Req, is_at: bool) -> Result<Outcome> {
     };
     let truncated = r.arg(layout::EXEC_TRUNCATED_ARG) != 0;
     let user_path = r.path(path_idx)?;
+    let named = Named {
+        dirfd,
+        path: &user_path,
+        flags: at_flags,
+    };
     let argv = ArgSource::Address {
         argv: r.arg(argv_idx),
         ptr_size: r.abi.ptr_size(),
@@ -302,16 +317,10 @@ fn do_execve_trapped(r: &Req, is_at: bool) -> Result<Outcome> {
         envp: r.arg(argv_idx + 1),
         ptr_size: r.abi.ptr_size(),
     };
-    let plan = if is_at && user_path.is_empty() {
-        if at_flags & libc::AT_EMPTY_PATH == 0 {
-            return Err(libc::ENOENT);
-        }
-        let guest = guest_dirfd_path(r.fs(), r.pid, dirfd)?;
-        exec::plan(r.ctx, r.pid, libc::AT_FDCWD, &guest, argv, true, env)?
-    } else {
-        let deref = at_flags & libc::AT_SYMLINK_NOFOLLOW == 0;
-        exec::plan(r.ctx, r.pid, dirfd, &user_path, argv, deref, env)?
-    };
+    let plan = exec::plan(r.ctx, r.pid, named, argv, env)?;
+    if named.is_check() {
+        return Ok(Outcome::Value(Ok(0)));
+    }
     if truncated && plan.trampoline.is_some() {
         return Err(libc::E2BIG);
     }
@@ -351,10 +360,8 @@ pub fn plan_first_trapped(
     let plan = exec::plan(
         ctx,
         pid as u32,
-        libc::AT_FDCWD,
-        path,
+        Named::path(path),
         ArgSource::Given(argv),
-        true,
         EnvSource::Given(env),
     )?;
     let narrow = check_loadable(ctx, &plan)?;

@@ -343,8 +343,13 @@ impl Regs {
     /// it put in the result register (seccomp(2), `SECCOMP_RET_TRACE`), which
     /// is `ENOSYS` left alone.
     pub fn fail(&mut self, errno: i32) {
+        self.skip(-i64::from(errno));
+    }
+
+    /// Skips the syscall as [`Regs::fail`] does, with the result `value`.
+    pub fn skip(&mut self, value: i64) {
         arch::set_sysnum(&mut self.cur, -1);
-        arch::set_ret(&mut self.cur, -i64::from(errno));
+        arch::set_ret(&mut self.cur, value);
     }
 
     /// Syscall argument `i` (0..6), in the register order of the tracee's ABI.
