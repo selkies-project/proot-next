@@ -1064,6 +1064,7 @@ fn do_openat2(r: &Req) -> Result<Outcome> {
     let deref = flags & libc::O_NOFOLLOW as i64 == 0 && !o_excl_create;
     // A lookup the caller restricted keeps its own path, which an alias would take outside it.
     let path_addr = (resolve == 0 && !stands_in).then(|| r.arg(1));
+    let makes = creates(flags);
     retrying(|| {
         let resolved = r.translate_within(r.dirfd(0), &path, deref, resolve | creating(flags))?;
         r.valid()?;
@@ -1077,6 +1078,9 @@ fn do_openat2(r: &Req) -> Result<Outcome> {
             | nofollow_open_flag(nofollow);
         let mode = if creates(flags) {
             created_mode(r, dfd, mode as i64) as u64
+        } else if makes {
+            // What is there already is opened without the flag, and the kernel takes no mode then.
+            0
         } else {
             mode
         };

@@ -321,6 +321,15 @@ static void a_name_that_ends_as_a_removed_ones_link(const char *top) {
         exit(3);
 }
 
+// Opened for both, or without waiting for the other end.
+static void a_fifo(void) {
+    mkfifo("pipe", 0600);
+    SAY(open("pipe", O_CREAT | O_RDWR, 0600));
+    SAY(limited(AT_FDCWD, "pipe", O_CREAT | O_RDWR, 0));
+    SAY(limited(AT_FDCWD, "pipe", O_CREAT | O_RDONLY | O_NONBLOCK, NO_SYMLINKS));
+    SAY(limited(AT_FDCWD, "pipe", O_WRONLY | O_NONBLOCK, 0));
+}
+
 static void refused_flags(void) {
     put("f", 'f');
     SAY(syscall(SYS_faccessat2, AT_FDCWD, "f", F_OK, 0x40000000));
@@ -401,6 +410,7 @@ int main(int argc, char **argv) {
     proc_self();
     directories_that_change(argv[1]);
     a_name_that_ends_as_a_removed_ones_link(argv[1]);
+    a_fifo();
     refused_flags();
     a_second_name_for_a_socket();
     terminals();
