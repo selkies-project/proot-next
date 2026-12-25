@@ -47,7 +47,18 @@ impl Rewrites {
     pub fn write(&self, tid: u32, place: Place, original: &[u8], written: &[u8]) -> crate::sys::Result<()> {
         let mut strings = self.strings.lock().unwrap();
         self.changing(strings.len() + 1);
-        Mem.write_force(tid, place.1, written)?;
+        // Over what another call wrote, the string's own bytes go behind this one's.
+        let bytes = match strings.get(&place) {
+            Some(before) => {
+                let rest = before.original.get(written.len()..before.written.len());
+                [written, rest.unwrap_or_default()].concat()
+            }
+            None => written.to_vec(),
+        };
+        if let Err(e) = Mem.write_force(tid, place.1, &bytes) {
+            self.changing(strings.len());
+            return Err(e);
+        }
         let rewrite = strings.entry(place).or_insert_with(|| Rewrite {
             original: original.to_vec(),
             written: Vec::new(),
@@ -116,11 +127,8 @@ impl Rewrites {
             original, written, ..
         } = strings.remove(&place).unwrap();
         let (pid, addr) = (place.0 as u32, place.1);
-        let mut now = vec![0u8; original.len()];
-        let back = Mem.read(pid, addr, &mut now) == Ok(original.len())
-            && now[..written.len()] == written
-            && now[written.len()..] == original[written.len()..]
-            && Mem.write_force(pid, addr, &original).is_ok();
+        let (front, rest) = original.split_at(written.len());
+        let back = Mem.replace(pid, addr, &[&written, rest].concat(), front);
         // Only now: a read that finds none rewritten takes the memory as it is.
         self.changing(strings.len());
         back
@@ -161,5 +169,13 @@ mod tests {
         assert_eq!(&now(), b"/bin/true\0");
         assert_eq!(r.changes.load(Ordering::SeqCst) & COUNT_MASK, 0);
         assert_eq!(holds(place.1), b"/bin/true");
+        for (first, second) in [(&b"xy/true\0"[..], &b"e\0"[..]), (b"e\0", b"xy/true\0")] {
+            r.write(me, place, b"/bin/true\0", first).unwrap();
+            r.write(me, place, b"/bin/true\0", second).unwrap();
+            assert!(r.release(place) && r.release(place));
+            assert_eq!(&now(), b"/bin/true\0", "replacements of two lengths");
+        }
+        assert!(r.write(me, (me as i32, 8), b"x\0", b"e\0").is_err());
+        assert_eq!(r.changes.load(Ordering::SeqCst) & COUNT_MASK, 0);
     }
 }

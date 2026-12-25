@@ -185,6 +185,27 @@ impl Mem {
         written(open_mem(pid)?, addr, buf)
     }
 
+    /// Writes `front` at `addr` as [`Mem::write_force`] does, where the memory there holds
+    /// exactly `expected`.
+    ///
+    /// The process runs on meanwhile, and nothing makes the two steps one: they are a read and a
+    /// write of one open file, with nothing between them, and no more is written than has to be.
+    ///
+    /// # Returns
+    /// Whether it was written.
+    pub fn replace(&self, pid: u32, addr: u64, expected: &[u8], front: &[u8]) -> bool {
+        let Ok(fd) = open_mem(pid) else {
+            return false;
+        };
+        let mut now = vec![0u8; expected.len()];
+        let read = unsafe { libc::pread64(fd, now.as_mut_ptr() as *mut _, now.len(), addr as i64) };
+        if read == now.len() as isize && now == expected {
+            return written(fd, addr, front).is_ok();
+        }
+        unsafe { libc::close(fd) };
+        false
+    }
+
     /// Reads a NUL-terminated path of at most `PATH_MAX - 1` bytes.
     ///
     /// # Arguments
