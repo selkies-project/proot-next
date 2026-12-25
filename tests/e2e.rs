@@ -764,6 +764,38 @@ fn an_exec_takes_arguments_of_any_length_and_changes_no_memory_of_the_programs()
     );
 }
 
+/// A program that asks for an executable stack gets it from the loader too, as one with GCC's
+/// nested functions needs: it died of SIGSEGV calling one (`tests/probes/execstack.c`).
+#[test]
+fn a_program_that_asks_for_an_executable_stack_gets_it() {
+    let tmp = tmpdir("execstack");
+    for (name, flag) in [("dynamic", "-fPIE"), ("static", "-static")] {
+        let bin = tmp.path().join(name);
+        let cc = Command::new("cc")
+            .args(["-O1", "-w", flag, "-z", "execstack", "-o"])
+            .arg(&bin)
+            .arg(repo().join("tests/probes/execstack.c"))
+            .output()
+            .unwrap();
+        if !cc.status.success() && name == "static" {
+            eprintln!("skipping: no static libc");
+            continue;
+        }
+        assert!(cc.status.success(), "{}", String::from_utf8_lossy(&cc.stderr));
+        let want = "ran on the stack: 42";
+        assert_eq!(stdout(&Command::new(&bin).output().unwrap()), want, "natively");
+        let args = ["-r", "/", "-b", "/etc:/pn-x", bin.to_str().unwrap()];
+        for o in [run(&args), run_no_ptrace(&args), run_guest_stub(&args)] {
+            assert_eq!(
+                (stdout(&o).as_str(), o.status.code()),
+                (want, Some(0)),
+                "{name}: {}",
+                String::from_utf8_lossy(&o.stderr)
+            );
+        }
+    }
+}
+
 /// A read-only binding answers as a read-only mount does: what exists opens for reading with
 /// `O_CREAT` (`flock` opens its file that way), is there for `mkdir`, and is not writable to
 /// `access`.

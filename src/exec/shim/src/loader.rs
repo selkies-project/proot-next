@@ -50,6 +50,11 @@ const PT_LOAD: u32 = 1;
 const PT_INTERP: u32 = 3;
 /// Program header type locating the program headers themselves.
 const PT_PHDR: u32 = 6;
+/// Program header type whose flags say whether the stack is executable.
+const PT_GNU_STACK: u32 = 0x6474_e551;
+/// `personality` flag: readable mappings are executable too.
+#[cfg(target_pointer_width = "32")]
+const READ_IMPLIES_EXEC: usize = 0x040_0000;
 /// Segment flag: executable.
 const PF_X: u32 = 1;
 /// Segment flag: writable.
@@ -671,6 +676,45 @@ fn map(fd: i32, h: &Headers, program: bool) -> Result<Image, Failure> {
     })
 }
 
+/// Gives the main thread the executable stack the kernel gives a program that asks for one in
+/// its `PT_GNU_STACK`, as one with GCC's nested functions does: its dynamic loader reads the
+/// header too, and takes the stack to be so already.  A 32-bit program without the header, from
+/// before there was one, gets every readable mapping executable.
+///
+/// # Arguments
+/// * `h` - The program's headers.
+/// * `execfn` - Address of the kernel's `AT_EXECFN` string, the last one below the end of the
+///   stack but for a terminating word, or 0.
+fn set_up_stack(h: &Headers, execfn: usize) {
+    let header = h.ph[..h.phnum].iter().find(|p| p.kind == PT_GNU_STACK);
+    let executable = match header {
+        Some(p) => p.flags & PF_X != 0,
+        None => cfg!(target_pointer_width = "32"),
+    };
+    if !executable {
+        return;
+    }
+    #[cfg(target_pointer_width = "32")]
+    if header.is_none() {
+        let now = sys(libc::SYS_personality as isize, [0xffff_ffff, 0, 0, 0, 0, 0]);
+        if !failed(now) {
+            let new = now as usize | READ_IMPLIES_EXEC;
+            sys(libc::SYS_personality as isize, [new, 0, 0, 0, 0, 0]);
+        }
+    }
+    let start = page_down(stack_pointer());
+    let end = if execfn == 0 {
+        start + page()
+    } else {
+        page_up(execfn + unsafe { libc::strlen(execfn as *const c_char) } + 1 + core::mem::size_of::<usize>())
+    };
+    let prot = libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC | libc::PROT_GROWSDOWN;
+    sys(
+        libc::SYS_mprotect as isize,
+        [start, end - start, prot as usize, 0, 0, 0],
+    );
+}
+
 /// Loads the program open on `fd` and its interpreter, then starts it.
 ///
 /// # Arguments
@@ -698,6 +742,7 @@ pub unsafe fn run(
 ) -> Failure {
     let prog = headers(fd).and_then(|h| {
         let interp_hdr = h.ph[..h.phnum].iter().find(|p| p.kind == PT_INTERP).copied();
+        set_up_stack(&h, unsafe { libc::getauxval(libc::AT_EXECFN) } as usize);
         map(fd, &h, interp_hdr.is_some()).map(|img| (img, interp_hdr))
     });
     let (img, interp_hdr) = match prog {
