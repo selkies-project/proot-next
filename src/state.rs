@@ -5,6 +5,7 @@ use crate::fs::Fs;
 use crate::fs::binding::DirCache;
 use crate::fs::glue::{self, Placeholder};
 use crate::procs::{Cwd, Ids, ProcTable, TraceeInfo};
+use crate::syscall::names::SocketNames;
 use crate::tracee::mem::Mem;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -101,6 +102,8 @@ pub struct Ctx {
     /// Set once any process has a view of its own; until then every lookup
     /// answers the root view without touching the process table.
     nested: AtomicBool,
+    /// What guests bound their unix sockets to.
+    pub names: SocketNames,
     /// Objects a thread's rewritten call names through `/proc/<supervisor>/fd`, held open
     /// until the thread's next stop or notification, by when that call was made.
     held: Mutex<std::collections::HashMap<i32, Vec<Arc<std::os::fd::OwnedFd>>>>,
@@ -126,6 +129,7 @@ impl Ctx {
             mailbox: None,
             own_mem: Ok(()),
             nested: AtomicBool::new(false),
+            names: SocketNames::default(),
             held: Mutex::new(std::collections::HashMap::new()),
         }
     }

@@ -1,6 +1,7 @@
 //! Syscall routing: which numbers go where, and the handlers for each tier.
 
 pub mod direct;
+pub mod names;
 pub mod notify;
 pub mod nr;
 pub mod rewrites;
@@ -56,6 +57,7 @@ pub const NOTIFY_SYSCALLS: &[i64] = &[
     FACCESSAT,
     UTIMENSAT,
     NAME_TO_HANDLE_AT,
+    GETSOCKNAME,
     RENAMEAT2,
     STATX,
     FACCESSAT2,

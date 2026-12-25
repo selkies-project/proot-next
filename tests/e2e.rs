@@ -1339,6 +1339,49 @@ fn signals_landing_on_queued_notifications_do_not_stop_the_pool() {
     assert_eq!(stdout(&o), "done-300");
 }
 
+/// `getsockname` gives the path the guest bound, for the listener and for a connection it
+/// accepted, where the kernel has the host's or one through the supervisor's descriptor:
+/// Python's `multiprocessing` hands that name to its clients, which failed to connect.
+#[test]
+fn a_bound_socket_is_named_by_its_guest_path() {
+    if guest_stub_forced() {
+        eprintln!("skipping: the guest stub does not stage the address");
+        return;
+    }
+    let script = r#"import os, socket
+os.chdir('/mnt')
+for name in ('/mnt/s', 'relative'):
+    s = socket.socket(socket.AF_UNIX); s.bind(name); s.listen()
+    c = socket.socket(socket.AF_UNIX); c.connect(s.getsockname())
+    print(s.getsockname(), s.accept()[0].getsockname(), repr(c.getsockname()))
+t = socket.socket(); t.bind(('127.0.0.1', 0)); print(t.getsockname()[0])
+import multiprocessing
+with multiprocessing.get_context('fork').Manager() as m:
+    print(list(m.list([1, 2])))
+"#;
+    for run in [run as fn(&[&str]) -> Output, run_no_ptrace] {
+        let tmp = tmpdir("sockname");
+        let bind = format!("{}:/mnt", tmp.path().display());
+        let o = run(&[
+            "-r",
+            "/",
+            "-b",
+            &bind,
+            "env",
+            "TMPDIR=/mnt",
+            "python3",
+            "-c",
+            script,
+        ]);
+        assert_eq!(
+            stdout(&o),
+            "/mnt/s /mnt/s ''\nrelative relative ''\n127.0.0.1\n[1, 2]",
+            "{}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+    }
+}
+
 /// Clients waiting on a program that has stopped accepting hold up no one else: four of them
 /// held every worker without ptrace, and the whole guest stood still.
 #[test]

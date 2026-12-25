@@ -250,7 +250,7 @@ mod tests {
 
     /// Every path syscall the supervisor serves is staged or handled by the
     /// stub, on all four ABIs, and the calls that need only registers are
-    /// not trapped.
+    /// not trapped; nor is `getsockname`, which the kernel answers there.
     #[test]
     fn served_path_syscalls_are_trapped() {
         use crate::abi::Abi;
@@ -265,6 +265,9 @@ mod tests {
         ];
         for (abi, trapped) in tables {
             for nr in abi.numbers_for(NOTIFY_SYSCALLS) {
+                if abi.to_canonical(nr).unwrap().0 == nr::GETSOCKNAME {
+                    continue;
+                }
                 assert!(trapped(nr), "{abi:?} {nr} is served but not staged");
             }
             for nr in abi.numbers_for(NO_PTRACE_SYSCALLS) {

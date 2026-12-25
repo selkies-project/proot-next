@@ -45,6 +45,7 @@ use crate::procs::Cwd;
 use crate::seccomp::notify::{addfd, addfd_at, reply, reply_continue, reply_fd, still_valid};
 use crate::state::Ctx;
 use crate::sys::{Result, check, errno};
+use crate::syscall::names;
 use crate::syscall::notify::{Outcome, Req};
 use crate::syscall::nr::*;
 use crate::syscall::rewrites::Place;
@@ -681,6 +682,9 @@ fn do_sockaddr(r: &Req, sockfd: i32, addr: u64, len: usize, connect: bool) -> Re
         unsafe { libc::fchmod(new.as_raw_fd(), mode) };
         let sun_ptr = &sun as *const libc::sockaddr_un as *const libc::sockaddr;
         check(unsafe { libc::bind(new.as_raw_fd(), sun_ptr, sun_len) } as i64)?;
+        if let Some(inode) = names::unix_socket(std::process::id(), new.as_raw_fd()) {
+            r.ctx.names.bound(inode, &path, &host);
+        }
         addfd_at(r.listener, r.id, new.into_raw_fd(), sockfd, cloexec)?;
         return Ok(Outcome::Value(Ok(0)));
     }

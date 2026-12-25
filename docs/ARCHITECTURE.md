@@ -680,8 +680,9 @@ lookups.
   datagram to `systemd`'s notification socket, say) reach the host's path:
   the address is in memory, where the filter cannot see it, and stopping every
   `sendmsg` would cost each Wayland, X11 and D-Bus message.
-* `getsockname` and `getpeername` name a unix socket by its host path, or by
-  the supervisor's descriptor it was bound through.
+* `getpeername` and `recvfrom` name a unix socket by its host path, or by the
+  supervisor's descriptor it was bound through; so does `getsockname` in the
+  guest-stub mode, which elsewhere gives the path the guest bound.
 * No link2symlink, no qemu, no sysvipc/ashmem extensions.
 * A lookup does not ask for search permission on a directory it leaves by
   `..`.

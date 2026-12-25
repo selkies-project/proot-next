@@ -7,6 +7,7 @@ use crate::fs::translate::{detranslate_path, translate, translate_path};
 use crate::note;
 use crate::state::Ctx;
 use crate::sys::Result;
+use crate::syscall::names;
 use crate::syscall::nr::*;
 use crate::tracee::regs::Regs;
 
@@ -231,9 +232,15 @@ pub fn rewrite_path_arg(ctx: &Ctx, fs: &Fs, regs: &mut Regs, index: usize, deref
 /// * `regs` - Registers at the stop (fd, addr, len).
 /// * `deref_final` - Follow a trailing symlink (`connect`), or not (`bind`).
 fn rewrite_sockaddr(ctx: &Ctx, fs: &Fs, regs: &mut Regs, deref_final: bool) -> Result<()> {
-    if let Some((addr, len)) =
-        translate_sockaddr(ctx, fs, regs, regs.arg(1), regs.arg(2) as usize, deref_final)?
-    {
+    if let Some((addr, len)) = translate_sockaddr(
+        ctx,
+        fs,
+        regs,
+        regs.arg(0) as i32,
+        regs.arg(1),
+        regs.arg(2) as usize,
+        deref_final,
+    )? {
         regs.set_arg(1, addr);
         regs.set_arg(2, len);
     }
@@ -246,6 +253,7 @@ fn rewrite_sockaddr(ctx: &Ctx, fs: &Fs, regs: &mut Regs, deref_final: bool) -> R
 /// * `ctx` - Shared supervisor state.
 /// * `fs` - The tracee's filesystem view.
 /// * `regs` - Registers at the stop, for scratch space.
+/// * `fd` - The tracee's socket.
 /// * `addr` - Address of the `sockaddr` in the tracee.
 /// * `len` - Its length.
 /// * `deref_final` - Follow a trailing symlink in `sun_path`.
@@ -256,6 +264,7 @@ fn translate_sockaddr(
     ctx: &Ctx,
     fs: &Fs,
     regs: &mut Regs,
+    fd: i32,
     addr: u64,
     len: usize,
     deref_final: bool,
@@ -292,6 +301,9 @@ fn translate_sockaddr(
         ctx.hold(pid as i32, dir);
         host = short;
     }
+    if !deref_final && let Some(inode) = names::unix_socket(pid, fd) {
+        ctx.names.bound(inode, path, &host);
+    }
     let mut new = vec![0u8; 2 + host.len() + 1];
     new[0..2].copy_from_slice(&(libc::AF_UNIX as u16).to_ne_bytes());
     new[2..2 + host.len()].copy_from_slice(&host);
@@ -319,7 +331,7 @@ fn rewrite_socketcall(ctx: &Ctx, fs: &Fs, regs: &mut Regs) -> Result<()> {
     let word = |i: usize| u32::from_ne_bytes(raw[i * 4..i * 4 + 4].try_into().unwrap()) as u64;
     let (fd, addr, len) = (word(0), word(1), word(2) as usize);
     let deref_final = call == 3;
-    if let Some((new_addr, new_len)) = translate_sockaddr(ctx, fs, regs, addr, len, deref_final)? {
+    if let Some((new_addr, new_len)) = translate_sockaddr(ctx, fs, regs, fd as i32, addr, len, deref_final)? {
         let mut new_args = [0u8; 12];
         new_args[0..4].copy_from_slice(&(fd as u32).to_ne_bytes());
         new_args[4..8].copy_from_slice(&(new_addr as u32).to_ne_bytes());

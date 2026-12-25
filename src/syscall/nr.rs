@@ -14,6 +14,7 @@ pub const CONNECT: i64 = 42;
 pub const SENDTO: i64 = 44;
 pub const SENDMSG: i64 = 46;
 pub const BIND: i64 = 49;
+pub const GETSOCKNAME: i64 = 51;
 pub const CLONE: i64 = 56;
 pub const FORK: i64 = 57;
 pub const VFORK: i64 = 58;
@@ -162,6 +163,7 @@ pub fn name(nr: i64) -> &'static str {
         RENAMEAT2 => "renameat2",
         EXECVEAT => "execveat",
         STATX => "statx",
+        GETSOCKNAME => "getsockname",
         OPENAT2 => "openat2",
         FACCESSAT2 => "faccessat2",
         FCHMODAT2 => "fchmodat2",

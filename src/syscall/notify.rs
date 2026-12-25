@@ -28,8 +28,8 @@ use crate::note;
 use crate::seccomp::notify::{reply, reply_continue, reply_fd, still_valid};
 use crate::state::{Ctx, View};
 use crate::sys::{Errno, Result, SeccompNotif, check};
-use crate::syscall::direct;
 use crate::syscall::nr::*;
+use crate::syscall::{direct, names};
 use std::cell::OnceCell;
 use std::ffi::CString;
 use std::io::Read;
@@ -447,6 +447,7 @@ fn dispatch(r: &Req, nr: i64) -> Result<Outcome> {
         INOTIFY_ADD_WATCH => do_inotify_add_watch(r),
         CLONE3 => direct::do_clone(r, CLONE3),
         PRCTL => do_prctl(r),
+        GETSOCKNAME => do_getsockname(r),
         NAME_TO_HANDLE_AT => Ok(Outcome::Value(Err(libc::EOPNOTSUPP))),
         _ => Ok(Outcome::Continue),
     }
@@ -1289,6 +1290,29 @@ fn do_getcwd(r: &Req) -> Result<Outcome> {
     }
     r.write(r.arg(0), &cwd)?;
     Ok(Outcome::Value(Ok(cwd.len() as i64)))
+}
+
+/// `getsockname` of a unix socket: the path the guest bound it to (see `names`).
+///
+/// The guest stub does not stage the address, so the kernel answers there, and wherever no
+/// socket was bound by a path other than the guest's.
+fn do_getsockname(r: &Req) -> Result<Outcome> {
+    if r.ctx.trap_mode() || r.ctx.names.is_empty() {
+        return Ok(Outcome::Continue);
+    }
+    let name = names::unix_socket(r.pid, r.arg(0) as i32).and_then(|inode| r.ctx.names.of(r.fs(), inode));
+    let Some(path) = name else {
+        return Ok(Outcome::Continue);
+    };
+    let room = i32::from_ne_bytes(r.read(r.arg(2), 4)?.try_into().map_err(|_| libc::EFAULT)?);
+    let room = usize::try_from(room).map_err(|_| libc::EINVAL)?;
+    let mut address = (libc::AF_UNIX as u16).to_ne_bytes().to_vec();
+    address.extend_from_slice(&path);
+    address.push(0);
+    r.valid()?;
+    r.write(r.arg(1), &address[..room.min(address.len())])?;
+    r.write(r.arg(2), &(address.len() as i32).to_ne_bytes())?;
+    Ok(Outcome::Value(Ok(0)))
 }
 
 /// `uname`: the host's answer with `release` and/or `nodename` replaced.
