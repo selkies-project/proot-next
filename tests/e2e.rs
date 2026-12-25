@@ -898,6 +898,10 @@ for name in ('TERM', 'HUP', 'INT'):
 p = run('sh', '-c', 'sleep 30 > /dev/null & echo ready; exit 5')
 p.stdout.readline(); time.sleep(0.3); print(p.poll()); p.terminate(); print(p.wait(10))
 p = run('--kill-on-exit', 'sh', '-c', 'setsid sleep 30 > /dev/null & sleep 30 & exit 6')
+# A name cut inside a character hides no process from it.
+named = 'printf "\\355\\225" > /proc/$$/comm; while :; do sleep 1; done'
+print(p.wait(10))
+p = run('--kill-on-exit', 'sh', '-c', f"setsid sh -c '{named}' > /dev/null 2>&1 & sleep 0.3; exit 6")
 print(p.wait(10))
 p = run('sh', '-c', 'echo $$; i=0; while [ $i -lt 20 ]; do sleep 0.05; i=$((i+1)); done; ls / > /dev/null')
 pid = int(p.stdout.readline()); os.kill(pid, signal.SIGSTOP); time.sleep(0.3)
@@ -910,7 +914,7 @@ print(state(p.pid) in 'SRD', state(pid) in 'tT'); os.kill(pid, signal.SIGCONT); 
         .stdin(Stdio::null())
         .output()
         .unwrap();
-    let want = "TERM 3\nHUP 3\nINT 3\nNone\n5\n6\nTrue True\n0";
+    let want = "TERM 3\nHUP 3\nINT 3\nNone\n5\n6\n6\nTrue True\n0";
     assert_eq!(stdout(&o), want, "{}", String::from_utf8_lossy(&o.stderr));
 }
 

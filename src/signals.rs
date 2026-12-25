@@ -182,7 +182,7 @@ pub fn first_ended() {
 pub fn end_guests() {
     let me = std::process::id().to_string();
     let filters = |status: &str| field(status, "Seccomp_filters:").and_then(|v| v.parse::<u32>().ok());
-    let own = std::fs::read_to_string("/proc/self/status")
+    let own = crate::sys::proc_text("/proc/self/status")
         .ok()
         .and_then(|s| filters(&s))
         .unwrap_or(0);
@@ -192,7 +192,7 @@ pub fn end_guests() {
             let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse::<i32>().ok()) else {
                 continue;
             };
-            let Ok(status) = std::fs::read_to_string(entry.path().join("status")) else {
+            let Ok(status) = crate::sys::proc_text(entry.path().join("status")) else {
                 continue;
             };
             // A tracee, or without ptrace a child under the guest's filter: the supervisor
