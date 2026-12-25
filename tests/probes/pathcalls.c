@@ -230,6 +230,39 @@ static void proc_self(void) {
     pthread_join(thread, NULL);
 }
 
+// Nothing is in a removed directory, whatever a new one of its name holds.
+static void in_a_removed_directory(const char *top) {
+    char link[64], buf[4096];
+    mkdir("anew", 0755);
+    int dir = open("anew", O_RDONLY | O_DIRECTORY);
+    if (chdir("anew") || rmdir("../anew") || mkdir("../anew", 0755) || mkdir("../anew/sub", 0755))
+        exit(3);
+    put("../anew/sub/x", 'n');
+    HOLDS(open("../anew/sub/x", O_RDONLY));
+    HOLDS(open("sub/x", O_RDONLY));
+    HOLDS(open("./sub/x", O_RDONLY));
+    HOLDS(openat(dir, "sub/x", O_RDONLY));
+    SAY(open("sub/made", O_CREAT | O_WRONLY, 0644));
+    SAY(mkdir("sub/dir", 0755));
+    SAY(mkdir("dir", 0755));
+    SAY(rename("../anew/sub/x", "x"));
+    SAY(chdir("sub"));
+    SAY(access("sub", F_OK));
+    struct sockaddr_un sa = {AF_UNIX, "sub/s"};
+    SAY(bind(socket(AF_UNIX, SOCK_STREAM, 0), (struct sockaddr *)&sa, sizeof sa));
+    SAY(limited(AT_FDCWD, "sub/x", 0, BENEATH));
+    HOLDS(open("/proc/self/cwd/sub/x", O_RDONLY));
+    snprintf(link, sizeof link, "/proc/self/fd/%d/sub/x", dir);
+    HOLDS(open(link, O_RDONLY));
+    SAY(stat("/proc/self/cwd", &st));
+    printf("links of a removed one: %d\n", (int)st.st_nlink);
+    SAY(chdir("."));
+    SAY(syscall(SYS_getcwd, buf, sizeof buf));
+    HOLDS(open("../anew/sub/x", O_RDONLY));
+    if (chdir(top))
+        exit(3);
+}
+
 static void directories_that_change(const char *top) {
     char buf[4096];
     mkdir("gone", 0755);
@@ -244,6 +277,7 @@ static void directories_that_change(const char *top) {
     mkdir("gone", 0755);
     put("gone/x", 'n');
     HOLDS(openat(dir, "x", O_RDONLY));
+    in_a_removed_directory(top);
     dir = open("gone", O_RDONLY | O_DIRECTORY);
     rename("gone", "moved");
     HOLDS(openat(dir, "x", O_RDONLY));

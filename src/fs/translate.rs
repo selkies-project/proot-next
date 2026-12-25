@@ -250,6 +250,7 @@ pub fn translate_within(
             guest: base.guest,
             dir: base.dir,
             limits,
+            removed: base.removed,
         }
     };
     resolve_from(fs, pid, &start, path, deref_final)

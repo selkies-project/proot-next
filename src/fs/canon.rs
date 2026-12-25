@@ -260,6 +260,8 @@ pub struct Start {
     pub dir: Option<Arc<OwnedFd>>,
     /// `RESOLVE_*` bits.
     pub limits: u64,
+    /// Whether that directory was removed: nothing is in it, whatever has its old path now.
+    pub removed: bool,
 }
 
 impl Start {
@@ -269,6 +271,7 @@ impl Start {
             guest: b"/".to_vec(),
             dir: None,
             limits: 0,
+            removed: false,
         }
     }
 
@@ -421,6 +424,8 @@ fn walk(
         Some(dir) if result == start.guest => Some(dir.clone()),
         _ => fs.mount_pin(&result).flatten(),
     };
+    // Whether the walk stands in a removed directory, which its path no longer leads to.
+    let mut gone = start.removed && cur.is_some();
     let mut seated = cur.is_some() || fs.mount_pin(&result).is_some();
     let seen = fs.cache_generation();
     let mut queue: VecDeque<Vec<u8>> = components(path);
@@ -442,13 +447,17 @@ fn walk(
                     return Err(libc::EXDEV);
                 }
                 pop_component(&mut result);
-                seated = false;
+                (seated, gone) = (false, false);
                 continue;
             }
             _ if queue.front().is_some_and(|next| next == SLASH) => return Err(libc::EISDIR),
             _ => {}
         }
         let candidate = join(&result, &comp);
+        // It is empty, and the kernel makes nothing in it.
+        if gone {
+            return Err(libc::ENOENT);
+        }
         let followed = !is_final || deref_final;
         // The tracee's own /proc entries, never the supervisor's.
         if followed && let Some(target) = own_proc_link(fs, pid, &candidate) {
@@ -479,8 +488,9 @@ fn walk(
             if candidate.ends_with(b"/cwd")
                 && let Some(cwd) = proc_pid(&candidate).and_then(|n| fs.named_cwd(n))
             {
-                result = cwd.now(fs).guest;
-                seated = false;
+                let base = cwd.now(fs);
+                gone = base.removed && base.dir.is_some();
+                (result, cur, seated) = (base.guest, base.dir, gone);
                 continue;
             }
             if fs.proc_is_host {
@@ -497,12 +507,19 @@ fn walk(
                 let host = fs.substitute_guest_to_host(&candidate);
                 match read_link(&host) {
                     Ok(target) if target.first() == Some(&b'/') => {
-                        let (target, _) = super::translate::unmarked(&host, target);
-                        result = fs.substitute_host_to_guest(&target).unwrap_or(target);
                         if candidate.ends_with(b"/root") {
-                            result = b"/".to_vec();
+                            (result, seated) = (b"/".to_vec(), false);
+                            continue;
                         }
-                        seated = false;
+                        let (target, removed) = super::translate::unmarked(&host, target);
+                        if removed && is_final && !candidate.ends_with(b"/cwd") {
+                            return Ok(textual(fs, candidate));
+                        }
+                        result = fs.substitute_host_to_guest(&target).unwrap_or(target);
+                        (seated, gone) = (removed, removed);
+                        if removed {
+                            cur = Some(Arc::new(open_link_dir(&host)?));
+                        }
                         continue;
                     }
                     Ok(_) if is_proc_fd_link(&candidate) => return Err(libc::ENOTDIR),
@@ -613,7 +630,7 @@ fn walk(
     }
     // The path names the directory walked to itself: `/`, a mount point, or
     // a directory reached through `..` or a `/proc` rewrite.
-    if let Some(pin) = fs.mount_pin(&result) {
+    if !gone && let Some(pin) = fs.mount_pin(&result) {
         return Ok(match pin {
             Some(fd) => object(fs, result, fd),
             None => textual(fs, result),
@@ -735,6 +752,16 @@ fn open_dir_component(dir: &OwnedFd, comp: &[u8], limits: u64) -> Result<OwnedFd
         return Err(errno());
     }
     Ok(unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
+}
+
+/// Opens the directory a `/proc` link leads to as an `O_PATH` descriptor.
+fn open_link_dir(link: &[u8]) -> Result<OwnedFd> {
+    let c = cstr(link)?;
+    let fd = unsafe { libc::open(c.as_ptr(), libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC) };
+    if fd < 0 {
+        return Err(errno());
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
 /// Opens `name` inside `dir` as an `O_PATH|O_CLOEXEC` descriptor with extra `flags`.
