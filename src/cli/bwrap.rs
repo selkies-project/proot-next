@@ -156,6 +156,8 @@ struct Parser<'a> {
     /// Every value option given, for those that must not, or need not, come twice.
     given: std::collections::BTreeSet<&'static str>,
     level_prefix: bool,
+    /// Options that would shut something off from the sandbox, had they an effect here.
+    ineffective: Vec<&'static str>,
     /// Arguments taken in all, those of `--args` included.
     count: usize,
 }
@@ -206,6 +208,7 @@ impl<'a> Parser<'a> {
             gid: None,
             given: Default::default(),
             level_prefix: false,
+            ineffective: Vec::new(),
             count,
         }
     }
@@ -301,6 +304,7 @@ impl<'a> Parser<'a> {
             }
             "--level-prefix" => self.level_prefix = true,
             "--unshare-all" => {
+                self.ineffective.push("--unshare-all");
                 self.given
                     .extend(["--unshare-user", "--unshare-pid", "--unshare-uts"]);
             }
@@ -308,13 +312,16 @@ impl<'a> Parser<'a> {
             "--unshare-user-try" => {
                 self.given.extend(["--unshare-user", "--unshare-user-try"]);
             }
-            "--unshare-pid" => _ = self.given.insert("--unshare-pid"),
+            "--unshare-pid" => {
+                self.ineffective.push("--unshare-pid");
+                self.given.insert("--unshare-pid");
+            }
+            "--unshare-net" => self.ineffective.push("--unshare-net"),
+            "--unshare-ipc" => self.ineffective.push("--unshare-ipc"),
             "--unshare-uts" => _ = self.given.insert("--unshare-uts"),
             "--disable-userns" => _ = self.given.insert("--disable-userns"),
             "--as-pid-1" => _ = self.given.insert("--as-pid-1"),
             "--share-net"
-            | "--unshare-ipc"
-            | "--unshare-net"
             | "--unshare-cgroup"
             | "--unshare-cgroup-try"
             | "--assert-userns-disabled"
@@ -414,6 +421,9 @@ impl<'a> Parser<'a> {
                 if known != "all" && !CAPABILITIES.contains(&&*known) {
                     return die(format_args!("unknown cap: {}", show(v)));
                 }
+                if name == "--cap-drop" {
+                    self.ineffective.push("--cap-drop");
+                }
                 return Ok(1);
             }
             "--exec-label" | "--file-label" => {
@@ -504,6 +514,7 @@ impl<'a> Parser<'a> {
                     return die(format_args!("--size (for tmpfs) is limited to {MAX_TMPFS_BYTES}"));
                 }
                 self.size = Some(size);
+                self.ineffective.push("--size");
                 return Ok(1);
             }
             "--bind" | "--bind-try" | "--dev-bind" | "--dev-bind-try" | "--ro-bind" | "--ro-bind-try" => {
@@ -684,6 +695,14 @@ impl<'a> Parser<'a> {
         }
         if given("--as-pid-1") && !self.config.lock_files.is_empty() {
             return die("Specifying --as-pid-1 and --lock-file is not permitted");
+        }
+        if self.config.verbose > 0 {
+            self.ineffective.sort_unstable();
+            self.ineffective.dedup();
+            let notes = self.ineffective.iter();
+            self.config.warnings.extend(
+                notes.map(|option| format!("proot: {option} has no effect: there are no namespaces")),
+            );
         }
         // bubblewrap returns with the command, and a pid namespace ends with bubblewrap.
         self.config.kill_on_exit = self.config.die_with_parent && given("--unshare-pid");

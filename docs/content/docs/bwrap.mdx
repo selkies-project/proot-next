@@ -46,7 +46,7 @@ bindings:
 | `--die-with-parent` | The launch ends when its caller dies, and with `--unshare-pid` what the command left running ends with the command. Otherwise bwrap mode returns once the last process of the sandbox has gone, where bubblewrap returns with the command. |
 | `--new-session` | `setsid()` in the child. |
 | `--hostname` | Reported by `uname(2)`. Dropped in a nested launch when the outer launch has no `-k` or `--hostname`. |
-| `--unshare-*`, `--share-net`, `--disable-userns`, `--cap-*`, `--userns`, `--userns2`, `--pidns`, `--as-pid-1`, `--exec-label`, `--file-label` | Checked and without effect: the network, the processes, IPC and capabilities are those of the caller. |
+| `--unshare-*`, `--share-net`, `--disable-userns`, `--cap-*`, `--userns`, `--userns2`, `--pidns`, `--as-pid-1`, `--exec-label`, `--file-label` | Checked and without effect: the network, the processes, IPC and capabilities are those of the caller. `PROOT_VERBOSE=1` names those a command line relies on. |
 | `--overlay*`, `--tmp-overlay`, `--ro-overlay` | Refused. |
 
 Command lines are read, and refused, as bubblewrap 0.13 reads them, with its

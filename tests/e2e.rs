@@ -732,6 +732,8 @@ fn bwrap_refuses_in_bubblewraps_words() {
             assert_eq!((out.as_str(), err), ("1", format!("bwrap: {message}")), "{line}");
         }
     }
+    let noted = "PROOT_VERBOSE=1 $B $S --unshare-all --unshare-net --cap-drop ALL true 2>&1 | grep -c 'has no effect'";
+    assert_eq!(bwrap_script_in(&[], &d, noted).0, "3");
     let script = r#"
 $B $S --args 5 --setenv B b sh -c 'echo "${A-unset}|$B"' 5< <(printf -- '--setenv\0A\0\0--\0ls\0')
 echo 'echo ran $1' > s; chmod +x s; $B $S --bind . /d /d/s it
