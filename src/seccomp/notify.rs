@@ -13,6 +13,8 @@
 
 use crate::state::Ctx;
 use crate::sys::*;
+use crate::syscall::undelivered::Answer;
+use std::os::fd::{FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -247,7 +249,10 @@ pub fn start(listener: i32, ctx: Arc<Ctx>) -> Arc<Pool> {
 /// * `listener` - Listener descriptor.
 /// * `id` - Notification id.
 /// * `result` - `Ok(value)` becomes the syscall's return value, `Err(errno)` its error.
-pub fn reply(listener: i32, id: u64, result: Result<i64>) {
+///
+/// # Returns
+/// Whether the thread was still waiting for it.
+pub fn reply(listener: i32, id: u64, result: Result<i64>) -> bool {
     let resp = match result {
         Ok(v) => SeccompNotifResp {
             id,
@@ -262,7 +267,7 @@ pub fn reply(listener: i32, id: u64, result: Result<i64>) {
             flags: 0,
         },
     };
-    unsafe { libc::ioctl(listener, SECCOMP_IOCTL_NOTIF_SEND as _, &resp as *const _) };
+    unsafe { libc::ioctl(listener, SECCOMP_IOCTL_NOTIF_SEND as _, &resp as *const _) == 0 }
 }
 
 /// Lets the kernel execute the syscall unchanged.
@@ -314,7 +319,11 @@ pub fn hands_over() -> bool {
 /// * `id` - Notification id.
 /// * `fd` - Supervisor-side descriptor to hand over.
 /// * `cloexec` - Set `O_CLOEXEC` on the tracee's copy.
-pub fn reply_fd(listener: i32, id: u64, fd: i32, cloexec: bool) {
+///
+/// # Returns
+/// The answer where the thread was no longer waiting for it: the descriptor, or the number it has
+/// in the tracee already, as before Linux 5.14 installing and telling are separate steps.
+pub fn reply_fd(listener: i32, id: u64, fd: i32, cloexec: bool) -> Option<Answer> {
     let _handing_over = HandOver::begin();
     let add = SeccompNotifAddfd {
         id,
@@ -323,29 +332,36 @@ pub fn reply_fd(listener: i32, id: u64, fd: i32, cloexec: bool) {
         newfd: 0,
         newfd_flags: if cloexec { libc::O_CLOEXEC as u32 } else { 0 },
     };
+    // The thread is gone from the call: withdrawn before, or while the descriptor was on its way.
+    let withdrawn = |e: Errno| e == libc::ENOENT || e == libc::ESRCH;
     let rc = unsafe { libc::ioctl(listener, SECCOMP_IOCTL_NOTIF_ADDFD as _, &add as *const _) };
     if rc < 0 {
-        let e = errno();
+        let mut e = errno();
         if e == libc::EINVAL {
             // Kernel older than 5.14: install first, then answer with the number.
             let add2 = SeccompNotifAddfd { flags: 0, ..add };
             let newfd = unsafe { libc::ioctl(listener, SECCOMP_IOCTL_NOTIF_ADDFD as _, &add2 as *const _) };
-            reply(
-                listener,
-                id,
-                if newfd < 0 { Err(errno()) } else { Ok(newfd as i64) },
-            );
-        } else if e != libc::ENOENT {
-            // The tracee must never be left waiting: EBADF here means the
-            // descriptor cannot be injected (e.g. O_PATH), report it as such.
-            reply(
-                listener,
-                id,
-                Err(if e == libc::EBADF { libc::EOPNOTSUPP } else { e }),
-            );
+            if newfd >= 0 {
+                let number = Ok(i64::from(newfd));
+                let told = reply(listener, id, number);
+                unsafe { libc::close(fd) };
+                return (!told).then_some(Answer::Value(number));
+            }
+            e = errno();
         }
+        if withdrawn(e) {
+            return Some(Answer::Fd(unsafe { OwnedFd::from_raw_fd(fd) }, cloexec));
+        }
+        // The tracee must never be left waiting: EBADF here means the
+        // descriptor cannot be injected (e.g. O_PATH), report it as such.
+        reply(
+            listener,
+            id,
+            Err(if e == libc::EBADF { libc::EOPNOTSUPP } else { e }),
+        );
     }
     unsafe { libc::close(fd) };
+    None
 }
 
 /// Installs `fd` into the tracee at descriptor number `newfd`, closing what

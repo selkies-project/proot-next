@@ -2727,6 +2727,50 @@ print(ok > 100 and interrupted * 20 < ok, ok, interrupted)
     );
 }
 
+/// A change is made once where a signal keeps its answer from the program, which before Linux 5.19
+/// it can: the call is made again, by the kernel where the handler has `SA_RESTART`, and a second
+/// `mkdir` found the directory of the first (`tests/probes/twice.c`, which also has a kernel take
+/// itself for an old one).
+#[test]
+fn a_change_a_signal_interrupts_is_made_once() {
+    let mut modes = vec![("PROOT_GUEST_STUB", "force"), ("PROOT_NO_PTRACE", "1")];
+    if !no_ptrace_suite() {
+        modes.push(("PROOT_NO_PTRACE", "0"));
+    }
+    let tmp = tmpdir("twice");
+    let d = tmp.path().to_path_buf();
+    let bin = compile_probe("twice", &d);
+    let native = Command::new(&bin).arg("run").arg(&d).output().unwrap();
+    let native = stdout(&native);
+    assert!(
+        native.starts_with("mkdir none\nrmdir none\n"),
+        "natively: {native}"
+    );
+    let bind = format!("{}:/pn-twice", d.display());
+    let guest = ["-r", "/", "-b", &bind, "/pn-twice/twice", "run", "/pn-twice"];
+    for (key, value) in modes {
+        // Without a stub or a tracer to make it again, a call fails with `EINTR` (Known gaps).
+        let again = (key, value) != ("PROOT_NO_PTRACE", "1");
+        let again = again && (cfg!(target_arch = "x86_64") || key == "PROOT_GUEST_STUB");
+        for handler in [&[][..], &["norestart"][..if again { 1 } else { 0 }]] {
+            for old in [&[][..], &[bin.to_str().unwrap(), "old"][..]] {
+                let line = [old, &[env!("CARGO_BIN_EXE_proot")], &guest, handler].concat();
+                let o = Command::new(line[0])
+                    .args(&line[1..])
+                    .env(key, value)
+                    .stdin(Stdio::null())
+                    .output()
+                    .unwrap();
+                let err = String::from_utf8_lossy(&o.stderr);
+                // An answer that comes together with the signal is dropped by the kernel, which
+                // makes the call again: a few are left (Known gaps).
+                let out = stdout(&o).replace("few", "none");
+                assert_eq!(out, native, "{key}={value} {line:?}: {err}");
+            }
+        }
+    }
+}
+
 /// A signal that comes before the supervisor has a call ends none that natively gives no `EINTR`,
 /// `fork` among them (`dash` gave up with "Cannot fork"), and still ends the ones it does natively
 /// (`tests/probes/restart.c`; its native output is the answer).

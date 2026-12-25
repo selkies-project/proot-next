@@ -110,6 +110,8 @@ pub struct Ctx {
     /// The mailbox descriptor of the guest-stub restricted mode, installed
     /// into every process that execs (see `guest_stub`); `None` elsewhere.
     pub mailbox: Option<i32>,
+    /// Whether the kernel holds a signal back while the supervisor has a call (Linux 5.19).
+    pub signals_wait: bool,
     /// What the kernel answers a tracee that opens the supervisor's own
     /// `/proc/<pid>/mem` (see `access`).
     pub own_mem: Result<(), i32>,
@@ -135,6 +137,7 @@ impl Ctx {
             procs,
             no_ptrace,
             mailbox: None,
+            signals_wait: crate::seccomp::filter::holds_signals_back(),
             own_mem: Ok(()),
             names: SocketNames::default(),
         }

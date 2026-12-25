@@ -26,7 +26,7 @@
 //! process, a different one in 64-bit and 32-bit processes, and anywhere in
 //! the supervisor.  The first page holds one `u32` owner per slot, the
 //! thread id of the stub that claimed it or 0, and from [`TAKEN`] one more
-//! per slot, set once the supervisor has a call that is not to be made twice;
+//! per slot, set once the supervisor has a call that may wait for a peer;
 //! the slots follow, [`SLOT_SIZE`] bytes each.  A stub copies the
 //! memory a syscall reads into its slot, points the arguments there, makes
 //! the call from the notify gate, and copies what the call wrote back to the
@@ -111,7 +111,7 @@ pub const GATE_CODE: &[u8] = &[0x00, 0x00, 0x00, 0xef, 0x1e, 0xff, 0x2f, 0xe1];
 pub const SLOTS: usize = 128;
 
 /// Offset in the mailbox of the `u32` per slot that tells an `EINTR` of the
-/// call itself, which waits for a peer or changed something, from one of a
+/// call itself, which waits for a peer, from one of a
 /// signal that came before the supervisor had received the notification.
 pub const TAKEN: usize = PAGE / 2;
 

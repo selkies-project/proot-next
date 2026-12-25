@@ -29,7 +29,7 @@ const SUN_PATH_LEN: usize = 108;
 /// The exec the tracee is to make, for the tracer to carry out.
 pub fn handle(ctx: &Ctx, regs: &mut Regs) -> Option<Answer> {
     let pid = regs.pid();
-    ctx.procs.called_again(pid);
+    ctx.procs.called_again(pid, None);
     if let Some(pending) = ctx.procs.shim_pending(ctx.tgid(pid)) {
         let tgid = ctx.tgid(pid);
         if shim::running(pid as u32) {

@@ -50,8 +50,13 @@ signal back once the notification is received
 then.  Under ptrace on x86_64 the tracer, which sees the signal first, has the
 call made again whatever the handler's flags; in the guest-stub mode the stub
 does.  Neither repeats a call that waits, the open of a FIFO or a `connect`, once
-the supervisor has it, nor one that changes something: the stub is told so in the
-mailbox.
+the supervisor has it: the stub is told so in the mailbox.
+
+An older kernel lets the signal end a call the supervisor is carrying out, and the
+call is made again, by the kernel itself where the handler has `SA_RESTART`.  A
+second `mkdir` would then find its own directory there.  The supervisor sees that
+its answer did not arrive, keeps it, and gives it to the same call of the same
+thread (`syscall/undelivered.rs`).
 
 ## ABIs
 
@@ -314,7 +319,7 @@ build under Proton Experimental) while the gates were at `0x6e70_0000_0000`.
 
 A 16 MiB memfd, mapped `MAP_SHARED` at a fixed address in every guest and
 anywhere in the supervisor.  Its first page holds one owner per slot and one
-flag, set when the supervisor has received a call that is not to be made twice; then
+flag, set when the supervisor has received a call that may wait for a peer; then
 come 128 slots of 128 KiB.  A thread claims a slot by writing its thread id
 into the owner with a compare-and-swap and frees it by writing 0; a thread
 that finds every slot taken takes back those whose owner no longer exists
@@ -813,9 +818,11 @@ lookups.
   restart, with `PROOT_NO_PTRACE` where the guest's memory can be read, so that no
   stub is there, and for `vfork` without ptrace: of the calls made
   while children end all the time under a `SIGCHLD` handler without
-  `SA_RESTART`, up to three in a hundred.  Before Linux 5.19, which cannot hold
-  such a signal back, a change to the filesystem that is not to be made twice
-  (`mkdir`, `unlink`, `rename`) can fail so in every mode, carried out or not.
+  `SA_RESTART`, up to three in a hundred, more before Linux 5.19.
+* A change is made twice where its answer and a signal come at the same moment:
+  the kernel tells the supervisor that the answer was taken, drops it, and has
+  the call made again.  Under a signal every 100 us that is a few calls in a
+  thousand before Linux 5.19, fewer later.
 * Under ptrace a 64-bit program that calls `execve`, `chdir`, `bind` and the
   other calls of the trace tier by the 32-bit ABI (`int 0x80`) gets `ENOSYS`.
 * `name_to_handle_at` returns `EOPNOTSUPP`.

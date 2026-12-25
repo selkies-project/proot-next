@@ -718,7 +718,9 @@ fn do_sockaddr(r: &Req, sockfd: i32, addr: u64, len: usize, connect: bool) -> Re
             let (listener, id) = (attempt.listener, attempt.id);
             match attempt.wait().and_then(|()| attempt.install()) {
                 Err(super::notify::DROPPED) => {}
-                done => reply(listener, id, done.map(|()| 0)),
+                done => {
+                    reply(listener, id, done.map(|()| 0));
+                }
             }
         })
         .map_err(io_errno)?;
@@ -935,9 +937,13 @@ pub fn open_fifo_waiting(r: &Req, resolved: &Resolved, flags: i32) -> Result<Out
             let _pin = pin;
             let keep = flags & !(libc::O_CREAT | libc::O_EXCL | libc::O_TRUNC | libc::O_NOFOLLOW);
             match fifo_end(listener, id, tid, &path, keep) {
-                Ok(fd) => reply_fd(listener, id, fd.into_raw_fd(), flags & libc::O_CLOEXEC != 0),
+                Ok(fd) => {
+                    reply_fd(listener, id, fd.into_raw_fd(), flags & libc::O_CLOEXEC != 0);
+                }
                 Err(super::notify::DROPPED) => {}
-                Err(e) => reply(listener, id, Err(e)),
+                Err(e) => {
+                    reply(listener, id, Err(e));
+                }
             }
         })
         .map_err(io_errno)?;

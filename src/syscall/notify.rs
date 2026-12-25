@@ -31,11 +31,12 @@ use crate::seccomp::notify::{reply, reply_continue, reply_fd, still_valid};
 use crate::state::{Ctx, View};
 use crate::sys::{Errno, Result, SeccompNotif, check};
 use crate::syscall::nr::*;
+use crate::syscall::undelivered::{Answer, Made};
 use crate::syscall::{direct, names};
 use std::cell::OnceCell;
 use std::ffi::{CStr, CString};
 use std::io::Read;
-use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::sync::Arc;
 
@@ -115,12 +116,15 @@ impl<'a> Req<'a> {
         self.args[i]
     }
 
-    /// Notes that `EINTR` is an answer of this call from here on: it waits, or is not to be made
-    /// twice.  Until then the tracer or the stub makes a call again that a signal ended.
+    /// The call as the thread made it.
+    pub fn call(&self) -> crate::procs::Call {
+        (self.raw_nr as i64, self.args)
+    }
+
+    /// Notes that `EINTR` is an answer of this call from here on, as it may wait.  Until then the
+    /// tracer or the stub makes a call again that a signal ended.
     pub fn taken(&self) {
-        self.ctx
-            .procs
-            .taken(self.pid as i32, (self.raw_nr as i64, self.args));
+        self.ctx.procs.taken(self.pid as i32, self.id, self.call());
         self.ctx.mem.taken(&self.args);
     }
 
@@ -322,7 +326,7 @@ impl<'a> Req<'a> {
 /// * `req` - The notification as received.
 pub fn handle(ctx: &Ctx, listener: i32, req: &SeccompNotif) {
     // A thread's notification comes after its previous call, which what it held was for.
-    ctx.procs.called_again(req.pid as i32);
+    ctx.procs.called_again(req.pid as i32, Some(req.id));
     if !ctx.procs.admit(req.pid as i32) {
         reply(listener, req.id, Err(libc::ESRCH));
         return;
@@ -364,38 +368,68 @@ pub fn handle(ctx: &Ctx, listener: i32, req: &SeccompNotif) {
         variant,
         view: OnceCell::new(),
     };
-    let exclusive = |flags: u64| flags & libc::O_EXCL as u64 != 0;
-    if crate::syscall::ONCE_SYSCALLS.contains(&nr)
-        || (nr == OPEN && exclusive(r.arg(1)))
-        || (nr == OPENAT && exclusive(r.arg(2)))
-    {
+    if crate::syscall::WAITING_SYSCALLS.contains(&nr) {
         r.taken();
     }
+    let made = (!ctx.signals_wait).then(|| Made::of(&r, nr)).flatten();
+    let undelivered = match made
+        .as_ref()
+        .and_then(|made| ctx.procs.undelivered.begin(req.pid as i32, made))
+    {
+        Some(kept) => deliver(&r, kept),
+        // Withdrawn before it was begun, the call may have been made again and answered already.
+        None if made.is_some() && r.valid().is_err() => None,
+        None => carry_out(&r, nr),
+    };
+    if let Some(made) = made {
+        ctx.procs.undelivered.end(req.pid as i32, made, undelivered);
+    }
+}
+
+/// Carries a call out and answers it.
+///
+/// # Arguments
+/// * `r` - The notification.
+/// * `nr` - Canonical syscall number.
+///
+/// # Returns
+/// The answer where the thread was no longer waiting for it.
+fn carry_out(r: &Req, nr: i64) -> Option<Answer> {
     // A handler that panics answers too: the tracee would wait for good, and the worker be lost.
-    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| dispatch(&r, nr)));
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| dispatch(r, nr)));
     match outcome.unwrap_or(Err(libc::EIO)) {
-        Ok(Outcome::Value(v)) => reply(listener, req.id, v),
-        Ok(Outcome::Fd { fd, cloexec }) => reply_fd(listener, req.id, fd, cloexec),
+        Ok(Outcome::Value(v)) => deliver(r, Answer::Value(v)),
+        Ok(Outcome::Fd { fd, cloexec }) => {
+            deliver(r, Answer::Fd(unsafe { OwnedFd::from_raw_fd(fd) }, cloexec))
+        }
         Ok(Outcome::Continue) => {
             // From here a signal interrupts the kernel's own wait, for a FIFO's other end.
             if matches!(nr, OPEN | CREAT | OPENAT | OPENAT2) {
-                r.taken();
+                r.ctx.mem.taken(&r.args);
             }
-            reply_continue(listener, req.id)
+            reply_continue(r.listener, r.id);
+            None
         }
-        Ok(Outcome::Replied) => {}
-        Err(DROPPED) => {}
+        Ok(Outcome::Replied) | Err(DROPPED) => None,
         Err(e) => {
             note!(
-                ctx,
+                r.ctx,
                 2,
                 "pid {} {}: {}",
-                req.pid,
+                r.pid,
                 name(nr),
                 crate::sys::strerror(e)
             );
-            reply(listener, req.id, Err(e));
+            deliver(r, Answer::Value(Err(e)))
         }
+    }
+}
+
+/// Answers a call; returns the answer where the thread was no longer waiting for it.
+fn deliver(r: &Req, answer: Answer) -> Option<Answer> {
+    match answer {
+        Answer::Value(v) => (!reply(r.listener, r.id, v)).then_some(Answer::Value(v)),
+        Answer::Fd(fd, cloexec) => reply_fd(r.listener, r.id, fd.into_raw_fd(), cloexec),
     }
 }
 
@@ -677,6 +711,18 @@ enum Opening {
     Answered(Outcome),
 }
 
+/// Whether the open of a device may wait, as that of a serial line without a carrier does: all but
+/// the memory devices, `/dev/tty` and its like, and pseudoterminals.
+///
+/// # Arguments
+/// * `path` - The device's host path.
+fn may_wait(path: &[u8]) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+    let device = std::fs::metadata(std::ffi::OsStr::from_bytes(path)).map(|m| libc::major(m.rdev()));
+    !matches!(device, Ok(1 | 5 | 136..=143))
+}
+
 /// What is decided of an open before it is made: who opens the object, and whether the view
 /// lets it be opened that way.
 ///
@@ -715,6 +761,9 @@ fn prepare_open(
     match kind {
         Ok(libc::S_IFCHR | libc::S_IFBLK) => {
             if path_addr.is_some() && resolved.host == path {
+                if may_wait(path) {
+                    r.taken();
+                }
                 return Ok(Opening::Answered(Outcome::Continue));
             }
             return Ok(Opening::Here(flags));
@@ -730,6 +779,7 @@ fn prepare_open(
             }
             if let Some(addr) = path_addr {
                 if resolved.host == path {
+                    r.taken();
                     return Ok(Opening::Answered(Outcome::Continue));
                 }
                 if r.ctx.trap_mode()

@@ -21,6 +21,7 @@ use crate::fs::translate::{Base, detranslate_path, read_link, unmarked};
 use crate::state::View;
 use crate::sys::{Result, errno};
 use crate::syscall::rewrites::{Place, Rewrites};
+use crate::syscall::undelivered::Undelivered;
 use std::collections::{HashMap, VecDeque};
 use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -245,7 +246,9 @@ pub struct ProcTable {
     /// until the thread's next stop or notification, by when that call was made, or its end.
     held: Mutex<HashMap<i32, Vec<Arc<OwnedFd>>>>,
     /// Threads whose call is not to be made again (see [`ProcTable::taken`]).
-    taken: Mutex<HashMap<i32, Call>>,
+    taken: Mutex<HashMap<i32, (u64, Call)>>,
+    /// Answers that signals kept from their threads.
+    pub undelivered: Undelivered,
     /// Set once any process has a view of its own.
     nested: AtomicBool,
     /// Locked while a fork's snapshot is on its way to the child, so that no other thread finds
@@ -283,6 +286,7 @@ impl ProcTable {
             umask_open: AtomicUsize::new(0),
             held: Mutex::new(HashMap::new()),
             taken: Mutex::new(HashMap::new()),
+            undelivered: Undelivered::default(),
             nested: AtomicBool::new(false),
             attributing: Mutex::new(()),
             defaults: RwLock::new(TraceeInfo::default()),
@@ -381,19 +385,33 @@ impl ProcTable {
     }
 
     /// Notes that `EINTR` is an answer of the call thread `tid` makes, one let into the kernel that
-    /// may wait there, such as the open of a FIFO, or one that is not to be made twice.
-    pub fn taken(&self, tid: i32, call: Call) {
-        self.taken.lock().unwrap().insert(tid, call);
+    /// may wait there, such as the open of a FIFO.
+    ///
+    /// # Arguments
+    /// * `tid` - The thread.
+    /// * `id` - Its notification's id, which grows from call to call.
+    /// * `call` - The call.
+    pub fn taken(&self, tid: i32, id: u64, call: Call) {
+        self.taken.lock().unwrap().insert(tid, (id, call));
     }
 
     /// Whether thread `tid`'s `call` is one of [`ProcTable::taken`], and not one after it that the
     /// supervisor has yet to receive.
     pub fn is_taken(&self, tid: i32, call: &Call) -> bool {
-        self.taken.lock().unwrap().get(&tid) == Some(call)
+        self.taken
+            .lock()
+            .unwrap()
+            .get(&tid)
+            .is_some_and(|(_, taken)| taken == call)
     }
 
     /// Notes that thread `tid` stopped or made another call: its previous one is made.
-    pub fn called_again(&self, tid: i32) {
+    ///
+    /// # Arguments
+    /// * `tid` - The thread.
+    /// * `id` - The new notification's id, or `None` for a stop.  One that comes late, for a call
+    ///   a signal ended, says nothing of the calls after it.
+    pub fn called_again(&self, tid: i32, id: Option<u64>) {
         if self.umask_open.load(Ordering::SeqCst) != 0 {
             self.umasks_settle(|t, _| t == tid);
         }
@@ -403,7 +421,10 @@ impl ProcTable {
         }
         drop(held);
         let mut taken = self.taken.lock().unwrap();
-        if !taken.is_empty() {
+        if taken
+            .get(&tid)
+            .is_some_and(|(made, _)| id.is_none_or(|id| id > *made))
+        {
             taken.remove(&tid);
         }
     }
@@ -558,6 +579,7 @@ impl ProcTable {
         });
         self.held.lock().unwrap().retain(|t, _| !threads.contains(t));
         self.taken.lock().unwrap().retain(|t, _| !threads.contains(t));
+        self.undelivered.forget(|t| threads.contains(&t));
         if self.umask_open.load(Ordering::SeqCst) != 0 {
             self.umasks_settle(|t, _| threads.contains(&t));
         }
@@ -1185,9 +1207,9 @@ mod tests {
         assert!(stands(&t));
         t.umask_changes(1);
         assert!(!stands(&t), "the call may be done at any moment");
-        t.called_again(2);
+        t.called_again(2, None);
         assert!(!stands(&t), "another thread's call says nothing");
-        t.called_again(1);
+        t.called_again(1, None);
         assert!(stands(&t));
         t.forget(me);
         assert_eq!(t.umask(me), real);

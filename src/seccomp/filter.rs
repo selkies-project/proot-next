@@ -447,6 +447,15 @@ fn build_tiers(t64: &Table, t32: &Table, trace_ret: Option<u32>) -> Vec<SockFilt
     program
 }
 
+/// Whether the kernel knows `SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV`, which [`install`] uses where
+/// it does: with no program to read, a call with known flags fails with `EFAULT`.
+pub fn holds_signals_back() -> bool {
+    let flags = SECCOMP_FILTER_FLAG_NEW_LISTENER | SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV;
+    let null = std::ptr::null::<SockFprog>();
+    let rc = unsafe { libc::syscall(libc::SYS_seccomp, SECCOMP_SET_MODE_FILTER, flags, null) };
+    rc < 0 && errno() == libc::EFAULT
+}
+
 /// Installs `program` in the calling thread and returns the listener fd.
 ///
 /// Must run in the child, after `PR_SET_NO_NEW_PRIVS` and `PTRACE_TRACEME`,

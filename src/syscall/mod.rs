@@ -6,6 +6,7 @@ pub mod notify;
 pub mod nr;
 pub mod rewrites;
 pub mod traced;
+pub mod undelivered;
 
 use nr::*;
 
@@ -77,35 +78,9 @@ pub const FAKE_ROOT_SYSCALLS: &[i64] = &[
 /// with a read-only binding: the kernel, which knows of none, would make them there.
 pub const HELD_READ_ONLY_SYSCALLS: &[i64] = &[FCHMOD, FCHOWN, FSETXATTR, FREMOVEXATTR];
 
-/// Served syscalls that are not to be made twice, as the second gives another answer, or that may
-/// wait for a peer.  Any other one that a signal ends may be made again although the supervisor had
-/// it, as happens before Linux 5.19; an open is judged by its flags.
-pub const ONCE_SYSCALLS: &[i64] = &[
-    MKDIR,
-    MKDIRAT,
-    MKNOD,
-    MKNODAT,
-    RMDIR,
-    UNLINK,
-    UNLINKAT,
-    RENAME,
-    RENAMEAT,
-    RENAMEAT2,
-    LINK,
-    LINKAT,
-    SYMLINK,
-    SYMLINKAT,
-    SETXATTR,
-    LSETXATTR,
-    REMOVEXATTR,
-    LREMOVEXATTR,
-    OPENAT2,
-    CONNECT,
-    BIND,
-    SOCKETCALL,
-    EXECVE,
-    EXECVEAT,
-];
+/// Served syscalls that may wait for a peer, or whose carrying out ends the program: `EINTR` is
+/// their answer once the supervisor has them, where others are made again.
+pub const WAITING_SYSCALLS: &[i64] = &[CONNECT, SOCKETCALL, EXECVE, EXECVEAT];
 
 /// Whether syscall `nr` (x86_64 numbering) may be served through a notification in every mode.
 pub fn is_notified(nr: i64) -> bool {

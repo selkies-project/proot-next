@@ -647,7 +647,7 @@ fn ask(nr: isize, a: [usize; 6]) -> isize {
 /// A signal handled before the supervisor has received the notification ends
 /// the call with `EINTR` where the handler has no `SA_RESTART`, an answer
 /// `stat` or `mkdir` never gives: nothing has been done then, and the call is
-/// made again.  One the supervisor has and that is not to be made twice has
+/// made again.  One the supervisor has and that may wait for a peer has
 /// its flag at [`layout::TAKEN`] set, and `EINTR` is its answer.
 ///
 /// # Arguments
