@@ -103,7 +103,10 @@ refused with a message. `PROOT_NEST=0` turns off the match by name.
 The kernel hands a notification to the longest-waiting receiver. On an idle
 host that is a cold core, and the wake-up costs more than the work. One thread
 waits at a time and spins briefly first; whoever grabs the token next is
-already warm. The spin budget decays to zero when requests stop arriving.
+already warm. The spin budget decays to zero when requests stop arriving. From
+Linux 6.6, while one thread of the program makes all the calls, the kernel is
+asked to wake the supervisor on the processor that thread is leaving, which is
+warm by itself, and nobody spins.
 
 ## Path translation
 

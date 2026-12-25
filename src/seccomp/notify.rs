@@ -6,6 +6,10 @@
 //! receives it releases the token and serves the request itself; whichever
 //! spinning follower grabs the token becomes the next leader.  Idle threads
 //! park after `spin_us`.
+//!
+//! From Linux 6.6 the kernel can wake the leader on the processor the calling
+//! thread is leaving, and the caller back on the leader's: warm without
+//! spinning.  That is asked for while one thread makes all the calls ([`Caller`]).
 
 use crate::state::Ctx;
 use crate::sys::*;
@@ -16,7 +20,7 @@ use std::time::{Duration, Instant};
 /// The listener pool; see [`start`].
 pub struct Pool {
     listener: i32,
-    token: Mutex<()>,
+    token: Mutex<Caller>,
     park: Mutex<()>,
     cv: Condvar,
     parked: AtomicUsize,
@@ -27,6 +31,48 @@ pub struct Pool {
 
 /// Longest a follower spins for the token before parking, in microseconds.
 const FOLLOWER_SPIN_US: u64 = 20;
+
+/// Who makes the calls, which decides where the kernel wakes the leader (Linux 6.6).
+///
+/// Woken on the processor the calling thread is leaving, and that thread back on the leader's,
+/// both are warm and a call takes less time.  With several threads calling it would draw them all
+/// to one processor while others idle: a `make -j8` took up to half again as long.
+#[derive(Default)]
+struct Caller {
+    /// The thread that made the last call.
+    tid: u32,
+    /// Calls it made in a row.
+    in_a_row: u32,
+    /// Whether the leader is woken on the caller's processor now.
+    wakes_here: bool,
+    /// Whether the kernel does not know how to.
+    refused: bool,
+}
+
+/// Calls in a row that show one thread to be the only one calling.
+const ALONE: u32 = 64;
+
+impl Caller {
+    /// Notes a call of thread `tid`.
+    fn called(&mut self, listener: i32, tid: u32) {
+        if tid == self.tid {
+            self.in_a_row = self.in_a_row.saturating_add(1);
+        } else {
+            (self.tid, self.in_a_row) = (tid, 0);
+        }
+        let alone = self.in_a_row >= ALONE;
+        if alone != self.wakes_here && !self.refused {
+            let flags = if alone {
+                SECCOMP_USER_NOTIF_FD_SYNC_WAKE_UP
+            } else {
+                0
+            };
+            let rc = unsafe { libc::ioctl(listener, SECCOMP_IOCTL_NOTIF_SET_FLAGS as _, flags) };
+            self.refused = rc != 0;
+            self.wakes_here = alone && !self.refused;
+        }
+    }
+}
 
 /// Blocking receive; `None` once no process uses the filter any more.
 ///
@@ -91,7 +137,7 @@ fn thread_main(listener: i32, pool: Arc<Pool>, ctx: Arc<Ctx>, spin_us: u64) {
         if pool.closed.load(Ordering::Acquire) {
             return;
         }
-        let guard = 'tok: loop {
+        let mut caller = 'tok: loop {
             let start = Instant::now();
             let follower_spin = FOLLOWER_SPIN_US.min(pool.budget.load(Ordering::Relaxed));
             loop {
@@ -117,11 +163,16 @@ fn thread_main(listener: i32, pool: Arc<Pool>, ctx: Arc<Ctx>, spin_us: u64) {
             }
         };
         let budget = pool.budget.load(Ordering::Relaxed);
-        let hit = wait_ready(listener, budget);
-        pool.budget
-            .store(if hit { spin_us } else { budget / 2 }, Ordering::Relaxed);
+        let hit = wait_ready(listener, if caller.wakes_here { 0 } else { budget });
+        if !caller.wakes_here {
+            pool.budget
+                .store(if hit { spin_us } else { budget / 2 }, Ordering::Relaxed);
+        }
         let req = recv(listener);
-        drop(guard);
+        if let Some(r) = &req {
+            caller.called(listener, r.pid);
+        }
+        drop(caller);
         if pool.parked.load(Ordering::Acquire) > 0 {
             let _pg = pool.park.lock().unwrap();
             pool.cv.notify_one();
@@ -169,17 +220,17 @@ impl Pool {
 /// # Returns
 /// The pool, to wait for its shutdown.
 pub fn start(listener: i32, ctx: Arc<Ctx>) -> Arc<Pool> {
+    let spin_us = ctx.config.spin_us;
     let pool = Arc::new(Pool {
         listener,
-        token: Mutex::new(()),
+        token: Mutex::new(Caller::default()),
         park: Mutex::new(()),
         cv: Condvar::new(),
         parked: AtomicUsize::new(0),
         closed: AtomicBool::new(false),
-        budget: AtomicU64::new(ctx.config.spin_us),
+        budget: AtomicU64::new(spin_us),
     });
     let threads = ctx.config.threads.max(1);
-    let spin_us = ctx.config.spin_us;
     for i in 0..threads {
         let (pool, ctx) = (pool.clone(), ctx.clone());
         std::thread::Builder::new()

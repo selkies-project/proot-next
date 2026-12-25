@@ -475,6 +475,13 @@ time, spinning on `poll` for `PROOT_SPIN_US` before sleeping, and hands the
 token to a spinning follower when it receives.  Four threads was the sweet
 spot on a 32-core powersave host; 32 threads was 3x slower than one.
 
+From Linux 6.6 the listener takes `SECCOMP_USER_NOTIF_FD_SYNC_WAKE_UP`: the
+kernel wakes the receiver on the processor the calling thread is leaving, and
+the caller back there, warm without spinning.  With several threads calling this
+draws them all to one processor (`make -j8` on two took a third longer), so the
+leader sets it once one thread has made 64 calls in a row and clears it at the
+first call of another.  A `find` alone then takes 4 to 14% less.
+
 ## Path translation
 
 `fs/binding.rs` holds the longest-prefix tables both ways, and keeps the

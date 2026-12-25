@@ -71,6 +71,10 @@ pub const SECCOMP_IOCTL_NOTIF_RECV: u64 = 0xc050_2100;
 pub const SECCOMP_IOCTL_NOTIF_SEND: u64 = 0xc018_2101;
 pub const SECCOMP_IOCTL_NOTIF_ID_VALID: u64 = 0x4008_2102;
 pub const SECCOMP_IOCTL_NOTIF_ADDFD: u64 = 0x4018_2103;
+/// `seccomp(2)`: flags of the listener (Linux 6.6).
+pub const SECCOMP_IOCTL_NOTIF_SET_FLAGS: u64 = 0x4008_2104;
+/// A notification wakes its receiver on the processor its thread is about to leave.
+pub const SECCOMP_USER_NOTIF_FD_SYNC_WAKE_UP: u64 = 1;
 pub const SECCOMP_FILTER_FLAG_NEW_LISTENER: u64 = 1 << 3;
 /// `seccomp(2)`: once a notification is received, only a fatal signal ends its wait (Linux 5.19).
 pub const SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV: u64 = 1 << 5;
