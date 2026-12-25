@@ -836,7 +836,10 @@ def ended(pid, limit=10):
     end = time.time() + limit
     while time.time() < end:
         got, status = os.waitpid(pid, os.WNOHANG | os.WUNTRACED)
-        if got: return 'stopped' if os.WIFSTOPPED(status) else os.waitstatus_to_exitcode(status)
+        if got and os.WIFSTOPPED(status): return 'stopped'
+        if got:
+            while select.select([top], [], [], 0.1)[0]: sys.stderr.write(os.read(top, 4096).decode())
+            sys.stderr.write(seen); return os.waitstatus_to_exitcode(status)
         time.sleep(0.01)
     os.killpg(pid, signal.SIGKILL)
     return 'nothing'
