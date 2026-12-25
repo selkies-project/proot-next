@@ -39,7 +39,7 @@ bindings:
 | `--chdir`, `--setenv`, `--unsetenv`, `--clearenv`, `--argv0`, `--args` | As in bwrap. |
 | `--seccomp`, `--add-seccomp-fd` | The program is installed in the child after proot-next's own filter. `ERRNO` outranks notification, so a caller's denials still apply. |
 | `--info-fd`, `--json-status-fd` | `{"child-pid": N}` after the fork; the status fd also gets `{"exit-code": N}`. |
-| `--die-with-parent` | Already the behavior. |
+| `--die-with-parent` | The launch ends when its caller dies, and with `--unshare-pid` what the command left running ends with the command. Otherwise bwrap mode returns once the last process of the sandbox has gone, where bubblewrap returns with the command. |
 | `--new-session` | `setsid()` in the child. |
 | `--hostname` | Reported by `uname(2)`. Dropped in a nested launch when the outer launch has no `-k` or `--hostname`. |
 | `--unshare-*`, `--share-net`, `--uid`, `--gid`, `--cap-*`, `--userns*`, `--pidns`, `--lock-file`, `--sync-fd`, `--block-fd`, `--as-pid-1` | Accepted and ignored. |

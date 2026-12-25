@@ -13,6 +13,7 @@
 
 use crate::exec::{Answer, Exe, Rewritten};
 use crate::note;
+use crate::signals;
 use crate::state::Ctx;
 use crate::sys::{errno, strerror};
 use crate::syscall::traced;
@@ -68,6 +69,10 @@ pub fn run(ctx: &Arc<Ctx>, root: i32) -> i32 {
                 } else {
                     128 + libc::WTERMSIG(status)
                 };
+                signals::first_ended();
+                if ctx.config.kill_on_exit {
+                    signals::end_guests();
+                }
             }
             ctx.forget(pid);
             tracees.remove(&pid);
@@ -184,6 +189,9 @@ pub fn run(ctx: &Arc<Ctx>, root: i32) -> i32 {
                         && e != libc::ESRCH
                     {
                         note!(ctx, 1, "pid {pid}: listen: {}", strerror(e));
+                    }
+                    if pid == root {
+                        signals::first_stopped(pid, sig);
                     }
                     continue;
                 }
@@ -495,7 +503,7 @@ fn address_space_summary(pid: i32) -> String {
 ///
 /// Tracees always die with the supervisor: once the listener is gone every
 /// translated syscall would fail with `ENOSYS`, so an orphaned tracee is
-/// never useful.  `--kill-on-exit` is therefore accepted but implied.
+/// never useful.
 pub fn options(ctx: &Ctx) -> i64 {
     let _ = ctx;
     ptrace::DEFAULT_OPTIONS | ptrace::OPTION_EXITKILL

@@ -30,6 +30,7 @@ use crate::guest_stub::{self, layout};
 use crate::note;
 use crate::procs::{Cwd, ProcTable, TraceeInfo};
 use crate::seccomp::{filter, notify};
+use crate::signals;
 use crate::state::Ctx;
 use crate::sys::{errno, strerror};
 use crate::syscall::{
@@ -367,6 +368,7 @@ pub fn run(config: Config) -> Result<i32, String> {
     for warning in &ctx.config.warnings {
         eprintln!("{warning}");
     }
+    let signals = signals::hold(ctx.config.die_with_parent);
     let pid = unsafe { libc::fork() };
     if pid < 0 {
         return Err(format!("fork: {}", strerror(errno())));
@@ -377,6 +379,7 @@ pub fn run(config: Config) -> Result<i32, String> {
             libc::close(sv[0]);
             // Before the filter, which may trap the signal calls.
             restore_start();
+            signals.restore();
             if let Some(dir) = &pinned_cwd {
                 if libc::chdir(dir.as_ptr()) < 0 {
                     libc::_exit(121);
@@ -538,6 +541,7 @@ pub fn run(config: Config) -> Result<i32, String> {
     } else {
         GO
     };
+    signals::serve(signals, pid);
     let pool = notify::start(listener, ctx.clone());
     if unsafe { libc::write(sv[0], &go as *const u8 as *const _, 1) } != 1 {
         let mut st = 0;
@@ -549,6 +553,10 @@ pub fn run(config: Config) -> Result<i32, String> {
     }
     let code = if no_ptrace {
         let code = wait_root(pid);
+        signals::first_ended();
+        if ctx.config.kill_on_exit {
+            signals::end_guests();
+        }
         pool.wait_closed();
         code
     } else {
@@ -765,7 +773,7 @@ fn become_subreaper() {
 fn wait_root(pid: i32) -> i32 {
     let code = loop {
         let mut status = 0;
-        let got = unsafe { libc::waitpid(-1, &mut status, 0) };
+        let got = unsafe { libc::waitpid(-1, &mut status, libc::WUNTRACED) };
         if got < 0 {
             match errno() {
                 libc::EINTR => continue,
@@ -780,6 +788,9 @@ fn wait_root(pid: i32) -> i32 {
         }
         if libc::WIFSIGNALED(status) {
             break 128 + libc::WTERMSIG(status);
+        }
+        if libc::WIFSTOPPED(status) {
+            signals::first_stopped(pid, libc::WSTOPSIG(status));
         }
     };
     std::thread::Builder::new()

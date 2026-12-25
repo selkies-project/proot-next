@@ -17,6 +17,20 @@ filter with `SECCOMP_FILTER_FLAG_NEW_LISTENER`, passes the listener fd back
 over a socketpair with `SCM_RIGHTS`, raises `SIGSTOP`, then `chdir`s and
 `execve`s.  Both of those last calls are already traced.
 
+## Signals
+
+The supervisor shares its caller's process group with the guest, so the
+terminal's `^C` and `^Z` reach both, and died or stopped of them before the
+guest could answer.  `signals.rs` blocks the signals that end or stop in every
+thread and takes them in one: those the kernel sent the whole group are the
+guest's own business, those a process sent the supervisor's pid go on to the
+first tracee, and the supervisor stops itself once the first tracee has stopped
+in answer to the terminal, for the caller's shell to see the job stop.  A stop
+of the guest by its own pid is left alone: whoever sent it continues that pid
+only.  Once the first tracee is gone a signal to end kills what is left.
+`--die-with-parent` is a parent-death signal taken the same way, so temporary
+directories go too.
+
 ## ABIs
 
 Two hosts: x86_64 (serving x86_64 and i386 tracees) and aarch64 (serving

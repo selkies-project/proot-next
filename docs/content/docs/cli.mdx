@@ -14,7 +14,7 @@ most users rely on.
 | `-b host[:guest]`, `--bind`, `-m`, `--mount` | Make a host path visible at a guest path. Files work as well as directories. Later bindings win over earlier ones on equal prefixes; longer prefixes win over shorter. A guest path that does not exist gets an empty mount point for the run, as in PRoot, so its directory lists it (see `PROOT_DONT_POLLUTE_ROOTFS`). A relative guest path starts at the working directory, and a `!` after it is dropped: a symlink there is never followed. A host path that does not exist is warned about, as PRoot does (`PROOT_IGNORE_MISSING_BINDINGS` silences it); it is found once it appears, unless the rootfs has something at the guest path, which then stays. |
 | `-w path`, `--cwd`, `--pwd` | Initial working directory, as a guest path. Defaults to the host's current directory when that is visible in the guest, else `/`. |
 | `-k release`, `--kernel-release` | Report `release` from `uname(2)`. |
-| `--kill-on-exit` | Accepted for compatibility. Tracees always die with the supervisor: once it is gone their translated syscalls would fail, so an orphan is never useful. |
+| `--kill-on-exit` | Kill what the command left running once it exits. Without it the launch lasts until the last process of the guest has gone, as in PRoot. |
 | `-v n`, `--verbose` | Diagnostics on stderr. `1` reports errors from the ptrace tier and fatal signals, `2` every translation, `3` every ptrace stop. |
 | `-0`, `--root-id` | Fake root: `getuid` and friends return 0, `setuid`/`setgroups`/`capset` succeed, `chown`/`mknod` refusals read as success, your own files stat as root's, and `/proc/<pid>/status` says root. What `apt-get install` inside a rootfs needs. |
 | `-i uid:gid`, `--change-id` | `-0` with these ids in place of root's. |
@@ -33,6 +33,12 @@ as seen from inside the guest, and `argv[0]` stays as typed, like a shell.
 - **The rootfs may live under a bound directory.** proot-apps keeps images
   under `$HOME`, which `-R` binds; the longest prefix wins, so paths inside
   the rootfs still translate to the rootfs.
+- **Signals are the guest's.** `^C` and `^Z` on a terminal are left for the
+  guest to answer, and the launch stops when the command does. A signal sent to
+  the pid of `proot` itself, `SIGTERM` and `SIGHUP` included, is passed on to the
+  command, or ends what is left once the command has exited. A command that
+  ignores `SIGTERM`, as an interactive shell does, thus keeps running; with the
+  pid of `proot` only `SIGKILL` is certain.
 - **`/proc/self/exe` is truthful.** Dynamic programs are started through their
   own loader, so the kernel's idea of the executable is the loader; the
   supervisor answers `readlink` with the program the tracee asked to run.

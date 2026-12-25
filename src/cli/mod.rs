@@ -33,7 +33,7 @@ Regular options:
   -r *path*, --rootfs=*path*    Use *path* as the new guest root file-system, default is /.
   -b *path*, --bind=*path*      Make the content of *path* accessible in the guest rootfs (host:guest).
   -w *path*, --cwd=*path*       Set the initial working directory to *path*.
-  --kill-on-exit                Kill all processes on command exit (always on; accepted for compatibility).
+  --kill-on-exit                Kill all processes on command exit.
   -v *value*, --verbose=*value* Set the level of debug information to *value*.
   -V, --version                 Print version, copyright, license and contact, then exit.
   -h, --help                    Print the version and the command-line usage, then exit.

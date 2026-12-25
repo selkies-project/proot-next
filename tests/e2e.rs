@@ -757,6 +757,139 @@ $B --ro-bind / / --tmpfs /mnt sh -c 'echo t > /mnt/x; cat /mnt/x'
     }
 }
 
+/// Runs a python script with a terminal at hand: `start(program, *args)` runs a program as a
+/// shell runs a job, in a process group of its own in the terminal's foreground, and gives its
+/// pid; `until(text)` reads what it prints up to `text`, `type(text)` types.
+fn on_a_terminal(script: &str) -> Output {
+    let helpers = r#"
+import os, pty, signal, sys, time, select, fcntl, termios
+P = sys.argv[1]
+top, tty = pty.openpty()
+if os.fork():
+    status = os.wait()[1]
+    sys.exit(os.waitstatus_to_exitcode(status))
+os.setsid()
+fcntl.ioctl(tty, termios.TIOCSCTTY, 0)
+signal.signal(signal.SIGTTOU, signal.SIG_IGN)
+seen = ''
+def start(*args):
+    pid = os.fork()
+    if pid == 0:
+        os.setpgid(0, 0)
+        os.tcsetpgrp(tty, os.getpgrp())
+        signal.signal(signal.SIGTTOU, signal.SIG_DFL)
+        for fd in range(3): os.dup2(tty, fd)
+        os.execvp(args[0], args)
+    return pid
+def until(text, limit=10):
+    global seen
+    end = time.time() + limit
+    while text not in seen:
+        if not select.select([top], [], [], max(0, end - time.time()))[0]:
+            print('no', repr(text), 'in', repr(seen)); sys.exit(1)
+        seen += os.read(top, 4096).decode()
+    at = seen.index(text) + len(text)
+    before, seen = seen[:at], seen[at:]
+    return before
+def type(text): os.write(top, text.encode())
+def ended(pid, limit=10):
+    end = time.time() + limit
+    while time.time() < end:
+        got, status = os.waitpid(pid, os.WNOHANG | os.WUNTRACED)
+        if got: return 'stopped' if os.WIFSTOPPED(status) else os.waitstatus_to_exitcode(status)
+        time.sleep(0.01)
+    os.killpg(pid, signal.SIGKILL)
+    return 'nothing'
+"#;
+    Command::new("python3")
+        .args(["-c", &format!("{helpers}\n{script}")])
+        .arg(proot())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap()
+}
+
+/// `^C` is the guest's to answer: it killed the supervisor, and the guest with it, before a
+/// shell's trap or an interpreter's prompt could run.  `^Z` likewise stops the launch once the
+/// guest has answered it, and continuing the job continues both.
+#[test]
+fn the_terminals_signals_are_the_guests() {
+    let o = on_a_terminal(
+        r#"
+trap = "trap 'echo caught; ls / > /dev/null; exit 7' INT; echo ready; while :; do sleep 0.05; done"
+pid = start(P, '-r', '/', 'sh', '-c', trap)
+until('ready'); type('\x03'); until('caught'); print(ended(pid))
+pid = start(P, '-r', '/', 'sh', '-c', 'echo ready; exec sleep 20')
+until('ready'); time.sleep(0.2); type('\x03'); print(ended(pid))
+editor = '''
+import os, signal, time
+def stop(*_):
+    time.sleep(0.3); os.listdir('/usr'); print('restored', flush=True)
+    signal.signal(signal.SIGTSTP, signal.SIG_DFL); os.kill(os.getpid(), signal.SIGTSTP)
+signal.signal(signal.SIGTSTP, stop)
+print('ready', flush=True); time.sleep(0.8); os.listdir('/usr'); print('back', flush=True)
+'''
+pid = start(P, '-r', '/', '-b', '/etc:/pn-x', 'python3', '-c', editor)
+until('ready'); type('\x1a'); until('restored'); print(ended(pid))
+time.sleep(0.3); os.killpg(pid, signal.SIGCONT); until('back'); print(ended(pid))
+pid = start(P, '-r', '/', 'sh', '-c', 'echo ready; exec sleep 1')
+until('ready'); time.sleep(0.2); type('\x1a'); print(ended(pid))
+os.kill(pid, signal.SIGCONT); print(ended(pid))
+"#,
+    );
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(stdout(&o), "7\n130\nstopped\n0\nstopped\n0", "{err}");
+}
+
+/// A signal sent to the supervisor's pid, the only one its caller knows, goes on to the
+/// command, which could not clean up before; once the command is gone it ends what is left,
+/// and `--kill-on-exit` does so by itself.  A freezer that stops the guest by its own pid finds
+/// it continued by that pid.
+#[test]
+fn signals_to_the_supervisor_reach_the_guest() {
+    let script = r#"
+import os, signal, subprocess, sys, time
+P = sys.argv[1]
+def run(*args):
+    return subprocess.Popen([P, '-r', '/', *args], stdout=subprocess.PIPE, text=True)
+for name in ('TERM', 'HUP', 'INT'):
+    p = run('sh', '-c', f"trap 'echo {name}; ls / > /dev/null; exit 3' {name}; echo ready; while :; do sleep 0.05; done")
+    p.stdout.readline(); p.send_signal(getattr(signal, 'SIG' + name))
+    print(p.stdout.readline().strip(), p.wait(10))
+p = run('sh', '-c', 'sleep 30 > /dev/null & echo ready; exit 5')
+p.stdout.readline(); time.sleep(0.3); print(p.poll()); p.terminate(); print(p.wait(10))
+p = run('--kill-on-exit', 'sh', '-c', 'setsid sleep 30 > /dev/null & sleep 30 & exit 6')
+print(p.wait(10))
+p = run('sh', '-c', 'echo $$; i=0; while [ $i -lt 20 ]; do sleep 0.05; i=$((i+1)); done; ls / > /dev/null')
+pid = int(p.stdout.readline()); os.kill(pid, signal.SIGSTOP); time.sleep(0.3)
+state = lambda pid: open(f'/proc/{pid}/stat').read().rsplit(') ', 1)[1][0]
+print(state(p.pid) in 'SRD', state(pid) in 'tT'); os.kill(pid, signal.SIGCONT); print(p.wait(10))
+"#;
+    let o = Command::new("python3")
+        .args(["-c", script])
+        .arg(proot())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let want = "TERM 3\nHUP 3\nINT 3\nNone\n5\n6\nTrue True\n0";
+    assert_eq!(stdout(&o), want, "{}", String::from_utf8_lossy(&o.stderr));
+}
+
+/// `--die-with-parent` ends the launch with its caller, and leaves nothing of it behind.
+#[test]
+fn bwrap_dies_with_its_parent() {
+    let tmp = tmpdir("bwrap-parent");
+    let d = tmp.path().canonicalize().unwrap();
+    let script = r#"
+export XDG_RUNTIME_DIR=$PWD/run; mkdir -m 700 run
+bash -c '$B $S --bind . /d --chdir /d --die-with-parent sh -c "setsid sleep 30 & echo \$! > pid; exec sleep 30" & while [ ! -s pid ]; do sleep 0.05; done; kill -9 $$' 2> /dev/null
+sleep 0.5; grep -s '^State:.[^Z]' /proc/$(cat pid)/status; ls run/bwrap 2> /dev/null; ls run
+timeout 10 $B $S --unshare-pid --die-with-parent sh -c 'sleep 30 & exit 4'; echo $?
+"#;
+    let (out, err) = bwrap_script_in(&[], &d, script);
+    assert_eq!(out, "bwrap\n4", "{err}");
+}
+
 /// PRoot's options as PRoot reads them: a `!` after a guest path is no part of its name, a
 /// relative one starts at the working directory, a binding of what does not exist is warned
 /// about and does not hide the rootfs's own file, and `-i` gives the ids it names.

@@ -28,6 +28,7 @@ mod guest_stub;
 pub mod launch;
 mod procs;
 mod seccomp;
+mod signals;
 mod state;
 mod sys;
 mod syscall;

@@ -572,7 +572,7 @@ fn merge_setup(t: &mut Trampoline, config: &Config, warning: Option<String>) {
             .map(|e| e.iter().map(|c| c.as_bytes().to_vec()).collect());
     }
     t.new_session |= config.new_session;
-    t.die_with_parent |= config.kill_on_exit && config.bwrap_mode;
+    t.die_with_parent |= config.die_with_parent;
     t.seccomp_programs.extend(config.seccomp_programs.iter().cloned());
     t.info_fds.extend(config.info_fds.iter().copied());
     t.json_status_fds.extend(config.json_status_fds.iter().copied());

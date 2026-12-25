@@ -33,8 +33,10 @@ pub struct Config {
     /// `cwd` was not given on the command line: it is the caller's working
     /// directory, to be kept only where the guest can see it.
     pub cwd_default: bool,
-    /// Kill every tracee when the supervisor exits.
+    /// Kill every tracee once the command has exited.
     pub kill_on_exit: bool,
+    /// End the launch when its caller dies (bwrap `--die-with-parent`).
+    pub die_with_parent: bool,
     /// Verbosity, 0 is quiet.
     pub verbose: i32,
     /// Command and arguments to run inside the guest; `argv[0]` first.
@@ -116,6 +118,7 @@ impl Default for Config {
             cwd: b".".to_vec(),
             cwd_default: false,
             kill_on_exit: false,
+            die_with_parent: false,
             verbose,
             command: Vec::new(),
             env: None,

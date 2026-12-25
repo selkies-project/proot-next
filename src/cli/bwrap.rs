@@ -321,7 +321,7 @@ impl<'a> Parser<'a> {
             | "--not-a-security-boundary" => {}
             "--clearenv" => self.env.clear(),
             "--new-session" => self.config.new_session = true,
-            "--die-with-parent" => self.config.kill_on_exit = true,
+            "--die-with-parent" => self.config.die_with_parent = true,
             "--args" => {
                 if in_file {
                     return die("--args not supported in arguments file");
@@ -685,6 +685,8 @@ impl<'a> Parser<'a> {
         if given("--as-pid-1") && !self.config.lock_files.is_empty() {
             return die("Specifying --as-pid-1 and --lock-file is not permitted");
         }
+        // bubblewrap returns with the command, and a pid namespace ends with bubblewrap.
+        self.config.kill_on_exit = self.config.die_with_parent && given("--unshare-pid");
         self.command(command);
         for fd in self.seccomp_fd.into_iter().chain(self.seccomp_fds.clone()) {
             let program = self.take(fd).map_err(|e| {
@@ -994,7 +996,7 @@ mod tests {
             ]
         );
         assert_eq!(command, v(&["/bin/sh", "-c", "--die-with-parent"]));
-        assert!(!parser.config.kill_on_exit);
+        assert!(!parser.config.die_with_parent);
     }
 
     #[test]
@@ -1091,7 +1093,7 @@ mod tests {
             "--die-with-parent --new-session --chdir app --setenv FOO bar --unshare-all --hostname box true";
         let config = parse(line.split(' ').map(OsString::from).collect(), &Local).unwrap();
         fs::remove_dir_all(std::ffi::OsStr::from_bytes(&config.cleanup_dirs[0])).unwrap();
-        assert!(config.kill_on_exit && config.new_session && config.bwrap_mode);
+        assert!(config.die_with_parent && config.kill_on_exit && config.new_session && config.bwrap_mode);
         assert_eq!(config.cwd, b"/app");
         assert_eq!(config.hostname.as_deref(), Some(&b"box"[..]));
         assert!(config.env.unwrap().contains(&CString::new("FOO=bar").unwrap()));
