@@ -627,7 +627,7 @@ pub fn pending_of(plan: &ExecPlan, by: i32) -> PendingExec {
         guest: plan.guest_prog.clone(),
         host: plan.host_prog.clone(),
         file: plan.file.clone(),
-        restore: None,
+        restore: Vec::new(),
         enter: plan
             .trampoline
             .as_ref()

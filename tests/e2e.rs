@@ -1378,6 +1378,41 @@ fn calls_that_take_a_path_answer_as_the_kernel_answers_them() {
     }
 }
 
+/// Programs started from many threads at once are each the one asked for
+/// (`tests/probes/spawnstorm.c`).  Without ptrace a child forked while another thread's exec had its path
+/// rewritten kept the rewritten bytes in its copy of the memory, and could not exec by that
+/// string; and of the threads of a process that exec at once, one that lost took the record of
+/// the one that won.
+#[test]
+fn threads_that_start_programs_at_once_get_what_they_ask_for() {
+    let tmp = tmpdir("spawnstorm");
+    let d = tmp.path();
+    let bin = d.join("spawnstorm");
+    let cc = Command::new("cc")
+        .args(["-O1", "-pthread", "-o"])
+        .arg(&bin)
+        .arg(repo().join("tests/probes/spawnstorm.c"))
+        .status()
+        .unwrap();
+    assert!(cc.success(), "compiling spawnstorm.c");
+    let want = stdout(&Command::new(&bin).arg(d).output().unwrap());
+    assert!(
+        want.ends_with("strings changed: 0, races no exec won: 0"),
+        "natively: {want}"
+    );
+    let args = [
+        "-r",
+        "/",
+        "-b",
+        "/etc:/pn-x",
+        bin.to_str().unwrap(),
+        d.to_str().unwrap(),
+    ];
+    for o in [run(&args), run_no_ptrace(&args), run_guest_stub(&args)] {
+        assert_eq!(stdout(&o), want, "{}", String::from_utf8_lossy(&o.stderr));
+    }
+}
+
 /// The trampoline finds a place whatever the environment says, which is as often the guest's as
 /// the host's: with a `TMPDIR` only the guest has, and no home, nothing started without ptrace.
 #[test]

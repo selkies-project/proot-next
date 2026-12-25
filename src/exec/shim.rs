@@ -358,11 +358,6 @@ impl Record {
     }
 }
 
-/// Path of the record file of process `tgid`.
-pub fn record_path(tgid: i32) -> Option<PathBuf> {
-    INSTALLED.get().map(|d| d.join(format!("r{tgid}")))
-}
-
 /// The alias directory as bytes, for building rewritten paths.
 pub fn dir_bytes() -> Option<Vec<u8>> {
     INSTALLED.get().map(|d| d.as_os_str().as_bytes().to_vec())

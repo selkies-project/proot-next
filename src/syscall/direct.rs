@@ -134,17 +134,17 @@ pub fn shim_passthrough(r: &Req, nr: i64) -> Option<Outcome> {
         // The exec took the path.  The program behind a `vfork` gets it back now, as it goes
         // to wait, not when the trampoline of a nested launch with nothing to run has exited:
         // a shell builds its next command in that memory then.
-        if pending.restore.is_some()
-            && let Some(place) = r.ctx.procs.shim_string(tgid)
-        {
-            release(r, place);
+        if !pending.restore.is_empty() {
+            for place in r.ctx.procs.shim_strings(tgid) {
+                release(r, place);
+            }
         }
         return Some(Outcome::Continue);
     }
     // The exec failed where the thread that made it calls again: the path is the program's.
     if pending.by == r.pid as i32 {
         r.ctx.procs.shim_leave(tgid);
-        if let Some(place) = pending.restore {
+        for place in pending.restore {
             release(r, place);
         }
     }
@@ -190,7 +190,7 @@ fn do_execve(r: &Req, is_at: bool) -> Result<Outcome> {
     {
         r.ctx.procs.shim_leave(tgid);
         // The path is consumed, by an exec or by one the kernel refused.
-        if let Some(place) = p.restore {
+        for &place in &p.restore {
             release(r, place);
         }
         if running {
@@ -233,54 +233,41 @@ fn do_execve(r: &Req, is_at: bool) -> Result<Outcome> {
     }
     r.valid()?;
     exec::debug_exec(r.pid, &plan);
-    shim::write_record(tgid, &plan, None)?;
-    let mut pending = exec::pending_of(&plan, r.pid as i32);
+    let shim_path = shim::path().ok_or(libc::ENOENT)?;
     // Relative to a descriptor the trampoline's short name leads elsewhere: where the string has
     // room it is named from the root instead.
     let from_dirfd = is_at && dirfd != libc::AT_FDCWD;
     let rooted = from_dirfd && user_path.len() >= SHIM_ROOTED.len() - 1;
     let name: &[u8] = if rooted { SHIM_ROOTED } else { b"e\0" };
-    if !empty_path {
-        let place = r.ctx.procs.string_place(r.pid as i32, r.arg(path_idx));
-        let mut orig = user_path.clone();
-        orig.push(0);
-        if let Err(e) = r.ctx.procs.rewrites.write(r.pid, place, &orig, name) {
-            if let Some(p) = shim::record_path(tgid) {
-                let _ = std::fs::remove_file(p);
-            }
-            return Err(e);
-        }
-        pending.restore = Some(place);
-    }
-    let restore = pending.restore;
-    r.ctx.procs.shim_enter(tgid, pending);
-    let undo = |e: i32| {
-        r.ctx.procs.shim_leave(tgid);
-        if let Some(place) = restore {
-            release(r, place);
-        }
-        if let Some(p) = shim::record_path(tgid) {
-            let _ = std::fs::remove_file(p);
-        }
-        e
-    };
-    let Some(shim_path) = shim::path() else {
-        return Err(undo(libc::ENOENT));
-    };
     if empty_path {
-        let fd =
-            open_host(shim_path.as_os_str().as_bytes(), libc::O_RDONLY | libc::O_CLOEXEC).map_err(undo)?;
-        addfd_at(r.listener, r.id, fd, dirfd, true).map_err(undo)?;
-        return Ok(Outcome::Continue);
-    }
-    if from_dirfd && !rooted {
+        let fd = open_host(shim_path.as_os_str().as_bytes(), libc::O_RDONLY | libc::O_CLOEXEC)?;
+        addfd_at(r.listener, r.id, fd, dirfd, true)?;
+    } else if from_dirfd && !rooted {
         let dir = shim_path
             .parent()
             .map(|d| d.as_os_str().as_bytes().to_vec())
             .unwrap_or_default();
-        let fd = open_host(&dir, libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC).map_err(undo)?;
-        addfd_at(r.listener, r.id, fd, dirfd, true).map_err(undo)?;
+        let fd = open_host(&dir, libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC)?;
+        addfd_at(r.listener, r.id, fd, dirfd, true)?;
     }
+    let mut pending = exec::pending_of(&plan, r.pid as i32);
+    if !empty_path {
+        let place = r.ctx.procs.string_place(r.pid as i32, r.arg(path_idx));
+        let mut orig = user_path.clone();
+        orig.push(0);
+        r.ctx.procs.rewrites.write(r.pid, place, &orig, name)?;
+        pending.restore.push(place);
+    }
+    // Last, and only for a thread that can still exec: the threads of a process share the record,
+    // and one whose exec was carried out has the trampoline read it while the others end.
+    let recorded = r.valid().and_then(|()| shim::write_record(tgid, &plan, None));
+    if let Err(e) = recorded {
+        for &place in &pending.restore {
+            release(r, place);
+        }
+        return Err(e);
+    }
+    r.ctx.procs.shim_enter(tgid, pending);
     Ok(Outcome::Continue)
 }
 

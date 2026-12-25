@@ -21,6 +21,7 @@ regression shows up here before it shows up in a browser or a game.
 | `orphans.c` | host, `cc` | What a child starts with whose parent has ended, or adopts orphans: its directory, and whether it can write a file of a read-only view. |
 | `waits.c` | host, `cc` | What ends an `epoll_wait`, `sigwaitinfo` or `semop` while a child exits, with and without handlers; `int80` makes a `chdir` by the 32-bit ABI. |
 | `execcases.c` | host, `cc` | Execs with the edge cases programs meet, one per name given: long and many arguments, execs from a child that runs in its parent's memory on a small stack, and what `execve` refuses. Built by the tests, checked natively first in each. |
+| `spawnstorm.c` | host, `cc` | Threads that start programs, scripts and missing paths at once by the same strings, with `posix_spawn`, `fork` and a child on a borrowed stack, get what they asked for, and of threads of one process that exec at once one does. Built by the test, checked natively first. |
 | `execstack.c` | x86_64 or aarch64 host, `cc` | A program linked with an executable stack runs code from it, as GCC's nested functions do. Built by the test, dynamic and static, checked natively first. |
 
 `build.sh` builds the two Rust probes into `tests/probes/bin/`, which the

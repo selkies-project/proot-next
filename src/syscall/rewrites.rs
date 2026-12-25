@@ -7,9 +7,10 @@
 //! last of those calls.
 
 use crate::tracee::mem::Mem;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 /// Where a rewritten string is: the process whose memory it is counted under, and its address.
 pub type Place = (i32, u64);
@@ -25,6 +26,23 @@ struct Rewrite {
     users: usize,
 }
 
+/// How long, and how many, strings put back are remembered for a child to come.
+const PAST_TTL: Duration = Duration::from_secs(2);
+const PAST_MAX: usize = 256;
+
+/// A string put back.
+#[derive(Debug)]
+struct Past {
+    /// When.
+    at: Instant,
+    /// Where.
+    place: Place,
+    /// The program's bytes.
+    original: Vec<u8>,
+    /// What stood over the front of them.
+    written: Vec<u8>,
+}
+
 /// Low bits of [`Rewrites::changes`], the number of strings.
 const COUNT_BITS: u32 = 24;
 const COUNT_MASK: u64 = (1 << COUNT_BITS) - 1;
@@ -36,6 +54,9 @@ pub struct Rewrites {
     /// Their number, and above it one for each time any was written or put back, so that a
     /// read during which neither happened costs nothing.
     changes: AtomicU64,
+    /// Strings put back lately, by when: a process forked while one stood rewritten has the
+    /// rewritten bytes in its own memory.
+    past: Mutex<VecDeque<Past>>,
 }
 
 impl Rewrites {
@@ -126,12 +147,44 @@ impl Rewrites {
         let Rewrite {
             original, written, ..
         } = strings.remove(&place).unwrap();
-        let (pid, addr) = (place.0 as u32, place.1);
-        let (front, rest) = original.split_at(written.len());
-        let back = Mem.replace(pid, addr, &[&written, rest].concat(), front);
+        let back = put_back(place, &original, &written);
+        let mut past = self.past.lock().unwrap();
+        while past
+            .front()
+            .is_some_and(|p| past.len() >= PAST_MAX || p.at.elapsed() > PAST_TTL)
+        {
+            past.pop_front();
+        }
+        past.push_back(Past {
+            at: Instant::now(),
+            place,
+            original,
+            written,
+        });
         // Only now: a read that finds none rewritten takes the memory as it is.
         self.changing(strings.len());
         back
+    }
+
+    /// Puts back, in a new process, the strings of its parent that stood rewritten when it was
+    /// forked, copied with the rest of the parent's memory.
+    ///
+    /// # Arguments
+    /// * `parent` - The process whose memory it got a copy of.
+    /// * `child` - The new process.
+    pub fn mend(&self, parent: i32, child: i32) {
+        let mend = |place: &Place, original: &[u8], written: &[u8]| {
+            if place.0 == parent {
+                put_back((child, place.1), original, written);
+            }
+        };
+        let strings = self.strings.lock().unwrap();
+        for (place, r) in strings.iter() {
+            mend(place, &r.original, &r.written);
+        }
+        for p in self.past.lock().unwrap().iter() {
+            mend(&p.place, &p.original, &p.written);
+        }
     }
 
     /// Forgets the strings of a process that is gone, or whose memory an exec replaced.
@@ -143,6 +196,15 @@ impl Rewrites {
         strings.retain(|(owner, _), _| *owner != pid);
         self.changing(strings.len());
     }
+}
+
+/// Writes a string's own bytes back where the memory holds exactly what was written over them.
+///
+/// # Returns
+/// Whether it did.
+fn put_back(place: Place, original: &[u8], written: &[u8]) -> bool {
+    let (front, rest) = original.split_at(written.len());
+    Mem.replace(place.0 as u32, place.1, &[written, rest].concat(), front)
 }
 
 #[cfg(test)]

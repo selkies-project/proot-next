@@ -144,6 +144,9 @@ pub struct TraceeInfo {
     /// The process this one was `vfork`ed from and still shares memory with,
     /// until it execs; a rewritten exec path then has to be restored there.
     pub vfork_parent: Option<i32>,
+    /// On a fork snapshot, the process whose memory the child has a copy of: what stood
+    /// rewritten there for a call is so in the copy too, and put back at the child's first call.
+    pub copied_from: Option<i32>,
     /// The view this process lives in; `None` for the root view.
     pub view: Option<Arc<View>>,
     /// On a fork snapshot, the boot clock's tick of the fork, which the child's start time in
@@ -180,7 +183,7 @@ pub struct PendingExec {
     pub file: Option<Arc<OwnedFd>>,
     /// The path string rewritten for the exec, in the process's own memory or in that of
     /// the parent it was `vfork`ed from.
-    pub restore: Option<Place>,
+    pub restore: Vec<Place>,
     /// The view the process enters at the real exec, with its working
     /// directory there (a nested proot or bwrap launch).
     pub enter: Option<(Arc<View>, Vec<u8>)>,
@@ -498,9 +501,11 @@ impl ProcTable {
         self.settle_forks(tgid, tid);
         let mut info = self.info(tgid);
         if let Some(pending) = &mut info.pending {
-            pending.restore = None;
+            pending.restore.clear();
         }
-        info.vfork_parent = if vfork { Some(tgid) } else { None };
+        let memory = self.string_place(tgid, 0).0;
+        info.vfork_parent = vfork.then_some(tgid);
+        info.copied_from = (!vfork).then_some(memory);
         info.forked_at = boot_ticks();
         self.forks
             .lock()
@@ -542,7 +547,7 @@ impl ProcTable {
         };
         if let Some(pending) = gone.pending {
             self.shim.fetch_sub(1, Ordering::Relaxed);
-            if let Some(place) = pending.restore {
+            for place in pending.restore {
                 self.rewrites.release(place);
             }
         }
@@ -647,17 +652,18 @@ impl ProcTable {
     }
 
     /// Marks process `tgid` as about to run the exec shim for `pending`.
-    pub fn shim_enter(&self, tgid: i32, pending: PendingExec) {
+    ///
+    /// Where another of its threads has an exec under way, whichever the kernel carries out ends
+    /// both, and puts back what either had rewritten.
+    pub fn shim_enter(&self, tgid: i32, mut pending: PendingExec) {
         self.shim.fetch_add(1, Ordering::Relaxed);
-        let mut replaced = None;
-        self.update(tgid, |t| replaced = t.pending.replace(pending));
-        // Of two threads that exec at once the kernel lets one through.
-        if let Some(other) = replaced {
-            self.shim.fetch_sub(1, Ordering::Relaxed);
-            if let Some(place) = other.restore {
-                self.rewrites.release(place);
+        self.update(tgid, |t| {
+            if let Some(other) = t.pending.take() {
+                self.shim.fetch_sub(1, Ordering::Relaxed);
+                pending.restore.extend(other.restore);
             }
-        }
+            t.pending = Some(pending);
+        });
     }
 
     /// The pending exec of process `tgid`, if it is in the shim.
@@ -673,11 +679,14 @@ impl ProcTable {
             .and_then(|t| t.pending.clone())
     }
 
-    /// Takes the string the pending exec of process `tgid` left rewritten, for the caller to
+    /// Takes the strings the pending exec of process `tgid` left rewritten, for the caller to
     /// put back.
-    pub fn shim_string(&self, tgid: i32) -> Option<Place> {
+    pub fn shim_strings(&self, tgid: i32) -> Vec<Place> {
         let mut p = self.procs.write().unwrap();
-        p.get_mut(&tgid)?.pending.as_mut()?.restore.take()
+        p.get_mut(&tgid)
+            .and_then(|t| t.pending.as_mut())
+            .map(|pending| std::mem::take(&mut pending.restore))
+            .unwrap_or_default()
     }
 
     /// Clears the shim mark of process `tgid`.
@@ -767,8 +776,14 @@ impl ProcTable {
             std::thread::sleep(Duration::from_micros(200));
         };
         if parent && !forked_now(&orphans) {
-            let mut state = self.procs.read().unwrap().get(&ppid).cloned()?;
+            let procs = self.procs.read().unwrap();
+            let mut state = procs.get(&ppid).cloned()?;
+            let sharer = |&pid: &i32| procs.get(&pid).and_then(|t| t.vfork_parent);
+            let owner = std::iter::successors(Some(ppid), sharer)
+                .take(MAX_ANCESTRY)
+                .last();
             state.vfork_parent = None;
+            state.copied_from = owner;
             return Some(state);
         }
         match orphan_for(&orphans, start) {
@@ -809,8 +824,12 @@ impl ProcTable {
     }
 
     /// Registers process `tgid` with `state`, unless it is by now.
-    fn adopt(&self, tgid: i32, state: TraceeInfo) {
+    fn adopt(&self, tgid: i32, mut state: TraceeInfo) {
         let pending = state.pending.is_some();
+        // Before it is known, as its calls are served from then on.
+        if let Some(parent) = state.copied_from.take() {
+            self.rewrites.mend(parent, tgid);
+        }
         if self.procs.write().unwrap().try_insert_entry(tgid, state) {
             if pending {
                 self.shim.fetch_add(1, Ordering::Relaxed);
@@ -1249,7 +1268,7 @@ mod tests {
                 guest: b"/bin/true".to_vec(),
                 host: b"/r/bin/true".to_vec(),
                 file: None,
-                restore: None,
+                restore: Vec::new(),
                 enter: None,
                 cmdline_prefix: None,
             },
