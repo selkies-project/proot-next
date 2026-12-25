@@ -171,8 +171,10 @@ pub struct ProcTable {
     tids: RwLock<HashMap<i32, (i32, Instant)>>,
     /// State given to a process whose ancestry leads nowhere known.
     defaults: RwLock<TraceeInfo>,
-    /// Snapshots taken at `clone`, waiting for the child, keyed by parent.
-    forks: Mutex<HashMap<i32, VecDeque<TraceeInfo>>>,
+    /// Snapshots taken at `clone`, waiting for the child, keyed by parent, each with the
+    /// thread that forked.  A thread has one at most: its next call finds the child of the
+    /// one before, or finds it gone.
+    forks: Mutex<HashMap<i32, VecDeque<(i32, TraceeInfo)>>>,
     /// Snapshots whose parent exited before the child was seen.
     orphans: Mutex<VecDeque<(Instant, TraceeInfo)>>,
     /// At least the number of processes with a pending exec, so the check
@@ -250,7 +252,7 @@ impl ProcTable {
         let tgid = self.tgid(tid);
         self.ensure(tgid);
         if self.lazy {
-            self.adopt_children(tgid);
+            self.settle_forks(tgid, tid);
         }
         let mut p = self.procs.write().unwrap();
         f(p.entry(tgid).or_default());
@@ -288,6 +290,7 @@ impl ProcTable {
     /// * `vfork` - The child shares the parent's memory until it execs.
     pub fn forked(&self, tid: i32, vfork: bool) {
         let tgid = self.tgid(tid);
+        self.settle_forks(tgid, tid);
         let mut info = self.info(tgid);
         info.vfork_parent = if vfork { Some(tgid) } else { None };
         info.forked_at = boot_ticks();
@@ -296,7 +299,7 @@ impl ProcTable {
             .unwrap()
             .entry(tgid)
             .or_default()
-            .push_back(info);
+            .push_back((tid, info));
     }
 
     /// Forgets a process or thread that exited.
@@ -319,7 +322,7 @@ impl ProcTable {
         if let Some(q) = self.forks.lock().unwrap().remove(&pid) {
             let now = Instant::now();
             let mut orphans = self.orphans.lock().unwrap();
-            orphans.extend(q.into_iter().map(|s| (now, s)));
+            orphans.extend(q.into_iter().map(|(_, s)| (now, s)));
         }
         let mut r = self.reaper.lock().unwrap();
         if let Some(r) = r.as_mut()
@@ -335,6 +338,7 @@ impl ProcTable {
             t.exe_guest = Some(guest);
             t.exe_host = Some(host);
             t.undumpable = false;
+            t.vfork_parent = None;
         });
     }
 
@@ -452,13 +456,7 @@ impl ProcTable {
             if !self.procs.read().unwrap().contains_key(&ppid) {
                 self.discover(ppid, depth + 1);
             }
-            let snapshot = self
-                .forks
-                .lock()
-                .unwrap()
-                .get_mut(&ppid)
-                .and_then(|q| q.pop_front());
-            match snapshot {
+            match self.take_fork(ppid, None, tgid) {
                 Some(s) => s,
                 None => {
                     let mut s = self.procs.read().unwrap().get(&ppid).cloned().unwrap_or_default();
@@ -495,34 +493,58 @@ impl ProcTable {
         }
     }
 
-    /// Registers the children `tgid` forked since its last state change.
+    /// Takes the snapshot of the fork that made `child`, if one is queued.
     ///
-    /// Only done while snapshots are pending, since finding children means
-    /// scanning `/proc`.
-    fn adopt_children(&self, tgid: i32) {
-        if self.forks.lock().unwrap().get(&tgid).is_none_or(|q| q.is_empty()) {
+    /// # Arguments
+    /// * `parent` - The process that forked.
+    /// * `forker` - The thread of it that did, where that is known.
+    /// * `child` - The new process.
+    fn take_fork(&self, parent: i32, forker: Option<i32>, child: i32) -> Option<TraceeInfo> {
+        // Threads that fork at once have a snapshot each: the child's is its own forker's.
+        let forker = forker.or_else(|| {
+            let forkers: Vec<i32> = {
+                let forks = self.forks.lock().unwrap();
+                forks.get(&parent)?.iter().map(|(tid, _)| *tid).collect()
+            };
+            if forkers.len() < 2 {
+                return None;
+            }
+            let forked = |tid: &i32| children(parent, *tid).is_some_and(|c| c.contains(&child));
+            forkers.into_iter().find(forked)
+        });
+        let mut forks = self.forks.lock().unwrap();
+        let queue = forks.get_mut(&parent).filter(|q| !q.is_empty())?;
+        let start = start_ticks(child);
+        let i = queue.iter().position(|(tid, s)| {
+            forker.is_none_or(|f| f == *tid)
+                && match (start, s.forked_at) {
+                    (Some(start), Some(at)) => {
+                        start + FORK_SLACK_TICKS >= at && start <= at + FORK_LATEST_TICKS
+                    }
+                    _ => true,
+                }
+        })?;
+        queue.remove(i).map(|(_, s)| s)
+    }
+
+    /// Settles the snapshot thread `tid` of process `tgid` left at its last fork: that fork is
+    /// over, as the thread is making another call.  The child is registered with it if there
+    /// is one, and the snapshot is dropped otherwise, or it would go to a later child, which
+    /// would start in the working directory and view of then.
+    fn settle_forks(&self, tgid: i32, tid: i32) {
+        let left = |forks: &HashMap<i32, VecDeque<(i32, TraceeInfo)>>| {
+            forks
+                .get(&tgid)
+                .is_some_and(|q| q.iter().any(|(forker, _)| *forker == tid))
+        };
+        if !left(&self.forks.lock().unwrap()) {
             return;
         }
-        let Ok(dir) = std::fs::read_dir("/proc") else {
-            return;
-        };
-        for entry in dir.flatten() {
-            let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse::<i32>().ok()) else {
-                continue;
-            };
-            if self.procs.read().unwrap().contains_key(&pid) {
-                continue;
-            }
-            if read_status(pid).map(|(_, p)| p) != Some(tgid) {
-                continue;
-            }
-            let snapshot = self
-                .forks
-                .lock()
-                .unwrap()
-                .get_mut(&tgid)
-                .and_then(|q| q.pop_front());
-            let Some(state) = snapshot else { break };
+        // The latest child is the last fork's: one before it that ended may still be listed.
+        if let Some(pid) = latest_child(tgid, tid)
+            && !self.procs.read().unwrap().contains_key(&pid)
+            && let Some(state) = self.take_fork(tgid, Some(tid), pid)
+        {
             let pending = state.pending.is_some();
             if self.procs.write().unwrap().try_insert_entry(pid, state) {
                 if pending {
@@ -530,6 +552,9 @@ impl ProcTable {
                 }
                 self.watch(pid);
             }
+        }
+        if let Some(queue) = self.forks.lock().unwrap().get_mut(&tgid) {
+            queue.retain(|(forker, _)| *forker != tid);
         }
     }
 
@@ -641,6 +666,30 @@ enum Attribution {
 /// Ticks of the boot clock the fork snapshot and the child's start time may differ by: the
 /// child starts within the fork, a tick boundary between the two moving it by one.
 const FORK_SLACK_TICKS: u64 = 2;
+
+/// Longest a fork takes from its notification to the child's start.
+const FORK_LATEST_TICKS: u64 = 200;
+
+/// The processes thread `tid` of process `tgid` forked and that are not reaped, in that order;
+/// `None` on a kernel without the list.
+fn children(tgid: i32, tid: i32) -> Option<Vec<i32>> {
+    let list = std::fs::read_to_string(format!("/proc/{tgid}/task/{tid}/children")).ok()?;
+    Some(list.split_whitespace().filter_map(|p| p.parse().ok()).collect())
+}
+
+/// The latest process thread `tid` of process `tgid` forked, of those not reaped, or the
+/// process's latest child on a kernel without the thread's list.
+fn latest_child(tgid: i32, tid: i32) -> Option<i32> {
+    if let Some(children) = children(tgid, tid) {
+        return children.last().copied();
+    }
+    std::fs::read_dir("/proc")
+        .ok()?
+        .flatten()
+        .filter_map(|e| e.file_name().to_str()?.parse::<i32>().ok())
+        .filter(|&pid| read_status(pid).is_some_and(|(_, parent)| parent == tgid))
+        .max_by_key(|&pid| start_ticks(pid))
+}
 
 /// Picks the orphan snapshot of the fork that made a process started at `start` (boot ticks):
 /// the snapshots of forks at that moment, the oldest of them where they all name one view.
@@ -757,14 +806,22 @@ mod tests {
             },
         );
         assert_eq!(path(t.cwd_of(me)).as_deref(), Some("/start"));
-        t.forked(me, false);
-        t.set_cwd(me, at("/later"));
-        let snapshot = t.forks.lock().unwrap().get(&me).and_then(|q| q.front().cloned());
-        assert_eq!(path(snapshot.and_then(|s| s.cwd)).as_deref(), Some("/start"));
-        assert_eq!(path(t.cwd_of(me)).as_deref(), Some("/later"));
+        // Forked by this thread, and settled by its next call: the child has the state of then,
+        // and a fork whose child is gone, or that failed, leaves nothing to a later one.
+        let tid = unsafe { libc::gettid() };
+        t.forked(tid, false);
+        let mut child = std::process::Command::new("sleep").arg("60").spawn().unwrap();
+        t.set_cwd(tid, at("/later"));
+        assert_eq!(path(t.cwd_of(child.id() as i32)).as_deref(), Some("/start"));
+        t.forked(tid, false);
+        t.set_cwd(tid, at("/last"));
+        assert!(t.forks.lock().unwrap()[&me].is_empty());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        t.forked(tid, false);
         t.forget(me);
         let orphan = t.orphans.lock().unwrap().front().cloned();
-        assert_eq!(path(orphan.and_then(|(_, s)| s.cwd)).as_deref(), Some("/start"));
+        assert_eq!(path(orphan.and_then(|(_, s)| s.cwd)).as_deref(), Some("/last"));
     }
 
     /// An orphan takes the snapshot of the fork its start time matches, any of several of one
