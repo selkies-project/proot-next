@@ -2709,7 +2709,7 @@ fn readers_waiting_on_bound_fifos_leave_the_supervisor_serving() {
 /// data whole; the descriptors block, and a signal ends the wait.
 #[test]
 fn a_bound_fifo_opens_with_its_other_end() {
-    let script = r#"import os, signal, sys, time
+    let script = r#"import os, signal, stat, sys, time
 d = sys.argv[1]
 def pair(name, first, second, write=b"data"):
     path = f"{d}/{name}"
@@ -2741,6 +2741,8 @@ for flags in (os.O_RDONLY, os.O_WRONLY):
     signal.setitimer(signal.ITIMER_REAL, 0.2)
     try: os.open(f"{d}/alone", flags); print("opened")
     except TimeoutError: print("interrupted")
+fd = os.open(f"{d}/alone", os.O_RDWR | os.O_CREAT)
+print("both", stat.S_ISFIFO(os.fstat(fd).st_mode), len(os.listdir(d)))
 "#;
     let mut modes = vec![("PROOT_NO_PTRACE", "1")];
     if cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
@@ -2757,7 +2759,10 @@ for flags in (os.O_RDONLY, os.O_WRONLY):
         .output()
         .expect("spawn python3");
     let native = stdout(&native);
-    assert!(native.ends_with("interrupted\ninterrupted"), "{native}");
+    assert!(
+        native.ends_with("interrupted\ninterrupted\nboth True 5"),
+        "{native}"
+    );
     for (key, value) in modes {
         let d = tmpdir("fifo-ends");
         let bind = format!("{}:/pn-ends", d.path().display());

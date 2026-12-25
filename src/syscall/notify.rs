@@ -639,9 +639,10 @@ fn prepare_open(
             return Ok(Opening::Here(flags));
         }
         Some(libc::S_IFIFO) => {
-            if flags & libc::O_NONBLOCK as i64 == 0
-                && let Some(addr) = path_addr
-            {
+            // Opened for both, a FIFO waits for no one.
+            let waits =
+                flags & libc::O_NONBLOCK as i64 == 0 && flags & libc::O_ACCMODE as i64 != libc::O_RDWR as i64;
+            if waits && let Some(addr) = path_addr {
                 if resolved.host == path {
                     return Ok(Opening::Answered(Outcome::Continue));
                 }
@@ -652,7 +653,7 @@ fn prepare_open(
                     return Ok(Opening::Answered(outcome));
                 }
             }
-            return Ok(Opening::Here(flags));
+            return Ok(Opening::Here(flags & !(libc::O_CREAT as i64)));
         }
         _ => {}
     }
