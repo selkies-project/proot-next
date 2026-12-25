@@ -5,7 +5,10 @@ pub mod host;
 pub mod layout;
 
 use crate::config::{Binding, Config, trim_slashes};
+use crate::fs::canon::lexical_clean;
+use crate::fs::translate::translate;
 use host::Host;
+use layout::failed;
 use std::ffi::{CString, OsString};
 use std::os::unix::ffi::OsStrExt;
 
@@ -38,6 +41,7 @@ Regular options:
 Extension options:
   -k *string*, --kernel-release=*string*  Make current kernel appear as kernel release *string*.
   -0, --root-id                 Make current user appear as \"root\": ids read as 0, ownership changes succeed.
+  -i *uid:gid*, --change-id=*uid:gid*  Make current user and group appear as *uid* and *gid*, as -0 does with 0:0.
   -l, --link2symlink            Accepted and ignored.
 
 Alias options:
@@ -106,6 +110,7 @@ pub fn parse(args: Vec<OsString>, host: &dyn Host) -> Result<Config, CliError> {
     };
     let mut it = args.into_iter().peekable();
     let mut cwd_set = false;
+    let mut missing = Vec::new();
     while let Some(a) = it.peek().cloned() {
         let s = a.as_bytes();
         if s.is_empty() || s[0] != b'-' || s == b"-" {
@@ -149,19 +154,23 @@ pub fn parse(args: Vec<OsString>, host: &dyn Host) -> Result<Config, CliError> {
                         cfg.bindings.push(bind(host, p.as_bytes(), None));
                     }
                 }
-                if let Some(home) = host.var(b"HOME") {
+                if let Some(home) = host.var(b"HOME").filter(|h| host.exists(h)) {
                     cfg.bindings.push(bind(host, &home, None));
                 }
                 if opt == b"-S" {
-                    cfg.fake_root = true;
+                    cfg.pretend((0, 0));
                 }
             }
             b"-b" | b"--bind" | b"-m" | b"--mount" => {
                 let v = value(&mut it)?;
-                match v.iter().position(|&c| c == b':') {
-                    Some(i) => cfg.bindings.push(bind(host, &v[..i], Some(&v[i + 1..]))),
-                    None => cfg.bindings.push(bind(host, &v, None)),
+                let (source, guest) = match v.iter().position(|&c| c == b':') {
+                    Some(i) => (&v[..i], Some(&v[i + 1..])),
+                    None => (&v[..], None),
+                };
+                if let Err(e) = host.is_dir(source) {
+                    missing.push((cfg.bindings.len(), failed("proot: can't bind", source, e)));
                 }
+                cfg.bindings.push(bind(host, source, guest));
             }
             b"-w" | b"--cwd" | b"--pwd" => {
                 cfg.cwd = value(&mut it)?;
@@ -175,9 +184,20 @@ pub fn parse(args: Vec<OsString>, host: &dyn Host) -> Result<Config, CliError> {
                     .map_err(|_| CliError::Usage("bad verbosity".into()))?;
             }
             b"-k" | b"--kernel-release" => cfg.kernel_release = Some(value(&mut it)?),
-            b"-0" | b"--root-id" => cfg.fake_root = true,
-            b"-l" | b"--link2symlink" | b"-i" | b"--change-id" | b"-p" | b"--port" => {
-                if matches!(&opt[..], b"-i" | b"--change-id" | b"-p" | b"--port") {
+            b"-0" | b"--root-id" => cfg.pretend((0, 0)),
+            b"-i" | b"--change-id" => {
+                let v = value(&mut it)?;
+                let ids = parse_ids(&v).ok_or_else(|| {
+                    CliError::Usage(format!(
+                        "{} takes uid:gid, not {}",
+                        String::from_utf8_lossy(&opt),
+                        String::from_utf8_lossy(&v)
+                    ))
+                })?;
+                cfg.pretend(ids);
+            }
+            b"-l" | b"--link2symlink" | b"-n" | b"--netcoop" | b"-p" | b"--port" | b"--mixed-mode" => {
+                if matches!(&opt[..], b"-p" | b"--port" | b"--mixed-mode") {
                     value(&mut it)?;
                 }
                 eprintln!(
@@ -208,6 +228,7 @@ pub fn parse(args: Vec<OsString>, host: &dyn Host) -> Result<Config, CliError> {
             }
         }
     }
+    pass_over_missing(&mut cfg, missing, host);
     cfg.command = it
         .map(|a| CString::new(a.as_bytes()).unwrap_or_default())
         .collect();
@@ -223,13 +244,63 @@ pub fn parse(args: Vec<OsString>, host: &dyn Host) -> Result<Config, CliError> {
     Ok(cfg)
 }
 
-/// A binding of `path`, as `host` names it, at `guest` (the same path by default).
+/// Warns of the bindings whose host side does not exist, as PRoot does, and drops those that
+/// would hide something of the rootfs.  The others stay: what they name may appear later, and
+/// is found at the first lookup that sees it.
+///
+/// # Arguments
+/// * `cfg` - The launch.
+/// * `missing` - Position in its bindings of each, and the warning.
+/// * `host` - The process the command line is interpreted for.
+fn pass_over_missing(cfg: &mut Config, missing: Vec<(usize, String)>, host: &dyn Host) {
+    if missing.is_empty() {
+        return;
+    }
+    let mut without = Config {
+        root: cfg.root.clone(),
+        root_read_only: cfg.root_read_only,
+        bindings: cfg.bindings.clone(),
+        ..Config::default()
+    };
+    for (i, _) in missing.iter().rev() {
+        without.bindings.remove(*i);
+    }
+    host.carry(&mut without);
+    let view = crate::fs::Fs::new(&without);
+    for (i, warning) in missing.into_iter().rev() {
+        let guest = &cfg.bindings[i].guest;
+        let there = translate(&view, std::process::id(), libc::AT_FDCWD, guest, false)
+            .is_ok_and(|r| r.mode_nofollow().is_ok());
+        if there {
+            cfg.bindings.remove(i);
+        }
+        if std::env::var_os("PROOT_IGNORE_MISSING_BINDINGS").is_none() {
+            cfg.warnings.insert(0, warning);
+        }
+    }
+}
+
+/// A binding of `path`, as `host` names it, at `guest` (the same path by default).  A relative
+/// guest path starts at the working directory, and a `!` after it, which has PRoot not follow
+/// a symlink there, is no part of the name: a binding never follows one here.
 fn bind(host: &dyn Host, path: &[u8], guest: Option<&[u8]>) -> Binding {
     let path = trim_slashes(path.to_vec());
-    let guest = trim_slashes(guest.map(|g| g.to_vec()).unwrap_or_else(|| path.clone()));
+    let guest = guest.map_or(&path[..], |g| g.strip_suffix(b"!").unwrap_or(g));
+    let guest = match guest.first() {
+        Some(b'/') => guest.to_vec(),
+        _ => lexical_clean(&[&host.cwd()[..], b"/", guest].concat()),
+    };
     Binding {
         read_only: host.read_only(&path),
         host: trim_slashes(host.host_path(&path)),
-        guest,
+        guest: trim_slashes(guest),
     }
+}
+
+/// The ids of `-i`, `uid:gid`; the highest stands for none in the calls that set them.
+fn parse_ids(v: &[u8]) -> Option<(u32, u32)> {
+    let text = std::str::from_utf8(v).ok()?;
+    let (uid, gid) = text.split_once(':')?;
+    let id = |v: &str| v.parse().ok().filter(|&n: &u32| n != u32::MAX);
+    Some((id(uid)?, id(gid)?))
 }

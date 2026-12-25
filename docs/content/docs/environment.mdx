@@ -5,8 +5,8 @@ description: "Tuning and diagnostics, read by both front ends."
 
 | Variable | Default | Effect |
 |---|---|---|
-| `PROOT_THREADS` | `4` | Supervisor threads answering notifications. Four is the sweet spot measured on a 32-core host; more threads wake colder cores and get slower. |
-| `PROOT_SPIN_US` | `200` | Microseconds a supervisor thread spins for the next request before sleeping. The budget adapts: a request found while spinning restores it, each wait that had to sleep halves it, so an idle application costs nothing. |
+| `PROOT_THREADS` | `4` | Supervisor threads answering notifications. Four is the sweet spot measured on a 32-core host; more threads wake colder cores and get slower. At most 256. |
+| `PROOT_SPIN_US` | `200` | Microseconds a supervisor thread spins for the next request before sleeping. The budget adapts: a request found while spinning restores it, each wait that had to sleep halves it, so an idle application costs nothing. At most 10000. |
 | `PROOT_VERBOSE` | `0` | Same as `-v`; the only way to get diagnostics in bwrap mode, which has no such flag. `1` errors and fatal signals, `2` every translation, `3` every ptrace stop. |
 | `PROOT_NO_PTRACE` | unset | `1` runs without the ptrace tier even where ptrace works, the mode taken automatically where a seccomp profile filters the `ptrace` syscall. `0` is the same as unset. |
 | `PROOT_USERNS` | unset | `1` puts the guest in a user namespace of its own even where it is not needed, the mode taken automatically where `kernel.yama.ptrace_scope` is 2. `0` never does, so such a host gets the error instead. |
@@ -15,6 +15,7 @@ description: "Tuning and diagnostics, read by both front ends."
 | `PROOT_NO_PATH_CACHE` | unset | Disable the directory cache of the path walk, for an A/B comparison. |
 | `PROOT_BWRAP_KEEP` | unset | Keep the private root bwrap mode materializes instead of removing it on exit. |
 | `PROOT_DONT_POLLUTE_ROOTFS` | unset | Do not create mount points for bindings whose guest path does not exist, as in PRoot. Such a binding is then still found by name but missing from its directory's listing. |
+| `PROOT_IGNORE_MISSING_BINDINGS` | unset | Say nothing about a `-b` whose host path does not exist, as in PRoot. |
 | `PROOT_NEST` | unset | `0` stops programs named `proot`, `proot-next` or `bwrap` from being served as nested launches; an exec of proot-next's own binary always is. |
 
 Diagnostics go to stderr. Under Steam, that is the `srt-logger` and ends up

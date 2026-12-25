@@ -23,8 +23,12 @@ pub struct View {
     pub kernel_release: Option<Vec<u8>>,
     /// Value reported by `uname(2)` in the `nodename` field, if faked.
     pub hostname: Option<Vec<u8>>,
-    /// Pretend to be root (`-0`).
+    /// Pretend to be another user (`-0`, `-i`).
     pub fake_root: bool,
+    /// That user's uid and gid, a process's until it changes them.
+    pub fake_ids: (u32, u32),
+    /// Whether a process that enters the view takes that identity on, whatever it had.
+    pub changes_ids: bool,
     /// Directories removed once the last process of the view is gone (a
     /// nested bwrap's materialized root).
     cleanup_dirs: Vec<Vec<u8>>,
@@ -49,6 +53,8 @@ impl View {
             kernel_release: config.kernel_release.clone(),
             hostname: config.hostname.clone(),
             fake_root: config.fake_root,
+            fake_ids: config.fake_ids,
+            changes_ids: config.changes_ids,
             cleanup_dirs: if cleanup {
                 config.cleanup_dirs.clone()
             } else {
@@ -188,6 +194,9 @@ impl Ctx {
     pub fn enter_view(&self, tid: i32, view: Arc<View>, cwd: Vec<u8>) {
         self.nested.store(true, Ordering::Relaxed);
         self.procs.update(tid, |t| {
+            if view.changes_ids {
+                (t.ids, t.groups) = (None, None);
+            }
             t.view = Some(view);
             if t.cwd.is_some() {
                 t.cwd = Some(Cwd {
@@ -203,9 +212,12 @@ impl Ctx {
         self.procs.info(tid)
     }
 
-    /// The virtual identity of the process of thread `tid` (root until changed).
+    /// The virtual identity of the process of thread `tid` (its view's until changed).
     pub fn ids(&self, tid: i32) -> Ids {
-        self.procs.ids(tid)
+        self.procs.ids(tid).unwrap_or_else(|| {
+            let (uid, gid) = self.view(tid).fake_ids;
+            Ids::of(uid, gid)
+        })
     }
 
     /// Replaces the virtual identity of the process of thread `tid`.

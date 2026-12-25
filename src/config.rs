@@ -2,6 +2,12 @@
 
 use std::ffi::CString;
 
+/// The most supervisor threads: far more than help, few enough to start anywhere.
+const MAX_THREADS: usize = 256;
+
+/// The longest a supervisor thread spins, past which it would hold its CPU on an idle guest.
+const MAX_SPIN_US: u64 = 10_000;
+
 /// One bind mount: the host path visible at `guest` inside the guest root.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Binding {
@@ -37,8 +43,12 @@ pub struct Config {
     pub env: Option<Vec<CString>>,
     /// Value reported by `uname(2)` in the `release` field, if faked.
     pub kernel_release: Option<Vec<u8>>,
-    /// Pretend to be root (fake_id0).  Accepted but not implemented yet.
+    /// Pretend to be another user, who may change ownership (`-0`, `-i`).
     pub fake_root: bool,
+    /// That user's uid and gid.
+    pub fake_ids: (u32, u32),
+    /// Whether the command line named the user, where a nested launch else keeps its caller's.
+    pub changes_ids: bool,
     /// Number of supervisor threads answering seccomp notifications.
     pub threads: usize,
     /// Microseconds a supervisor thread spins before parking.
@@ -87,11 +97,13 @@ impl Default for Config {
         let threads = std::env::var("PROOT_THREADS")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(4);
+            .unwrap_or(4)
+            .min(MAX_THREADS);
         let spin_us = std::env::var("PROOT_SPIN_US")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(200);
+            .unwrap_or(200)
+            .min(MAX_SPIN_US);
         // bwrap mode has no verbosity flag of its own; the environment serves both front ends.
         let verbose = std::env::var("PROOT_VERBOSE")
             .ok()
@@ -109,6 +121,8 @@ impl Default for Config {
             env: None,
             kernel_release: None,
             fake_root: false,
+            fake_ids: (0, 0),
+            changes_ids: false,
             threads,
             spin_us,
             cleanup_dirs: Vec::new(),
@@ -127,6 +141,15 @@ impl Default for Config {
             argv0: None,
             bwrap_mode: false,
         }
+    }
+}
+
+impl Config {
+    /// Has the guest pretend to be the user `ids`, uid and gid.
+    pub fn pretend(&mut self, ids: (u32, u32)) {
+        self.fake_root = true;
+        self.fake_ids = ids;
+        self.changes_ids = true;
     }
 }
 

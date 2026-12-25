@@ -757,6 +757,73 @@ $B --ro-bind / / --tmpfs /mnt sh -c 'echo t > /mnt/x; cat /mnt/x'
     }
 }
 
+/// PRoot's options as PRoot reads them: a `!` after a guest path is no part of its name, a
+/// relative one starts at the working directory, a binding of what does not exist is warned
+/// about and does not hide the rootfs's own file, and `-i` gives the ids it names.
+#[test]
+fn proot_options_read_as_proot_reads_them() {
+    let tmp = tmpdir("options");
+    let d = tmp.path().canonicalize().unwrap();
+    std::fs::create_dir_all(d.join("src")).unwrap();
+    std::fs::write(d.join("src/f"), "bound").unwrap();
+    std::fs::write(d.join("own"), "own").unwrap();
+    let run = |args: &[&str]| {
+        let o = Command::new(proot())
+            .args(args)
+            .current_dir(&d)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        (stdout(&o), String::from_utf8_lossy(&o.stderr).trim().to_string())
+    };
+    let ok = |text: &str| (text.to_string(), String::new());
+    assert_eq!(run(&["-b", "src:/mnt!", "cat", "/mnt/f"]), ok("bound"));
+    assert_eq!(run(&["-b", "src:rel", "cat", "rel/f"]), ok("bound"));
+    assert_eq!(
+        run(&[
+            "-r", "src", "-b", "/usr", "-b", "/bin", "-b", "/lib", "-b", "/lib64", "-b", ".", "cat", "own"
+        ]),
+        ok("own")
+    );
+    let (out, err) = run(&[
+        "-b",
+        "/missing:own",
+        "-b",
+        "/missing",
+        "sh",
+        "-c",
+        "cat own; test -e /missing || echo gone",
+    ]);
+    assert_eq!(out, "owngone");
+    assert_eq!(
+        err,
+        "proot: can't bind /missing: No such file or directory\n"
+            .repeat(2)
+            .trim()
+    );
+    let ids = "id -u; id -g; stat -c '%u %g' own; proot() { $P \"$@\"; }; ";
+    let id = |options: &[&str], more: &str| {
+        let script = format!("{ids}{more}").replace("$P", proot().to_str().unwrap());
+        run(&[options, &["sh", "-c", &script]].concat())
+    };
+    assert_eq!(id(&["-i", "5:6"], ""), ok("5\n6\n5 6"));
+    assert_eq!(id(&["-S", "/"], "").0, "0\n0\n0 0");
+    assert_eq!(
+        id(
+            &["-0", "-k", "1.2.3"],
+            "proot id -u; proot -i 7:8 id -u; proot uname -r"
+        ),
+        ok("0\n0\n0 0\n0\n7\n1.2.3")
+    );
+    let huge = Command::new(proot())
+        .args(["-r", "/", "echo", "ran"])
+        .env("PROOT_THREADS", "99999999")
+        .env("PROOT_SPIN_US", "18446744073709551615")
+        .output()
+        .unwrap();
+    assert_eq!(stdout(&huge), "ran");
+}
+
 /// PRoot's command line inside a sandbox gets the sandbox's root with what is mounted in it: it
 /// got the directory behind the root, so `proot ls ~/.ssh` under a `--tmpfs` there listed the
 /// keys, a read-only root could be written, and `/proc` was the rootfs's empty directory.

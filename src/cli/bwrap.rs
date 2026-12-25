@@ -11,8 +11,8 @@
 //! its messages and its exit status of 1: programs that start it know them.
 //! What only a namespace can give is checked and then has no effect: every
 //! `--unshare-*`, `--share-net`, `--disable-userns`,
-//! `--assert-userns-disabled`, `--userns`, `--userns2`, `--pidns`, `--uid`,
-//! `--gid`, `--cap-add`, `--cap-drop`, `--as-pid-1`, `--exec-label`,
+//! `--assert-userns-disabled`, `--userns`, `--userns2`, `--pidns`,
+//! `--cap-add`, `--cap-drop`, `--as-pid-1`, `--exec-label`,
 //! `--file-label`, `--size`, `--not-a-security-boundary`.  Overlay options
 //! are refused.
 
@@ -151,6 +151,8 @@ struct Parser<'a> {
     chdir: Option<Vec<u8>>,
     seccomp_fd: Option<i32>,
     seccomp_fds: Vec<i32>,
+    uid: Option<u32>,
+    gid: Option<u32>,
     /// Every value option given, for those that must not, or need not, come twice.
     given: std::collections::BTreeSet<&'static str>,
     level_prefix: bool,
@@ -200,6 +202,8 @@ impl<'a> Parser<'a> {
             chdir: None,
             seccomp_fd: None,
             seccomp_fds: Vec::new(),
+            uid: None,
+            gid: None,
             given: Default::default(),
             level_prefix: false,
             count,
@@ -389,13 +393,18 @@ impl<'a> Parser<'a> {
             }
             "--uid" | "--gid" => {
                 let v = value()?;
+                let id = decimal(v)
+                    .and_then(|n| i32::try_from(n).ok())
+                    .and_then(|n| u32::try_from(n).ok());
+                if id.is_none() {
+                    return die(format_args!("Invalid {}: {}", &name[2..], show(v)));
+                }
                 if name == "--uid" {
                     self.only_last("--uid");
+                    self.uid = id;
                 } else {
                     self.only_last("--gid");
-                }
-                if !decimal(v).is_some_and(|n| (0..=i32::MAX.into()).contains(&n)) {
-                    return die(format_args!("Invalid {}: {}", &name[2..], show(v)));
+                    self.gid = id;
                 }
                 return Ok(1);
             }
@@ -661,6 +670,11 @@ impl<'a> Parser<'a> {
                     "Specifying {id} requires --unshare-user or --userns"
                 ));
             }
+        }
+        let own = unsafe { (libc::getuid(), libc::getgid()) };
+        let ids = (self.uid.unwrap_or(own.0), self.gid.unwrap_or(own.1));
+        if ids != own {
+            self.config.pretend(ids);
         }
         if given("--hostname") && !given("--unshare-uts") {
             return die("Specifying --hostname requires --unshare-uts");

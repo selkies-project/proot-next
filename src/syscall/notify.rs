@@ -1598,14 +1598,15 @@ fn forgive_as_root(r: &Req, rc: Result<i64>) -> Result<i64> {
     }
 }
 
-/// Under `-0`, files owned by the supervisor's own ids belong to root.
+/// Under `-0`, files owned by the supervisor's own ids belong to root, under `-i` to its user.
 fn fake_owner(r: &Req, uid: &mut u32, gid: &mut u32) {
     if r.view().fake_root {
+        let ids = r.view().fake_ids;
         if *uid == unsafe { libc::getuid() } {
-            *uid = 0;
+            *uid = ids.0;
         }
         if *gid == unsafe { libc::getgid() } {
-            *gid = 0;
+            *gid = ids.1;
         }
     }
 }

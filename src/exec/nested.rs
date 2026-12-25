@@ -355,7 +355,13 @@ pub fn plan(
         Err(CliError::Usage(msg)) => return message(125, format!("proot: {msg}\n"), false),
         Err(CliError::Bwrap(msg)) => return message(1, format!("{msg}\n"), false),
     };
+    let mut config = config;
     let uname_served = ctx.config.kernel_release.is_some() || ctx.config.hostname.is_some();
+    // What only the filter of the outer launch could serve: bubblewrap's options go without,
+    // PRoot's say so.
+    if config.bwrap_mode && !ctx.root.fake_root {
+        config.fake_root = false;
+    }
     if config.fake_root && !ctx.root.fake_root {
         return message(
             1,
@@ -370,10 +376,15 @@ pub fn plan(
             false,
         );
     }
-    let mut config = config;
     if !uname_served {
         config.hostname = None;
     }
+    // Who and where the requester is, it stays where the command line does not say otherwise.
+    if !config.fake_root {
+        (config.fake_root, config.fake_ids) = (view.fake_root, view.fake_ids);
+    }
+    config.kernel_release = config.kernel_release.or_else(|| view.kernel_release.clone());
+    config.hostname = config.hostname.or_else(|| view.hostname.clone());
     compose_sub_bindings(&tracee, &mut config);
     let keep = std::env::var_os("PROOT_BWRAP_KEEP").is_some();
     let nested = Arc::new(View::new(&config, ctx.procs.clone(), ctx.cache.clone(), !keep));

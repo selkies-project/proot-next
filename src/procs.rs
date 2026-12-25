@@ -55,6 +55,22 @@ pub struct Ids {
     pub fsgid: u32,
 }
 
+impl Ids {
+    /// The identity of a process started as `uid` and `gid`.
+    pub fn of(uid: u32, gid: u32) -> Ids {
+        Ids {
+            ruid: uid,
+            euid: uid,
+            suid: uid,
+            fsuid: uid,
+            rgid: gid,
+            egid: gid,
+            sgid: gid,
+            fsgid: gid,
+        }
+    }
+}
+
 /// A process's working directory where the kernel's own is pinned elsewhere (no ptrace).
 #[derive(Clone, Debug, Default)]
 pub struct Cwd {
@@ -461,8 +477,8 @@ impl ProcTable {
     }
 
     /// The virtual identity of the process of `tid` (root until changed).
-    pub fn ids(&self, tid: i32) -> Ids {
-        self.info(tid).ids.unwrap_or_default()
+    pub fn ids(&self, tid: i32) -> Option<Ids> {
+        self.info(tid).ids
     }
 
     /// Replaces the virtual identity of the process of `tid`.
