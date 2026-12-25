@@ -3,12 +3,15 @@
 
 use crate::exec::{self, shim};
 use crate::fs::Fs;
-use crate::fs::translate::{detranslate_path, translate_path};
+use crate::fs::translate::{detranslate_path, translate, translate_path};
 use crate::note;
 use crate::state::Ctx;
 use crate::sys::Result;
 use crate::syscall::nr::*;
 use crate::tracee::regs::Regs;
+
+/// Size of `sun_path` in a `struct sockaddr_un`.
+const SUN_PATH_LEN: usize = 108;
 
 /// Dispatches a seccomp-trace stop to the right handler.
 ///
@@ -157,7 +160,7 @@ fn rewrite_open_path(
     if path.is_empty() {
         return Ok(());
     }
-    let resolved = crate::fs::translate::translate(fs, pid, dirfd, &path, deref_final)?;
+    let resolved = translate(fs, pid, dirfd, &path, deref_final)?;
     let Some((fd, object)) = resolved.pinned_object() else {
         return rewrite_path_arg_at(ctx, fs, regs, dirfd_index, path_index, deref_final);
     };
@@ -180,7 +183,7 @@ fn rewrite_path_to_object(ctx: &Ctx, fs: &Fs, regs: &mut Regs, index: usize) -> 
     if path.is_empty() {
         return Ok(());
     }
-    let resolved = crate::fs::translate::translate(fs, pid, libc::AT_FDCWD, &path, true)?;
+    let resolved = translate(fs, pid, libc::AT_FDCWD, &path, true)?;
     let Some((fd, object)) = resolved.pinned_object() else {
         return rewrite_path_arg(ctx, fs, regs, index, true);
     };
@@ -216,8 +219,9 @@ pub fn rewrite_path_arg(ctx: &Ctx, fs: &Fs, regs: &mut Regs, index: usize, deref
 
 /// Translates the `sun_path` of an `AF_UNIX` address in `connect`/`bind`.
 ///
-/// Abstract sockets and other families are left alone.  A translated path
-/// that does not fit in `sun_path` makes the syscall fail with `ENOSYS`.
+/// Abstract sockets and other families are left alone.  A host path that does not fit in
+/// `sun_path`, as that of a rootfs deep in a home directory, is named through its directory,
+/// held open here, `/proc/<supervisor>/fd/<n>/<name>`.
 ///
 /// # Arguments
 /// * `ctx` - Shared supervisor state.
@@ -265,7 +269,8 @@ fn translate_sockaddr(
     }
     let end = sa[2..].iter().position(|&b| b == 0).map(|p| p + 2).unwrap_or(len);
     let path = &sa[2..end];
-    let host = translate_path(fs, pid, libc::AT_FDCWD, path, deref_final)?;
+    let resolved = translate(fs, pid, libc::AT_FDCWD, path, deref_final)?;
+    let mut host = resolved.host.clone();
     // A bind makes the socket's file, which a read-only binding refuses as it does any other.
     if !deref_final
         && fs
@@ -277,8 +282,13 @@ fn translate_sockaddr(
     if host == path {
         return Ok(None);
     }
-    if host.len() >= 108 {
-        return Err(libc::ENAMETOOLONG);
+    if host.len() >= SUN_PATH_LEN {
+        let (dir, short) = resolved.pinned_parent().ok_or(libc::ENAMETOOLONG)?;
+        if short.len() >= SUN_PATH_LEN {
+            return Err(libc::ENAMETOOLONG);
+        }
+        ctx.hold(pid as i32, dir);
+        host = short;
     }
     let mut new = vec![0u8; 2 + host.len() + 1];
     new[0..2].copy_from_slice(&(libc::AF_UNIX as u16).to_ne_bytes());

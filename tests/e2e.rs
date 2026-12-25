@@ -2829,6 +2829,26 @@ print(t(lambda: os.utime(fd, (1, 1))),
     }
 }
 
+/// A unix socket whose host path is longer than an address holds, below a rootfs deep in a
+/// home directory, is bound and connected to by its guest path: the ptrace tier answered
+/// `ENAMETOOLONG`.
+#[test]
+fn a_unix_socket_beneath_a_long_host_path_is_bound_and_connected() {
+    let tmp = tmpdir("long-socket");
+    let deep = tmp.path().join("d".repeat(60)).join("e".repeat(60));
+    std::fs::create_dir_all(&deep).unwrap();
+    let script = "import socket\ns = socket.socket(socket.AF_UNIX)\ns.bind('/mnt/s')\ns.listen()\n\
+                  c = socket.socket(socket.AF_UNIX)\nc.connect('/mnt/s')\nc.send(b'x')\n\
+                  print(s.accept()[0].recv(1).decode())";
+    let bind = format!("{}:/mnt", deep.display());
+    for o in [
+        run(&["-r", "/", "-b", &bind, "python3", "-c", script]),
+        run_no_ptrace(&["-r", "/", "-b", &bind, "python3", "-c", script]),
+    ] {
+        assert_eq!(stdout(&o), "x", "{}", String::from_utf8_lossy(&o.stderr));
+    }
+}
+
 /// An exec whose program's parent is swapped for a link out of the view, between the view's walk and the
 /// kernel's, never runs the program the link leads to, on either tier: it runs the program the view
 /// resolved, or none.
