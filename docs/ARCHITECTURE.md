@@ -399,7 +399,6 @@ mailbox descriptor it inherited.
   trampoline at the kernel level; the supervisor answers for `exe`.  The
   auxiliary vector the kernel keeps describes the trampoline but for
   `AT_EXECFN`.
-- An executable the guest may run but not read cannot be loaded.
 - A vfork child that changes the `SIGSYS` action changes it for its parent
   too, since the recorded action lives in shared memory.
 - A program that passes an invalid non-NULL pointer to a trapped syscall
@@ -702,6 +701,8 @@ lookups.
   `/proc/<pid>/mem`, which takes no notice of a page's protection: a call that
   names a read-only page for its output succeeds and changes it.
 * No link2symlink, no qemu, no sysvipc/ashmem extensions.
+* A program the guest may run but not read is refused with `EACCES`: its interpreter cannot be
+  read, and the kernel closes the memory of its process to the supervisor.
 * A lookup does not ask for search permission on a directory it leaves by
   `..`.
 * A mount point left by a supervisor that was killed stays on a filesystem

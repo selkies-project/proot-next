@@ -764,6 +764,49 @@ fn an_exec_takes_arguments_of_any_length_and_changes_no_memory_of_the_programs()
     );
 }
 
+/// A file is executed only where the kernel would execute it, and an exec it refuses fails in
+/// the caller: under ptrace a program or script without the permission ran, and one on a
+/// `noexec` mount, and in every mode a `#!` interpreter without it.  A program that may be run
+/// but not read, which was killed, is refused.
+#[test]
+fn an_exec_the_kernel_refuses_fails_with_its_errno() {
+    exec_cases(
+        &[
+            "mode-program",
+            "mode-script",
+            "mode-interpreter",
+            "mode-loader",
+            "missing-interpreter",
+            "missing-loader",
+            "missing",
+            "missing-directory",
+            "under-a-file",
+            "directory",
+            "directory-interpreter",
+            "device",
+            "plain-text",
+            "plain-text-644",
+            "empty",
+            "noexec-mount",
+        ],
+        "mode-program: execve: EACCES",
+    );
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("skipping: root reads every file");
+        return;
+    }
+    let tmp = tmpdir("exec-only");
+    let prog = tmp.path().join("prog");
+    std::fs::copy("/bin/true", &prog).unwrap();
+    std::fs::set_permissions(&prog, std::os::unix::fs::PermissionsExt::from_mode(0o111)).unwrap();
+    let script = format!("{}; echo $?", prog.display());
+    let args = ["-r", "/", "-b", "/etc:/pn-x", "/bin/sh", "-c", &script];
+    for o in [run(&args), run_no_ptrace(&args), run_guest_stub(&args)] {
+        assert_eq!(stdout(&o), "126", "{}", String::from_utf8_lossy(&o.stderr));
+        assert!(String::from_utf8_lossy(&o.stderr).contains("Permission denied"));
+    }
+}
+
 /// A program that asks for an executable stack gets it from the loader too, as one with GCC's
 /// nested functions needs: it died of SIGSEGV calling one (`tests/probes/execstack.c`).
 #[test]

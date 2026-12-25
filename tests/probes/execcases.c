@@ -16,7 +16,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-static char self[4096], *env[] = {"EXECCASES=show", NULL};
+static char self[4096], dir[2048], *env[] = {"EXECCASES=show", NULL};
 
 // What a started program was given: this probe with EXECCASES in its environment.
 static int show(int argc, char **argv) {
@@ -55,6 +55,44 @@ static char **vector(int n, size_t len) {
     for (int i = 0; i < n; i++)
         v[i] = s;
     return v;
+}
+
+// The path of a file of the scratch directory.
+static char *in(const char *name) {
+    static char paths[4][4096];
+    static int next;
+    char *p = paths[next++ % 4];
+    snprintf(p, sizeof paths[0], "%s/%s", dir, name);
+    return p;
+}
+
+static char *file(const char *name, const void *data, size_t len, int mode) {
+    char *path = in(name);
+    unlink(path);
+    int fd = open(path, O_WRONLY | O_CREAT, 0700);
+    if (fd < 0 || write(fd, data, len) != (ssize_t)len || fchmod(fd, mode) < 0)
+        failed(path);
+    close(fd);
+    return path;
+}
+
+// A file of text, `%s` in it standing for this probe.
+static char *text(const char *name, const char *format, int mode) {
+    char data[6000];
+    int len = snprintf(data, sizeof data, format, self);
+    return file(name, data, len, mode);
+}
+
+// This probe's own file, its bytes `from` replaced by as many of `to`.
+static char *copy(const char *name, const char *from, const char *to, int mode) {
+    int fd = open(self, O_RDONLY);
+    struct stat st;
+    fstat(fd, &st);
+    char *data = mmap(NULL, st.st_size, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0), *at;
+    close(fd);
+    if (from && (at = memmem(data, st.st_size, from, strlen(from))))
+        memcpy(at, to, strlen(to));
+    return file(name, data, st.st_size, mode);
 }
 
 static char **shared_argv;
@@ -101,9 +139,8 @@ static void borrowed_again(void) {
     printf("mappings added by 20 more: %d\n", maps[1] - maps[0]);
 }
 
-static int one(const char *dir, const char *name) {
+static int one(const char *name) {
     char *two[] = {"zero", "one", NULL};
-    (void)dir;
 #define CASE(n) else if (!strcmp(name, n))
     if (0) {
     }
@@ -131,6 +168,46 @@ static int one(const char *dir, const char *name) {
         waitpid(p, &st, 0);
         printf("status %x\n", st);
     }
+    CASE("mode-program") run(copy("p644", NULL, NULL, 0644), two);
+    CASE("mode-script") run(text("s644", "#!%s\n", 0644), two);
+    CASE("mode-interpreter") {
+        char script[5000];
+        snprintf(script, sizeof script, "#!%s\n", copy("p644", NULL, NULL, 0644));
+        run(text("s", script, 0755), two);
+    }
+    CASE("mode-loader") {
+        run(copy("p", "/lib64/ld-linux-x86-64.so.2", "/etc/hostname\0", 0755), two);
+    }
+    CASE("missing-interpreter") run(text("s", "#!%s-not\n", 0755), two);
+    CASE("missing-loader") run(copy("p", "/ld-linux", "/ld-linuz", 0755), two);
+    CASE("missing") run(in("not"), two);
+    CASE("missing-directory") run(in("not/here"), two);
+    CASE("under-a-file") {
+        text("s", "", 0755);
+        run(in("s/x"), two);
+    }
+    CASE("directory") run(dir, two);
+    CASE("directory-interpreter") run(text("s", "#!/etc\n", 0755), two);
+    CASE("device") run("/dev/null", two);
+    CASE("plain-text") run(text("t", "echo ran\n", 0755), two);
+    CASE("plain-text-644") run(text("t", "echo ran\n", 0644), two);
+    CASE("empty") run(text("t", "", 0755), two);
+    CASE("noexec-mount") {
+        char at[100];
+        snprintf(at, sizeof at, "/dev/shm/execcases-%d", getpid());
+        snprintf(dir, sizeof dir, "/dev/shm");
+        copy(strrchr(at, '/') + 1, NULL, NULL, 0755);
+        fflush(stdout);
+        if (fork() == 0)
+            run(at, two);
+        wait(NULL);
+        file(strrchr(at, '/') + 1, "#!/bin/echo ran\n", 16, 0755);
+        fflush(stdout);
+        if (fork() == 0)
+            run(at, (char *[]){"zero", NULL});
+        wait(NULL);
+        unlink(at);
+    }
     CASE("borrowed-stack") borrowed_stack("/bin/true", 31, 1000);
     CASE("borrowed-again") borrowed_again();
     else {
@@ -143,13 +220,14 @@ int main(int argc, char **argv) {
     if (getenv("EXECCASES"))
         return show(argc, argv);
     self[readlink("/proc/self/exe", self, sizeof self - 1)] = 0;
+    snprintf(dir, sizeof dir, "%s", argv[1]);
     for (int i = 2; i < argc; i++) {
         printf("%s: ", argv[i]);
         fflush(stdout);
         pid_t p = fork();
         if (p == 0) {
             alarm(30);
-            int rc = one(argv[1], argv[i]);
+            int rc = one(argv[i]);
             fflush(stdout);
             _exit(rc);
         }

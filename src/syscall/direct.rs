@@ -155,9 +155,8 @@ pub fn do_socketcall(r: &Req) -> Result<Outcome> {
 
 /// `execve`/`execveat` through the trampoline.
 ///
-/// The plan is checked the way the kernel would check it, so a program the
-/// kernel would refuse is refused here and the caller survives with the
-/// errno.  The record is written, the process marked, and the path string
+/// A program the kernel would refuse is refused by the plan, and here where
+/// it is for its format, so the caller survives with the errno.  The record is written, the process marked, and the path string
 /// replaced by `e`.  An `execveat` of a descriptor (`AT_EMPTY_PATH`) has
 /// that descriptor replaced by one on the trampoline instead; a relative
 /// `execveat` path has its `dirfd` replaced by the alias directory so `e`
@@ -393,8 +392,8 @@ fn commit_trapped(ctx: &Ctx, tgid: i32, plan: &ExecPlan, mailbox: i32, narrow: b
 }
 
 /// Refuses, in the guest-stub mode, a plan the trampolines' loaders cannot
-/// carry out, and tells which trampoline loads the rest.  Besides what the
-/// kernel refuses (see [`check_executable`]) that is a format only
+/// carry out, and tells which trampoline loads the rest.  Besides a format the
+/// kernel refuses (see [`check_executable`]) that is one only
 /// `binfmt_misc` would run, and a 32-bit program where the i386 trampoline
 /// cannot run (a kernel without ia32 emulation).  A nested launch, which
 /// the trampoline sets up first, is only classified.
@@ -449,24 +448,12 @@ pub fn hello(ctx: &Ctx, tid: u32) {
     }
 }
 
-/// Refuses a plan the kernel would refuse, with the kernel's errno.
+/// Refuses a plan of a format the kernel would refuse, as neither of ours nor one of
+/// `binfmt_misc`'s.
 ///
 /// A shell relies on `ENOEXEC` to run a script without `#!` itself; a
 /// trampoline that died instead would take the shell with it.
 fn check_executable(plan: &exec::ExecPlan) -> Result<()> {
-    let c = CString::new(plan.host_prog.clone()).map_err(|_| libc::ENOENT)?;
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    if unsafe { libc::stat(c.as_ptr(), &mut st) } < 0 {
-        return Err(errno());
-    }
-    // The kernel executes a regular file alone; anything else, a FIFO among them, is
-    // refused here before any of it is read.
-    if st.st_mode & libc::S_IFMT != libc::S_IFREG {
-        return Err(libc::EACCES);
-    }
-    if unsafe { libc::access(c.as_ptr(), libc::X_OK) } < 0 {
-        return Err(errno());
-    }
     if !plan.understood && !binfmt_misc_matches(&plan.host_prog) {
         return Err(libc::ENOEXEC);
     }

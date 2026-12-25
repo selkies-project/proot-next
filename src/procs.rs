@@ -394,11 +394,10 @@ impl ProcTable {
         });
     }
 
-    /// Records what the exec thread `tid` makes may load (see `ExecPlan::identity` and `nothing`).
-    pub fn expect_exec(&self, tid: i32, identity: Option<(u64, u64)>, nothing: bool) {
+    /// Records what the exec thread `tid` makes may load (see `ExecPlan::identity`).
+    pub fn expect_exec(&self, tid: i32, identity: Option<(u64, u64)>) {
         let expect = match identity {
             Some(id) => ExecExpect::Object(id),
-            None if nothing => ExecExpect::Nothing,
             None => ExecExpect::Any,
         };
         self.update(tid, |t| t.exec_expect = expect);
@@ -713,8 +712,6 @@ pub enum ExecExpect {
     Any,
     /// The object of this device and inode.
     Object((u64, u64)),
-    /// Nothing: the view found no program.
-    Nothing,
 }
 
 /// Which orphaned fork snapshot a process whose parent exited first takes.
