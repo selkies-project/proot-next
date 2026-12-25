@@ -20,6 +20,10 @@
 //! it on the next launch and removed with that launch's own, while a file
 //! the rootfs shipped is never mistaken for one.  On a filesystem without
 //! user attributes an orphan stays until removed by hand, as with PRoot.
+//!
+//! Launches that share a rootfs share its placeholders.  Each holds a shared
+//! lock on those it uses, and the one that finds no other holding it removes
+//! a placeholder, not the one that made it.
 
 use super::binding::{Fs, is_prefix, join_prefix, rest_after};
 use crate::config::Binding;
@@ -37,12 +41,20 @@ pub const DONT_POLLUTE_VAR: &str = "PROOT_DONT_POLLUTE_ROOTFS";
 const MARK: &std::ffi::CStr = c"user.proot-next.placeholder";
 
 /// One mount point created by [`create`], removed again by [`remove`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct Placeholder {
     /// Host path of the created file or directory.
     pub path: PathBuf,
     /// Whether it is a directory rather than an empty regular file.
     pub dir: bool,
+    /// It, open and locked for as long as this launch uses it; `None` where it cannot be.
+    held: Option<fs::File>,
+}
+
+impl PartialEq for Placeholder {
+    fn eq(&self, other: &Placeholder) -> bool {
+        (&self.path, self.dir) == (&other.path, other.dir)
+    }
 }
 
 /// Creates the missing mount points of every binding of a view.
@@ -73,12 +85,20 @@ pub fn create(fs: &Fs) -> Vec<Placeholder> {
 /// Removes placeholders created by [`create`], newest first.
 ///
 /// A file is only removed while it is still empty, and a directory only
-/// while it is empty, so anything written there in the meantime is kept.
+/// while it is empty, so anything written there in the meantime is kept.  One
+/// that another launch uses is left for that one to remove.
 ///
 /// # Arguments
 /// * `placeholders` - The list [`create`] returned.
 pub fn remove(placeholders: &[Placeholder]) {
     for p in placeholders.iter().rev() {
+        let used = p
+            .held
+            .as_ref()
+            .is_some_and(|f| !flock(f, libc::LOCK_EX | libc::LOCK_NB));
+        if used {
+            continue;
+        }
         if p.dir {
             let _ = fs::remove_dir(&p.path);
         } else if fs::symlink_metadata(&p.path).is_ok_and(|m| m.is_file() && m.len() == 0) {
@@ -109,16 +129,25 @@ fn create_for(fs: &Fs, binding: &Binding, created: &mut Vec<Placeholder>) {
         match fs::symlink_metadata(&path) {
             Ok(m) if !m.is_dir() && !m.is_file() => return,
             Ok(m) => {
+                let mut gone = false;
                 if marked(&path) && !created.iter().any(|p: &Placeholder| p.path == path) {
-                    created.push(Placeholder {
-                        path,
-                        dir: m.is_dir(),
-                    });
+                    // The launch that used it last may be removing it.
+                    let held = hold(&path);
+                    gone = held.is_none() && fs::symlink_metadata(&path).is_err();
+                    if !gone {
+                        created.push(Placeholder {
+                            path: path.clone(),
+                            dir: m.is_dir(),
+                            held,
+                        });
+                    }
                 }
-                if m.is_dir() {
-                    continue;
+                if !gone {
+                    if m.is_dir() {
+                        continue;
+                    }
+                    return;
                 }
-                return;
             }
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => return,
             Err(_) => {}
@@ -141,9 +170,34 @@ fn create_for(fs: &Fs, binding: &Binding, created: &mut Vec<Placeholder>) {
         if !made {
             return;
         }
+        // Locked before it is marked: another launch takes it for a placeholder from then on.
+        let held = hold(&path);
         mark(&path);
-        created.push(Placeholder { path, dir });
+        created.push(Placeholder { path, dir, held });
     }
+}
+
+/// Opens a placeholder and locks it shared, waiting for a launch that is removing it.
+///
+/// # Returns
+/// `None` where that is not possible, or the path names another object by then.
+fn hold(path: &std::path::Path) -> Option<fs::File> {
+    use std::os::unix::fs::MetadataExt;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    if !flock(&file, libc::LOCK_SH) {
+        return None;
+    }
+    let (ours, named) = (file.metadata().ok()?, fs::symlink_metadata(path).ok()?);
+    ((ours.dev(), ours.ino()) == (named.dev(), named.ino())).then_some(file)
+}
+
+fn flock(file: &fs::File, how: i32) -> bool {
+    use std::os::fd::AsRawFd;
+    unsafe { libc::flock(file.as_raw_fd(), how) == 0 }
 }
 
 fn mark(path: &std::path::Path) {
@@ -261,7 +315,8 @@ mod tests {
         let made = create(&fs_view);
         assert!(made.contains(&Placeholder {
             path: root.join("ro"),
-            dir: true
+            dir: true,
+            held: None,
         }));
         assert!(made.iter().all(|p| p.path.starts_with(&root)));
         assert!(!outside.join("escape").exists());
@@ -297,11 +352,40 @@ mod tests {
             eprintln!("skipping: no user extended attributes on {}", d.display());
             return;
         }
+        // Its supervisor is gone, and with it the lock.
+        let made: Vec<PathBuf> = first.iter().map(|p| p.path.clone()).collect();
+        drop(first);
         let second = create(&fs_view);
-        assert_eq!(second, first);
+        assert!(second.iter().map(|p| &p.path).eq(&made));
         remove(&second);
         assert!(!root.join("etc/new").exists());
         assert!(root.join("etc/shipped").exists());
+    }
+
+    #[test]
+    fn a_placeholder_two_launches_use_goes_with_the_last() {
+        let tmp = scratch("shared");
+        let d = tmp.path().to_path_buf();
+        let root = d.join("root");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(d.join("f"), b"x").unwrap();
+        let source = d.join("f");
+        let (one, two) = (
+            view(&root, &[(&source, "/etc/a", false)]),
+            view(&root, &[(&source, "/etc/a", false), (&source, "/etc/b", false)]),
+        );
+        let first = create(&one);
+        if !marked(&root.join("etc/a")) {
+            eprintln!("skipping: no user extended attributes on {}", d.display());
+            return;
+        }
+        let second = create(&two);
+        assert_eq!((first.len(), second.len()), (2, 3));
+        remove(&first);
+        drop(first);
+        assert!(root.join("etc/a").exists() && root.join("etc/b").exists());
+        remove(&second);
+        assert!(!root.join("etc").exists());
     }
 
     #[test]
@@ -313,6 +397,7 @@ mod tests {
         remove(&[Placeholder {
             path: p.clone(),
             dir: false,
+            held: None,
         }]);
         assert!(p.exists());
     }

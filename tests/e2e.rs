@@ -890,6 +890,61 @@ timeout 10 $B $S --unshare-pid --die-with-parent sh -c 'sleep 30 & exit 4'; echo
     assert_eq!(out, "bwrap\n4", "{err}");
 }
 
+/// Two launches that share a rootfs share the mount points made in it: the first to end leaves
+/// those the other still lists, and the last removes them.
+#[test]
+fn launches_that_share_a_rootfs_share_its_mount_points() {
+    let tmp = tmpdir("shared-glue");
+    let d = tmp.path().canonicalize().unwrap();
+    std::fs::create_dir_all(d.join("vk")).unwrap();
+    std::fs::write(d.join("icd.json"), "{}").unwrap();
+    if !Command::new("python3")
+        .args([
+            "-c",
+            "import os, sys; os.setxattr(sys.argv[1], 'user.pn-probe', b'')",
+        ])
+        .arg(d.join("vk"))
+        .stderr(Stdio::null())
+        .status()
+        .unwrap()
+        .success()
+    {
+        eprintln!("skipping: no user extended attributes on {}", d.display());
+        return;
+    }
+    let bind = format!("{0}/icd.json:{0}/vk/nvidia.json", d.display());
+    let list = format!("ls {}/vk", d.display());
+    let first = Command::new(proot())
+        .args(["-r", "/", "-b", &bind, "sh", "-c", "echo ready; read -r _"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn();
+    let mut first = first.unwrap();
+    let mut line = [0u8; 6];
+    std::io::Read::read_exact(first.stdout.as_mut().unwrap(), &mut line).unwrap();
+    let script = format!("read -r _; {list}");
+    let second = Command::new(proot())
+        .args([
+            "-r",
+            "/",
+            "-b",
+            &bind,
+            "sh",
+            "-c",
+            &format!("echo ready; {script}"),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn();
+    let mut second = second.unwrap();
+    std::io::Read::read_exact(second.stdout.as_mut().unwrap(), &mut line).unwrap();
+    drop(first.stdin.take());
+    first.wait().unwrap();
+    drop(second.stdin.take());
+    assert_eq!(stdout(&second.wait_with_output().unwrap()), "nvidia.json");
+    assert!(!d.join("vk/nvidia.json").exists());
+}
+
 /// PRoot's options as PRoot reads them: a `!` after a guest path is no part of its name, a
 /// relative one starts at the working directory, a binding of what does not exist is warned
 /// about and does not hide the rootfs's own file, and `-i` gives the ids it names.
