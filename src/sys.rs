@@ -164,6 +164,16 @@ pub fn clear_umask() {
     unsafe { libc::umask(0) };
 }
 
+/// Raises the supervisor's limit on open descriptors as far as it may, once the first tracee has
+/// its own: it holds some for every guest, where a shell's usual 1024 are meant for one program.
+pub fn raise_descriptor_limit() {
+    let mut limit: libc::rlimit = unsafe { std::mem::zeroed() };
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } == 0 {
+        limit.rlim_cur = limit.rlim_max;
+        unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) };
+    }
+}
+
 /// The text of a file of `/proc`, whatever bytes the names in it hold: the kernel cuts a
 /// thread's name after 15 bytes, in the middle of a character as well.
 ///

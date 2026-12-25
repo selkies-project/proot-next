@@ -835,6 +835,23 @@ umask 022; $B $S --umask 0027 sh -c umask
     }
 }
 
+/// The guest keeps the caller's limit on open descriptors where the supervisor raises its own.
+#[test]
+fn the_descriptor_limit_is_the_callers() {
+    let o = Command::new("sh")
+        .args([
+            "-c",
+            "ulimit -Sn 300; exec \"$P\" -r / sh -c 'ulimit -Sn; grep Max.open /proc/$PPID/limits'",
+        ])
+        .env("P", proot())
+        .output()
+        .unwrap();
+    let out = stdout(&o);
+    let (guest, supervisor) = out.split_once('\n').expect("two lines");
+    let words: Vec<&str> = supervisor.split_whitespace().collect();
+    assert_eq!((guest, words[3]), ("300", words[4]), "{out}");
+}
+
 /// A sandbox lets go of its `--sync-fd` and its lock where the last child of its command ended
 /// without a call that is served, as the `$(echo)` of a shell does.  In a nested launch without
 /// ptrace what was kept for that child held both, and the sandbox's own descriptors, until a

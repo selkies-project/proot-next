@@ -502,6 +502,7 @@ fn supervise(config: Config) -> Result<i32, String> {
         }
     }
     crate::sys::clear_umask();
+    crate::sys::raise_descriptor_limit();
     // The guest has its own copies.  One kept here would hold a pipe open that the guest
     // closed, and its reader would wait for the end of the launch.
     let held = [
