@@ -620,6 +620,55 @@ fn owners() -> &'static [AtomicU32; layout::SLOTS] {
     unsafe { &*(layout::MAIL_ADDR as *const [AtomicU32; layout::SLOTS]) }
 }
 
+/// Makes a syscall that needs no memory and that the filter sends to the
+/// supervisor, again where a signal came before the supervisor had received
+/// the notification: `fork` and `umask` never give `EINTR`.
+///
+/// A `fork` returns here in the child too, on its copy of the stack.
+///
+/// # Arguments
+/// * `nr` - Syscall number.
+/// * `a` - Its six arguments.
+///
+/// # Returns
+/// The raw result, a negative errno on failure.
+fn ask(nr: isize, a: [usize; 6]) -> isize {
+    loop {
+        let ret = notify(nr, a);
+        if ret != err(libc::EINTR) {
+            return ret;
+        }
+    }
+}
+
+/// Makes a syscall whose memory is in `slot` and that the filter sends to the
+/// supervisor.
+///
+/// A signal handled before the supervisor has received the notification ends
+/// the call with `EINTR` where the handler has no `SA_RESTART`, an answer
+/// `stat` or `mkdir` never gives: nothing has been done then, and the call is
+/// made again.  One the supervisor has and that is not to be made twice has
+/// its flag at [`layout::TAKEN`] set, and `EINTR` is its answer.
+///
+/// # Arguments
+/// * `slot` - The slot from [`claim`].
+/// * `nr` - Syscall number.
+/// * `a` - Its six arguments.
+///
+/// # Returns
+/// The raw result, a negative errno on failure.
+fn notify_from(slot: usize, nr: isize, a: [usize; 6]) -> isize {
+    let taken =
+        unsafe { &(*((layout::MAIL_ADDR + layout::TAKEN) as *const [AtomicU32; layout::SLOTS]))[slot] };
+    loop {
+        taken.store(0, Ordering::Relaxed);
+        let ret = notify(nr, a);
+        if ret != err(libc::EINTR) || taken.load(Ordering::Acquire) != 0 {
+            return ret;
+        }
+    }
+}
+
 /// Claims a free slot for the calling thread, waiting for one if none is.
 ///
 /// A slot whose owner thread no longer exists is taken back.
@@ -949,7 +998,7 @@ unsafe extern "C" fn handler(sig: i32, si: *mut u8, uc: *mut u8) {
             n if n as i64 == layout::SOCKETCALL_I386 => socketcall(a),
             _ => match layout::staging(nr as i64) {
                 Some(spec) => forward(nr, a, spec),
-                None => sys(nr, a),
+                None => ask(nr, a),
             },
         };
         g.add(arch::RET_REG).write(ret as usize);
@@ -1038,7 +1087,7 @@ unsafe fn forward(nr: isize, mut a: [usize; 6], spec: &[(usize, Stage)]) -> isiz
         }
     }
     if ret == 0 {
-        ret = notify(nr, a);
+        ret = notify_from(slot, nr, a);
         if ret >= 0 {
             for &(to, from, n, produced) in &outs[..nouts] {
                 let done = match produced {
@@ -1074,7 +1123,7 @@ unsafe fn getsockname(mut a: [usize; 6]) -> isize {
     {
         let space = unsafe { (len as *const u32).read() } as usize;
         (a[1], a[2]) = (name, len);
-        ret = notify(libc::SYS_getsockname as isize, a);
+        ret = notify_from(slot, libc::SYS_getsockname as isize, a);
         if ret == 0 {
             // The whole length is told, however much of the address there was space for.
             let whole = unsafe { (len as *const u32).read() } as usize;
@@ -1133,7 +1182,7 @@ unsafe fn socketcall(a: [usize; 6]) -> isize {
                 w.add(1).write(staged);
                 w.add(2).write(len);
             }
-            notify(layout::SOCKETCALL_I386 as isize, [call, arr, 0, 0, 0, 0])
+            notify_from(slot, layout::SOCKETCALL_I386 as isize, [call, arr, 0, 0, 0, 0])
         }
         None => err(libc::EINVAL),
     };
@@ -1242,7 +1291,7 @@ unsafe fn exec(nr: isize, a: [usize; 6]) -> isize {
     };
     b[argv] = v;
     b[envp] = e;
-    let mail = notify(nr, b);
+    let mail = notify_from(slot, nr, b);
     release(slot);
     let checked = nr == libc::SYS_execveat as isize && a[4] & layout::AT_EXECVE_CHECK != 0;
     if mail < 0 || checked {

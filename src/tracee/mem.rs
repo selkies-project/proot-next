@@ -11,6 +11,7 @@
 //! `guest_stub`), whose guest addresses are then served from the
 //! supervisor's own mapping of it, and every other address is `EFAULT`.
 
+use crate::guest_stub::layout;
 use crate::sys::{PATH_MAX, Result, errno};
 
 /// The kernel's limit on one argument or environment string of an exec
@@ -19,7 +20,7 @@ use crate::sys::{PATH_MAX, Result, errno};
 pub const MAX_ARG_STRLEN: usize = 32 * 4096;
 use std::ffi::CString;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
 const MODE_UNPROBED: u8 = 0;
 #[allow(dead_code)]
@@ -73,6 +74,27 @@ fn in_window(addr: u64, len: usize) -> Option<Result<(*mut u8, usize)>> {
 }
 
 impl Mem {
+    /// Tells the stub that made a call with arguments `args` from its slot of the mailbox that the
+    /// supervisor has it: an `EINTR` is its answer from here, where otherwise the stub makes it
+    /// again (see `layout::TAKEN`).  Nothing outside the guest-stub mode.
+    ///
+    /// # Arguments
+    /// * `args` - The call's arguments.
+    pub fn taken(&self, args: &[u64; 6]) {
+        let Some(windows) = WINDOWS.get() else { return };
+        let slot = args.iter().find_map(|&a| {
+            let &(guest, _, local) = windows
+                .iter()
+                .find(|&&(g, size, _)| a >= g + layout::PAGE as u64 && a < g + size as u64)?;
+            Some((local, (a - guest) as usize - layout::PAGE))
+        });
+        if let Some((local, off)) = slot {
+            let i = off / layout::SLOT_SIZE;
+            let flag = (local + layout::TAKEN) as *const AtomicU32;
+            unsafe { (*flag.add(i)).store(1, Ordering::Release) };
+        }
+    }
+
     /// Reads `buf.len()` bytes at `addr` in `pid`'s address space.
     ///
     /// # Arguments

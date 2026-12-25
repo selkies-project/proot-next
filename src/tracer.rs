@@ -212,6 +212,17 @@ pub fn run(ctx: &Arc<Ctx>, root: i32) -> i32 {
                     if let Some(m) = moved.remove(&pid) {
                         regs.restore(&m);
                     }
+                    // The call waits for the supervisor, where the kernel's own has no wait to
+                    // interrupt: `open` or `stat` would fail with `EINTR`.
+                    if regs.restarts_if_asked()
+                        && regs
+                            .abi()
+                            .to_canonical(regs.sysnum())
+                            .is_some_and(|(nr, _)| crate::syscall::is_notified(nr))
+                        && !ctx.procs.is_taken(pid, &regs.call())
+                    {
+                        regs.restart_always();
+                    }
                     // Untraced, a signal the guest ignores would not have been sent at all.
                     if regs.wait_ended() && ignored_alone(pid, sig) {
                         regs.wait_again();

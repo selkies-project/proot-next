@@ -926,6 +926,8 @@ pub fn open_fifo_waiting(r: &Req, resolved: &Resolved, flags: i32) -> Result<Out
     let (pin, _) = resolved.object(true)?;
     let path = fd_path(&pin);
     let (listener, id, tid) = (r.listener, r.id, r.pid);
+    // The thread's answer to a signal is the kernel's: made again only if the handler asks.
+    r.taken();
     std::thread::Builder::new()
         .name("fifo".into())
         .stack_size(64 * 1024)

@@ -227,28 +227,36 @@ fn supervise(config: Config) -> Result<i32, String> {
         compat.numbers_for(REFUSED_SYSCALLS),
     );
     let program = if trap_mode {
-        let (mut trapped64, direct64): (Vec<i64>, Vec<i64>) =
-            notify64.iter().partition(|nr| layout::trapped64(**nr));
-        let (mut trapped32, direct32): (Vec<i64>, Vec<i64>) =
-            notify32.iter().partition(|nr| layout::trapped32(**nr));
-        trapped64.extend(layout::SIGNAL_CALLS64);
-        trapped32.extend(layout::SIGNAL_CALLS32);
+        // Everything served goes through the stub, which makes a call again that a signal ended
+        // before the supervisor had it, but for the calls whose child runs in the caller's memory
+        // or on a stack of its own: it could not leave the stub's signal handler.
+        let trapped = |list: &[i64], abi: crate::abi::Abi, signals: [i64; 2]| -> Vec<i64> {
+            let apart = abi.numbers_for(&[nr::CLONE, nr::VFORK]);
+            let served = list.iter().copied().filter(|nr| !apart.contains(nr));
+            served.chain(signals).collect()
+        };
+        let trapped64 = trapped(&notify64, native, layout::SIGNAL_CALLS64);
+        let trapped32 = trapped(&notify32, compat, layout::SIGNAL_CALLS32);
+        let (vfork64, vfork32) = (native.numbers_for(&[nr::VFORK]), compat.numbers_for(&[nr::VFORK]));
+        let (clone64, clone32) = (native.numbers_for(&[nr::CLONE]), compat.numbers_for(&[nr::CLONE]));
         filter::build_trapped(
             &filter::Table {
                 abi: native,
-                notify: &direct64,
+                notify: &vfork64,
                 trace: &trapped64,
                 ns_flags: &ns64,
                 refused: &refused64,
                 dumpable: &dumpable64,
+                forks: &clone64,
             },
             &filter::Table {
                 abi: compat,
-                notify: &direct32,
+                notify: &vfork32,
                 trace: &trapped32,
                 ns_flags: &ns32,
                 refused: &refused32,
                 dumpable: &dumpable32,
+                forks: &clone32,
             },
         )
     } else {
@@ -260,6 +268,7 @@ fn supervise(config: Config) -> Result<i32, String> {
                 ns_flags: &ns64,
                 refused: &refused64,
                 dumpable: &dumpable64,
+                forks: &[],
             },
             &filter::Table {
                 abi: compat,
@@ -268,6 +277,7 @@ fn supervise(config: Config) -> Result<i32, String> {
                 ns_flags: &ns32,
                 refused: &refused32,
                 dumpable: &dumpable32,
+                forks: &[],
             },
             no_ptrace,
         )
@@ -417,9 +427,12 @@ fn supervise(config: Config) -> Result<i32, String> {
         // Child: nothing here may allocate.
         unsafe {
             libc::close(sv[0]);
-            // Before the filter, which may trap the signal calls.
+            // Before the filter, which may trap these calls.
             restore_start();
             signals.restore();
+            if let Some(mask) = ctx.config.umask {
+                libc::umask(mask);
+            }
             if let Some(dir) = &pinned_cwd {
                 if libc::chdir(dir.as_ptr()) < 0 {
                     libc::_exit(121);
@@ -446,9 +459,6 @@ fn supervise(config: Config) -> Result<i32, String> {
             // Descriptors the command line used up, and those only the supervisor keeps.
             for &fd in own_fds.iter() {
                 libc::close(fd);
-            }
-            if let Some(mask) = ctx.config.umask {
-                libc::umask(mask);
             }
             if ctx.config.new_session {
                 libc::setsid();

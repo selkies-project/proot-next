@@ -41,6 +41,18 @@ only.  Once the first tracee is gone a signal to end kills what is left.
 `--die-with-parent` is a parent-death signal taken the same way, so temporary
 directories go too.
 
+A signal handled while a syscall waits for the supervisor ends it with `EINTR`
+unless the handler has `SA_RESTART`, an answer `open`, `stat` or `fork` never
+gives and programs do not expect: `dash`, whose `SIGCHLD` handler has no such
+flag, gives up with `Cannot fork`.  From Linux 5.19 the kernel holds such a
+signal back once the notification is received
+(`SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV`), which leaves the microseconds until
+then.  Under ptrace on x86_64 the tracer, which sees the signal first, has the
+call made again whatever the handler's flags; in the guest-stub mode the stub
+does.  Neither repeats a call that waits, the open of a FIFO or a `connect`, once
+the supervisor has it, nor one that changes something: the stub is told so in the
+mailbox.
+
 ## ABIs
 
 Two hosts: x86_64 (serving x86_64 and i386 tracees) and aarch64 (serving
@@ -272,12 +284,14 @@ $0x80; ret`, called, and on 32-bit ARM `svc #0; bx lr`, called.  On ARM the
 gate code is written and then pushed through the caches (`dc cvau`/`ic
 ivau`, the `cacheflush` call) before it runs.  Everything else meets the
 usual tiers, except that the trace list
-is every served syscall with memory to stage, returned as
-`SECCOMP_RET_TRAP` with a tag, plus `rt_sigaction` and `rt_sigprocmask`.
-Served syscalls that need only registers (`clone`, `fork`, `vfork`,
-`fchdir`, the `-0` identity calls) are notified directly.  `clone3`, whose
-flags are in memory, gets `ENOSYS`, on which every C library falls back to
-`clone`.  The compat tiers are built the same way from the i386 or ARM
+is every served syscall, returned as `SECCOMP_RET_TRAP` with a tag, plus
+`rt_sigaction` and `rt_sigprocmask`.  The stub passes on as it is one that
+needs only registers (`fork`, `fchdir`, the `-0` identity calls), and makes
+any again that a signal ended before the supervisor had received it (see
+"Signals").  `vfork` and a `clone` with `CLONE_VM` or a stack are notified
+directly: their child could not leave the stub's signal handler.  `clone3`,
+whose flags are in memory, gets `ENOSYS`, on which every C library falls back
+to `clone`.  The compat tiers are built the same way from the i386 or ARM
 numbers, i386 `bind` and `connect` of `socketcall` trapped by their call
 number.
 
@@ -297,7 +311,8 @@ build under Proton Experimental) while the gates were at `0x6e70_0000_0000`.
 ### Mailbox
 
 A 16 MiB memfd, mapped `MAP_SHARED` at a fixed address in every guest and
-anywhere in the supervisor.  Its first page holds one owner per slot; then
+anywhere in the supervisor.  Its first page holds one owner per slot and one
+flag, set when the supervisor has received a call that is not to be made twice; then
 come 128 slots of 128 KiB.  A thread claims a slot by writing its thread id
 into the owner with a compare-and-swap and frees it by writing 0; a thread
 that finds every slot taken takes back those whose owner no longer exists
@@ -791,6 +806,14 @@ lookups.
   they have a timeout, and on aarch64 without one as well: the kernel reports
   every signal of a traced process to its tracer, ignored or not, and never
   restarts these.  Without a timeout the tracer has them made again on x86_64.
+* A syscall that waits for the supervisor can still fail with `EINTR` (see
+  "Signals") under ptrace on aarch64, whose kernel shows a tracer no planned
+  restart, with `PROOT_NO_PTRACE` where the guest's memory can be read, so that no
+  stub is there, and for `vfork` without ptrace: of the calls made
+  while children end all the time under a `SIGCHLD` handler without
+  `SA_RESTART`, up to three in a hundred.  Before Linux 5.19, which cannot hold
+  such a signal back, a change to the filesystem that is not to be made twice
+  (`mkdir`, `unlink`, `rename`) can fail so in every mode, carried out or not.
 * Under ptrace a 64-bit program that calls `execve`, `chdir`, `bind` and the
   other calls of the trace tier by the 32-bit ABI (`int 0x80`) gets `ENOSYS`.
 * `name_to_handle_at` returns `EOPNOTSUPP`.

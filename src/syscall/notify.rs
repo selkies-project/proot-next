@@ -115,6 +115,15 @@ impl<'a> Req<'a> {
         self.args[i]
     }
 
+    /// Notes that `EINTR` is an answer of this call from here on: it waits, or is not to be made
+    /// twice.  Until then the tracer or the stub makes a call again that a signal ended.
+    pub fn taken(&self) {
+        self.ctx
+            .procs
+            .taken(self.pid as i32, (self.raw_nr as i64, self.args));
+        self.ctx.mem.taken(&self.args);
+    }
+
     /// The view the calling process lives in.
     pub fn view(&self) -> &View {
         self.view.get_or_init(|| self.ctx.view(self.pid as i32))
@@ -355,12 +364,25 @@ pub fn handle(ctx: &Ctx, listener: i32, req: &SeccompNotif) {
         variant,
         view: OnceCell::new(),
     };
+    let exclusive = |flags: u64| flags & libc::O_EXCL as u64 != 0;
+    if crate::syscall::ONCE_SYSCALLS.contains(&nr)
+        || (nr == OPEN && exclusive(r.arg(1)))
+        || (nr == OPENAT && exclusive(r.arg(2)))
+    {
+        r.taken();
+    }
     // A handler that panics answers too: the tracee would wait for good, and the worker be lost.
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| dispatch(&r, nr)));
     match outcome.unwrap_or(Err(libc::EIO)) {
         Ok(Outcome::Value(v)) => reply(listener, req.id, v),
         Ok(Outcome::Fd { fd, cloexec }) => reply_fd(listener, req.id, fd, cloexec),
-        Ok(Outcome::Continue) => reply_continue(listener, req.id),
+        Ok(Outcome::Continue) => {
+            // From here a signal interrupts the kernel's own wait, for a FIFO's other end.
+            if matches!(nr, OPEN | CREAT | OPENAT | OPENAT2) {
+                r.taken();
+            }
+            reply_continue(listener, req.id)
+        }
         Ok(Outcome::Replied) => {}
         Err(DROPPED) => {}
         Err(e) => {

@@ -62,6 +62,9 @@ pub struct Table<'a> {
     /// `prctl` numbers whose `PR_SET_DUMPABLE` and `PR_GET_DUMPABLE` go to
     /// the listener; every other option is allowed.
     pub dumpable: &'a [i64],
+    /// `clone` where its child decides the tier: one with a copy of the memory and the caller's
+    /// stack is in the trace tier, any other in the notify tier.
+    pub forks: &'a [i64],
 }
 
 fn stmt(code: u16, k: u32) -> SockFilter {
@@ -92,6 +95,8 @@ enum Sub {
     NsFlags,
     /// `prctl`: `PR_SET_DUMPABLE` and `PR_GET_DUMPABLE` go to the listener, the rest are allowed.
     Dumpable,
+    /// `clone`: a `fork` in all but name goes where the trace lists go, the rest to the listener.
+    Fork,
 }
 
 impl Sub {
@@ -101,6 +106,7 @@ impl Sub {
             Sub::Socketcall => 4,
             Sub::NsFlags => 3,
             Sub::Dumpable => 4,
+            Sub::Fork => 7,
         }
     }
 }
@@ -246,6 +252,7 @@ fn build_tiers(t64: &Table, t32: &Table, trace_ret: Option<u32>) -> Vec<SockFilt
         }
         v.extend(t.ns_flags.iter().map(|nr| (*nr, Sub::NsFlags)));
         v.extend(t.dumpable.iter().map(|nr| (*nr, Sub::Dumpable)));
+        v.extend(t.forks.iter().map(|nr| (*nr, Sub::Fork)));
         v
     };
     let (subs64, subs32) = (subs_for(t64), subs_for(t32));
@@ -407,6 +414,25 @@ fn build_tiers(t64: &Table, t32: &Table, trace_ret: Option<u32>) -> Vec<SockFilt
                     k: off(here + 3, a3_idx) as u32,
                 });
             }
+            Sub::Fork => {
+                f.push(stmt(BPF_LD_W_ABS, arg_offset(0)));
+                f.push(SockFilter {
+                    code: BPF_JSET_K,
+                    jt: off(here + 1, n_idx),
+                    jf: 0,
+                    k: libc::CLONE_VM as u32,
+                });
+                f.push(stmt(BPF_LD_W_ABS, arg_offset(1)));
+                f.push(jump(0, 0, off(here + 3, n_idx)));
+                f.push(stmt(BPF_LD_W_ABS, arg_offset(1) + 4));
+                f.push(jump(0, 0, off(here + 5, n_idx)));
+                f.push(SockFilter {
+                    code: BPF_JA,
+                    jt: 0,
+                    jf: 0,
+                    k: off(here + 6, t_idx) as u32,
+                });
+            }
         }
     }
     f.push(stmt(BPF_RET_K, SECCOMP_RET_USER_NOTIF));
@@ -430,6 +456,7 @@ fn build_tiers(t64: &Table, t32: &Table, trace_ret: Option<u32>) -> Vec<SockFilt
 /// `EINTR` where the handler has no `SA_RESTART`, an answer `open` or `fork`
 /// never gives natively.  From Linux 5.19 the kernel holds such a signal
 /// back once the notification is received; before, the flag is refused.
+/// The tracer or the stub sees to the time until then.
 ///
 /// # Arguments
 /// * `program` - Filter from [`build`].
@@ -542,7 +569,7 @@ mod tests {
                         4 => arch,
                         8 => ip as u32,
                         12 => (ip >> 32) as u32,
-                        k => args[((k - 16) / 8) as usize] as u32,
+                        k => (args[((k - 16) / 8) as usize] >> ((k & 4) * 8)) as u32,
                     }
                 }
                 BPF_JEQ_K => pc += if acc == i.k { i.jt as usize } else { i.jf as usize },
@@ -592,6 +619,7 @@ mod tests {
                     ns_flags: ns,
                     refused,
                     dumpable,
+                    forks: &[],
                 };
                 let p = build(
                     &table(abi64, &n64, &t64, &r64, &d64),
@@ -615,6 +643,7 @@ mod tests {
             ns_flags: &[272],
             refused: &[308],
             dumpable: &[],
+            forks: &[],
         };
         let enosys = SECCOMP_RET_ERRNO | libc::ENOSYS as u32;
         for p in [
@@ -651,6 +680,7 @@ mod tests {
                 ns_flags: &[272],
                 refused: &[308],
                 dumpable: &[],
+                forks: &[],
             },
             &Table {
                 abi: Abi::I386,
@@ -659,6 +689,7 @@ mod tests {
                 ns_flags: &[310],
                 refused: &[346],
                 dumpable: &[],
+                forks: &[],
             },
         );
         let trap = SECCOMP_RET_TRAP | layout::TAG;
@@ -741,6 +772,41 @@ mod tests {
         assert_eq!(run(&p, AUDIT_ARCH_I386, 346), eperm);
     }
 
+    /// A `clone` that is a `fork` is trapped into the stub, which can make it again; one whose
+    /// child would run on the handler's stack or away from it is notified.
+    #[test]
+    fn a_clone_is_trapped_where_its_child_can_leave_the_handler() {
+        let table = |abi, forks| Table {
+            abi,
+            notify: &[],
+            trace: &[],
+            ns_flags: &[],
+            refused: &[],
+            dumpable: &[],
+            forks,
+        };
+        let p = build_trapped(&table(Abi::X86_64, &[56]), &table(Abi::I386, &[120]));
+        let trap = SECCOMP_RET_TRAP | layout::TAG;
+        let child = (libc::CLONE_CHILD_SETTID | libc::CLONE_CHILD_CLEARTID | libc::SIGCHLD) as u64;
+        let (vm, vfork) = (libc::CLONE_VM as u64, libc::CLONE_VFORK as u64);
+        for (arch, nr) in [(AUDIT_ARCH_X86_64, 56), (AUDIT_ARCH_I386, 120)] {
+            for (flags, stack, to) in [
+                (child, 0, trap),
+                (0, 0, trap),
+                (child | vm, 0x1000, SECCOMP_RET_USER_NOTIF),
+                (vm | vfork, 0, SECCOMP_RET_USER_NOTIF),
+                (child, 0x1000, SECCOMP_RET_USER_NOTIF),
+                (child, 1 << 32, SECCOMP_RET_USER_NOTIF),
+            ] {
+                assert_eq!(
+                    run_args(&p, arch, nr, [flags, stack, 0, 0, 0, 0]),
+                    to,
+                    "{flags:x}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn routes_each_tier() {
         let p = build(
@@ -751,6 +817,7 @@ mod tests {
                 ns_flags: &[56, 272],
                 refused: &[308],
                 dumpable: &[157],
+                forks: &[],
             },
             &Table {
                 abi: Abi::I386,
@@ -759,6 +826,7 @@ mod tests {
                 ns_flags: &[120, 310],
                 refused: &[346],
                 dumpable: &[172],
+                forks: &[],
             },
             false,
         );
@@ -850,6 +918,7 @@ mod tests {
                 ns_flags: &[],
                 refused: &[],
                 dumpable: &[],
+                forks: &[],
             },
             &Table {
                 abi: Abi::Arm,
@@ -858,6 +927,7 @@ mod tests {
                 ns_flags: &[],
                 refused: &[],
                 dumpable: &[],
+                forks: &[],
             },
             false,
         );
@@ -887,6 +957,7 @@ mod tests {
                 ns_flags: &[272],
                 refused: &[],
                 dumpable: &[],
+                forks: &[],
             },
             &Table {
                 abi: Abi::I386,
@@ -895,6 +966,7 @@ mod tests {
                 ns_flags: &[],
                 refused: &[],
                 dumpable: &[],
+                forks: &[],
             },
             true,
         );

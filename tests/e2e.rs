@@ -2725,6 +2725,48 @@ print(ok > 100 and interrupted * 20 < ok, ok, interrupted)
     );
 }
 
+/// A signal that comes before the supervisor has a call ends none that natively gives no `EINTR`,
+/// `fork` among them (`dash` gave up with "Cannot fork"), and still ends the ones it does natively
+/// (`tests/probes/restart.c`; its native output is the answer).
+#[test]
+fn a_call_a_signal_withdrew_is_made_again() {
+    let mut modes = vec![("PROOT_GUEST_STUB", "force")];
+    if !no_ptrace_suite() && cfg!(target_arch = "x86_64") {
+        modes.push(("PROOT_NO_PTRACE", "0"));
+    }
+    let tmp = tmpdir("restart");
+    let d = tmp.path().to_path_buf();
+    let bin = compile_probe("restart", &d);
+    let native = Command::new(&bin)
+        .args([d.join("fifo"), d.join("socket")])
+        .output()
+        .unwrap();
+    let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap();
+    let mut version = release
+        .split(['.', '-'])
+        .map(|n| n.trim().parse::<u32>().unwrap_or(0));
+    let holds_signals = (version.next(), version.next()) >= (Some(5), Some(19));
+    // Before Linux 5.19 a signal ends an unlink the supervisor has, which is not made twice.
+    let counted = |out: String| -> String {
+        let lines = out.lines().filter(|l| holds_signals || !l.starts_with("unlink"));
+        lines.collect::<Vec<_>>().join("\n")
+    };
+    let native = counted(stdout(&native));
+    assert!(native.contains("fork 0\n"), "natively: {native}");
+    let bind = format!("{}:/pn-restart", d.display());
+    for (key, value) in modes {
+        let at = |name: &str| format!("/pn-restart/{name}-{key}");
+        let o = Command::new(proot())
+            .env(key, value)
+            .args(["-r", "/", "-b", &bind, "/pn-restart/restart", &at("f"), &at("s")])
+            .stdin(Stdio::null())
+            .output()
+            .expect("spawn proot");
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(counted(stdout(&o)), native, "{key}={value}: {err}");
+    }
+}
+
 /// A sandbox helper (bubblewrap for glycin, Firefox's content sandbox) must
 /// see the EPERM a default container gives it and fall back, since a tracee
 /// in its own mount namespace could not be served from the supervisor's.

@@ -380,6 +380,30 @@ impl Regs {
         false
     }
 
+    /// Whether the thread, stopped for a signal, leaves a syscall that is made again after it only
+    /// if no handler runs, or one with `SA_RESTART` (`ERESTARTSYS`).
+    ///
+    /// Always false on aarch64, where the kernel shows no tracer which kind of restart it plans.
+    pub fn restarts_if_asked(&self) -> bool {
+        #[cfg(target_arch = "x86_64")]
+        {
+            self.sysnum() >= 0 && arch::ret(&self.cur) == -512
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        false
+    }
+
+    /// The syscall the thread is in, as a notification has it.
+    pub fn call(&self) -> crate::procs::Call {
+        (self.sysnum(), std::array::from_fn(|i| self.arg(i)))
+    }
+
+    /// Has the syscall of [`Regs::restarts_if_asked`] made again whatever handler runs
+    /// (`ERESTARTNOINTR`).
+    pub fn restart_always(&mut self) {
+        arch::set_ret(&mut self.cur, -513);
+    }
+
     /// Has the thread make the call of [`Regs::wait_ended`] again.
     pub fn wait_again(&mut self) {
         let nr = self.sysnum();

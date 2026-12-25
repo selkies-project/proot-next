@@ -124,6 +124,9 @@ impl Cwd {
     }
 }
 
+/// A syscall as the thread made it: its number and arguments.
+pub type Call = (i64, [u64; 6]);
+
 /// What the supervisor remembers about one tracee process.
 #[derive(Clone, Debug, Default)]
 pub struct TraceeInfo {
@@ -241,6 +244,8 @@ pub struct ProcTable {
     /// Objects a thread's rewritten call names through `/proc/<supervisor>/fd`, held open
     /// until the thread's next stop or notification, by when that call was made, or its end.
     held: Mutex<HashMap<i32, Vec<Arc<OwnedFd>>>>,
+    /// Threads whose call is not to be made again (see [`ProcTable::taken`]).
+    taken: Mutex<HashMap<i32, Call>>,
     /// Set once any process has a view of its own.
     nested: AtomicBool,
     /// Locked while a fork's snapshot is on its way to the child, so that no other thread finds
@@ -277,6 +282,7 @@ impl ProcTable {
             umask_calls: Mutex::new(HashMap::new()),
             umask_open: AtomicUsize::new(0),
             held: Mutex::new(HashMap::new()),
+            taken: Mutex::new(HashMap::new()),
             nested: AtomicBool::new(false),
             attributing: Mutex::new(()),
             defaults: RwLock::new(TraceeInfo::default()),
@@ -374,6 +380,18 @@ impl ProcTable {
         }
     }
 
+    /// Notes that `EINTR` is an answer of the call thread `tid` makes, one let into the kernel that
+    /// may wait there, such as the open of a FIFO, or one that is not to be made twice.
+    pub fn taken(&self, tid: i32, call: Call) {
+        self.taken.lock().unwrap().insert(tid, call);
+    }
+
+    /// Whether thread `tid`'s `call` is one of [`ProcTable::taken`], and not one after it that the
+    /// supervisor has yet to receive.
+    pub fn is_taken(&self, tid: i32, call: &Call) -> bool {
+        self.taken.lock().unwrap().get(&tid) == Some(call)
+    }
+
     /// Notes that thread `tid` stopped or made another call: its previous one is made.
     pub fn called_again(&self, tid: i32) {
         if self.umask_open.load(Ordering::SeqCst) != 0 {
@@ -382,6 +400,11 @@ impl ProcTable {
         let mut held = self.held.lock().unwrap();
         if !held.is_empty() {
             held.remove(&tid);
+        }
+        drop(held);
+        let mut taken = self.taken.lock().unwrap();
+        if !taken.is_empty() {
+            taken.remove(&tid);
         }
     }
 
@@ -534,6 +557,7 @@ impl ProcTable {
             t != pid && *g != pid
         });
         self.held.lock().unwrap().retain(|t, _| !threads.contains(t));
+        self.taken.lock().unwrap().retain(|t, _| !threads.contains(t));
         if self.umask_open.load(Ordering::SeqCst) != 0 {
             self.umasks_settle(|t, _| threads.contains(&t));
         }

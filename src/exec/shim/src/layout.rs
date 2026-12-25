@@ -25,11 +25,12 @@
 //! A memfd of [`MAIL_SIZE`] bytes mapped at a fixed address in every guest
 //! process, a different one in 64-bit and 32-bit processes, and anywhere in
 //! the supervisor.  The first page holds one `u32` owner per slot, the
-//! thread id of the stub that claimed it or 0; the slots follow,
-//! [`SLOT_SIZE`] bytes each.  A stub copies the memory a syscall reads into
-//! its slot, points the arguments there, makes the call from the notify
-//! gate, and copies what the call wrote back to the caller's buffers.  Path
-//! strings get [`PATH_AREA`] bytes each so the supervisor can replace one
+//! thread id of the stub that claimed it or 0, and from [`TAKEN`] one more
+//! per slot, set once the supervisor has a call that is not to be made twice;
+//! the slots follow, [`SLOT_SIZE`] bytes each.  A stub copies the
+//! memory a syscall reads into its slot, points the arguments there, makes
+//! the call from the notify gate, and copies what the call wrote back to the
+//! caller's buffers.  Path strings get [`PATH_AREA`] bytes each so the supervisor can replace one
 //! with a host path of any length before letting the call continue.
 
 /// Size of a page.
@@ -108,6 +109,11 @@ pub const GATE_CODE: &[u8] = &[0x00, 0x00, 0x00, 0xef, 0x1e, 0xff, 0x2f, 0xe1];
 /// Number of slots, the most trapped syscalls in flight at once across every
 /// guest process; a stub that finds none free waits for one.
 pub const SLOTS: usize = 128;
+
+/// Offset in the mailbox of the `u32` per slot that tells an `EINTR` of the
+/// call itself, which waits for a peer or changed something, from one of a
+/// signal that came before the supervisor had received the notification.
+pub const TAKEN: usize = PAGE / 2;
 
 /// Size of one slot.
 pub const SLOT_SIZE: usize = 128 * 1024;
@@ -209,7 +215,7 @@ const _: () = {
     assert!(GATE64 + PAGE as u64 <= MAIL64 && GATE32 + PAGE as u64 <= MAIL32);
     assert!(MAIL64 + (MAIL_SIZE as u64) < if ARM { 1 << 39 } else { 1 << 47 });
     assert!(MAIL32 + (MAIL_SIZE as u64) < 0xf000_0000);
-    assert!(SLOTS * 4 <= PAGE);
+    assert!(SLOTS * 4 <= TAKEN && TAKEN + SLOTS * 4 <= PAGE);
     assert!(2 * PATH_AREA + XATTR_MAX <= SLOT_SIZE);
 };
 
@@ -451,15 +457,15 @@ pub fn staging_x86_64(nr: i64) -> Option<&'static [(usize, Stage)]> {
     })
 }
 
-/// Whether the filter traps x86_64 syscall `nr` into the stub rather than
-/// notifying the supervisor directly: it has memory to stage, or the stub
-/// handles it (`execve`, `execveat`, `rt_sigaction`, `rt_sigprocmask`, `getsockname`).
+/// Whether the stub does more for x86_64 syscall `nr` than pass it on: it has
+/// memory to stage, or the stub handles it (`execve`, `execveat`,
+/// `rt_sigaction`, `rt_sigprocmask`, `getsockname`).
 ///
 /// # Arguments
 /// * `nr` - x86_64 syscall number.
 ///
 /// # Returns
-/// `true` for a trapped syscall.
+/// `false` for a syscall without memory, which is passed on.
 pub fn trapped_x86_64(nr: i64) -> bool {
     staging_x86_64(nr).is_some() || matches!(nr, 59 | 322 | 13 | 14 | 51)
 }
@@ -543,16 +549,16 @@ pub fn staging_i386(nr: i64) -> Option<&'static [(usize, Stage)]> {
 /// i386 `socketcall`, whose `bind` and `connect` the filter traps.
 pub const SOCKETCALL_I386: i64 = 102;
 
-/// Whether the filter traps i386 syscall `nr` into the stub rather than
-/// notifying the supervisor directly: it has memory to stage, or the stub
-/// handles it (`execve`, `execveat`, `rt_sigaction`, `rt_sigprocmask`, `getsockname`).
+/// Whether the stub does more for i386 syscall `nr` than pass it on: it has
+/// memory to stage, or the stub handles it (`execve`, `execveat`,
+/// `rt_sigaction`, `rt_sigprocmask`, `getsockname`).
 /// `socketcall` is trapped by its call number, apart from this list.
 ///
 /// # Arguments
 /// * `nr` - i386 syscall number.
 ///
 /// # Returns
-/// `true` for a trapped syscall.
+/// `false` for a syscall without memory, which is passed on.
 pub fn trapped_i386(nr: i64) -> bool {
     staging_i386(nr).is_some() || matches!(nr, 11 | 358 | 174 | 175 | 367)
 }
@@ -612,15 +618,15 @@ pub fn staging_aarch64(nr: i64) -> Option<&'static [(usize, Stage)]> {
     })
 }
 
-/// Whether the filter traps aarch64 syscall `nr` into the stub rather than
-/// notifying the supervisor directly: it has memory to stage, or the stub
-/// handles it (`execve`, `execveat`, `rt_sigaction`, `rt_sigprocmask`, `getsockname`).
+/// Whether the stub does more for aarch64 syscall `nr` than pass it on: it has
+/// memory to stage, or the stub handles it (`execve`, `execveat`,
+/// `rt_sigaction`, `rt_sigprocmask`, `getsockname`).
 ///
 /// # Arguments
 /// * `nr` - aarch64 syscall number.
 ///
 /// # Returns
-/// `true` for a trapped syscall.
+/// `false` for a syscall without memory, which is passed on.
 pub fn trapped_aarch64(nr: i64) -> bool {
     staging_aarch64(nr).is_some() || matches!(nr, 221 | 281 | 134 | 135 | 204)
 }
@@ -699,43 +705,17 @@ pub fn staging_arm(nr: i64) -> Option<&'static [(usize, Stage)]> {
     })
 }
 
-/// Whether the filter traps 32-bit ARM syscall `nr` into the stub rather
-/// than notifying the supervisor directly: it has memory to stage, or the
-/// stub handles it (`execve`, `execveat`, `rt_sigaction`, `rt_sigprocmask`).
+/// Whether the stub does more for 32-bit ARM syscall `nr` than pass it on:
+/// it has memory to stage, or the stub handles it (`execve`, `execveat`,
+/// `rt_sigaction`, `rt_sigprocmask`, `getsockname`).
 ///
 /// # Arguments
 /// * `nr` - ARM EABI syscall number.
 ///
 /// # Returns
-/// `true` for a trapped syscall.
+/// `false` for a syscall without memory, which is passed on.
 pub fn trapped_arm(nr: i64) -> bool {
     staging_arm(nr).is_some() || matches!(nr, 11 | 387 | 174 | 175 | 286)
-}
-
-/// Whether the filter traps syscall `nr` of the host's 64-bit ABI.
-///
-/// # Arguments
-/// * `nr` - Syscall number.
-///
-/// # Returns
-/// As [`trapped_x86_64`] or [`trapped_aarch64`].
-pub fn trapped64(nr: i64) -> bool {
-    if ARM {
-        trapped_aarch64(nr)
-    } else {
-        trapped_x86_64(nr)
-    }
-}
-
-/// Whether the filter traps syscall `nr` of the host's 32-bit compat ABI.
-///
-/// # Arguments
-/// * `nr` - Syscall number.
-///
-/// # Returns
-/// As [`trapped_i386`] or [`trapped_arm`].
-pub fn trapped32(nr: i64) -> bool {
-    if ARM { trapped_arm(nr) } else { trapped_i386(nr) }
 }
 
 /// `rt_sigaction` and `rt_sigprocmask` of the host's 64-bit ABI, which the
