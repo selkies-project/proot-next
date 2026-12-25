@@ -230,6 +230,17 @@ fn unserved() -> Vec<SockFilter> {
 
 /// Builds the tiers shared by every mode, behind the [`unserved`] calls' refusal.
 ///
+/// Each ABI has a program of its own ([`build_table`]), as the jumps of one that had both would
+/// not reach across it with every list a launch may ask for.
+///
+/// ```text
+/// 0   ld arch
+/// 1   jeq arch32 -> 2, else -> 3
+/// 2   ja to the 32-bit program
+/// 3   the 64-bit program, which refuses any other arch
+///     the 32-bit program
+/// ```
+///
 /// # Arguments
 /// * `t64` - The host's 64-bit ABI and its syscall lists.
 /// * `t32` - The host's 32-bit compat ABI and its lists (may be empty).
@@ -239,127 +250,91 @@ fn unserved() -> Vec<SockFilter> {
 /// # Returns
 /// The instruction list.
 fn build_tiers(t64: &Table, t32: &Table, trace_ret: Option<u32>) -> Vec<SockFilter> {
-    let no_trace = trace_ret.is_none();
-    // Per table: the (nr, sub) entries placed after the plain notify/trace lists.
-    let subs_for = |t: &Table| -> Vec<(i64, Sub)> {
-        let mut v: Vec<(i64, Sub)> = t
-            .notify
-            .iter()
-            .filter_map(|nr| t.abi.open_flags_arg(*nr).map(|arg| (*nr, Sub::OPath { arg })))
-            .collect();
-        if let Some(nr) = t.abi.socketcall_nr() {
-            v.push((nr, Sub::Socketcall));
-        }
-        v.extend(t.ns_flags.iter().map(|nr| (*nr, Sub::NsFlags)));
-        v.extend(t.dumpable.iter().map(|nr| (*nr, Sub::Dumpable)));
-        v.extend(t.forks.iter().map(|nr| (*nr, Sub::Fork)));
-        v
-    };
-    let (subs64, subs32) = (subs_for(t64), subs_for(t32));
-    // A notify entry that has a sub-block is routed through it, not straight to NOTIF.
-    let plain64: Vec<i64> = t64
+    let wide = build_table(t64, trace_ret);
+    let narrow = build_table(t32, trace_ret);
+    let mut program = unserved();
+    program.extend([
+        stmt(BPF_LD_W_ABS, 4),
+        jump(t32.abi.audit(), 0, 1),
+        stmt(BPF_JA, wide.len() as u32),
+    ]);
+    program.extend(wide);
+    program.extend(narrow);
+    program
+}
+
+/// Builds the tiers of one ABI.
+///
+/// ```text
+/// 0      ld arch
+/// 1      jeq the ABI's -> 2, else -> E; an ABI with nothing in its table goes to E as well
+/// 2      ld nr
+/// 3..    the table: plain notify, trace, refused, sub entries
+/// A      ret ALLOW
+/// S..    sub-blocks
+/// N      ret NOTIF
+/// T      ret TRACE
+/// E      ret ERRNO(ENOSYS)
+/// P      ret ERRNO(EPERM)
+/// A2     ret ALLOW (for sub-blocks, which cannot jump backwards)
+/// ```
+///
+/// # Arguments
+/// * `t` - The ABI and its syscall lists.
+/// * `trace_ret` - What the trace lists return; `None` sends them to the
+///   listener like the notify lists.
+///
+/// # Returns
+/// The instruction list.
+fn build_table(t: &Table, trace_ret: Option<u32>) -> Vec<SockFilter> {
+    // The (nr, sub) entries placed after the plain lists.  A notify entry that has a sub-block is
+    // routed through it, not straight to NOTIF.
+    let (opens, plain): (Vec<i64>, Vec<i64>) = t
         .notify
         .iter()
-        .copied()
-        .filter(|nr| t64.abi.open_flags_arg(*nr).is_none())
-        .collect();
-    let plain32: Vec<i64> = t32
-        .notify
+        .partition(|nr| t.abi.open_flags_arg(**nr).is_some());
+    let mut subs: Vec<(i64, Sub)> = opens
         .iter()
-        .copied()
-        .filter(|nr| t32.abi.open_flags_arg(*nr).is_none())
+        .filter_map(|&nr| t.abi.open_flags_arg(nr).map(|arg| (nr, Sub::OPath { arg })))
         .collect();
-    let n64 = plain64.len() + t64.trace.len() + t64.refused.len() + subs64.len();
-    let n32 = plain32.len() + t32.trace.len() + t32.refused.len() + subs32.len();
-    let sub_len: usize = subs64.iter().chain(subs32.iter()).map(|(_, s)| s.len()).sum();
-    let total = 4 + n64 + 2 + n32 + 1 + sub_len + 5;
-    assert!(total < 255, "filter too large for 8-bit jump offsets");
-    // Layout (indices):
-    //   0      ld arch
-    //   1      jeq arch64 -> 3 ; else -> 2
-    //   2      jeq arch32 -> T32 ; else -> E
-    //   3      ld nr
-    //   4..    64-bit table: plain notify, trace, refused, sub entries
-    //   A      ret ALLOW
-    //   T32    ld nr
-    //   T32+1.. 32-bit table
-    //   A2     ret ALLOW
-    //   S..    sub-blocks
-    //   N      ret NOTIF
-    //   T      ret TRACE
-    //   E      ret ERRNO(ENOSYS)
-    //   P      ret ERRNO(EPERM)
-    //   A3     ret ALLOW (for sub-blocks, which cannot jump backwards)
-    let a = 4 + n64;
-    let t32_idx = a + 1;
-    let a2 = t32_idx + 1 + n32;
-    let sub_base = a2 + 1;
-    let n_idx = sub_base + sub_len;
-    let t_idx = if no_trace { n_idx } else { n_idx + 1 };
+    subs.extend(t.abi.socketcall_nr().map(|nr| (nr, Sub::Socketcall)));
+    subs.extend(t.ns_flags.iter().map(|&nr| (nr, Sub::NsFlags)));
+    subs.extend(t.dumpable.iter().map(|&nr| (nr, Sub::Dumpable)));
+    subs.extend(t.forks.iter().map(|&nr| (nr, Sub::Fork)));
+    let entries = plain.len() + t.trace.len() + t.refused.len() + subs.len();
+    let sub_base = 3 + entries + 1;
+    let n_idx = sub_base + subs.iter().map(|(_, s)| s.len()).sum::<usize>();
+    let t_idx = if trace_ret.is_none() { n_idx } else { n_idx + 1 };
     let e_idx = n_idx + 2;
     let p_idx = e_idx + 1;
-    let a3_idx = e_idx + 2;
+    let a2_idx = e_idx + 2;
+    let total = a2_idx + 1;
+    assert!(total < 255, "{total} instructions are too many for 8-bit jumps");
     let off = |from: usize, to: usize| (to - from - 1) as u8;
-    // Start index of sub-block k (over the concatenation of subs64 and subs32).
-    let sub_index = |k: usize| -> usize {
-        sub_base
-            + subs64
-                .iter()
-                .chain(subs32.iter())
-                .take(k)
-                .map(|(_, s)| s.len())
-                .sum::<usize>()
-    };
-    let mut f = Vec::with_capacity(total);
-    f.push(stmt(BPF_LD_W_ABS, 4));
-    f.push(jump(t64.abi.audit(), 1, 0));
-    if n32 == 0 {
-        f.push(jump(t32.abi.audit(), off(2, e_idx), off(2, e_idx)));
-    } else {
-        f.push(jump(t32.abi.audit(), off(2, t32_idx), off(2, e_idx)));
+    let mut f = vec![
+        stmt(BPF_LD_W_ABS, 4),
+        jump(
+            t.abi.audit(),
+            if entries == 0 { off(1, e_idx) } else { 0 },
+            off(1, e_idx),
+        ),
+        stmt(BPF_LD_W_ABS, 0),
+    ];
+    for (list, to) in [(&plain[..], n_idx), (t.trace, t_idx), (t.refused, p_idx)] {
+        for nr in list {
+            f.push(jump(*nr as u32, off(f.len(), to), 0));
+        }
     }
-    f.push(stmt(BPF_LD_W_ABS, 0));
-    let emit_table = |f: &mut Vec<SockFilter>,
-                      start: usize,
-                      plain: &[i64],
-                      trace: &[i64],
-                      refused: &[i64],
-                      subs: &[(i64, Sub)],
-                      k0: usize| {
-        let mut i = start;
-        for nr in plain {
-            f.push(jump(*nr as u32, off(i, n_idx), 0));
-            i += 1;
-        }
-        for nr in trace {
-            f.push(jump(*nr as u32, off(i, t_idx), 0));
-            i += 1;
-        }
-        for nr in refused {
-            f.push(jump(*nr as u32, off(i, p_idx), 0));
-            i += 1;
-        }
-        for (k, (nr, _)) in subs.iter().enumerate() {
-            f.push(jump(*nr as u32, off(i, sub_index(k0 + k)), 0));
-            i += 1;
-        }
-    };
-    emit_table(&mut f, 4, &plain64, t64.trace, t64.refused, &subs64, 0);
+    let mut sub_index = sub_base;
+    for (nr, sub) in &subs {
+        f.push(jump(*nr as u32, off(f.len(), sub_index), 0));
+        sub_index += sub.len();
+    }
     f.push(stmt(BPF_RET_K, SECCOMP_RET_ALLOW));
-    f.push(stmt(BPF_LD_W_ABS, 0));
-    emit_table(
-        &mut f,
-        t32_idx + 1,
-        &plain32,
-        t32.trace,
-        t32.refused,
-        &subs32,
-        subs64.len(),
-    );
-    f.push(stmt(BPF_RET_K, SECCOMP_RET_ALLOW));
-    for (k, (_, sub)) in subs64.iter().chain(subs32.iter()).enumerate() {
-        let here = sub_index(k);
-        match *sub {
+    debug_assert_eq!(f.len(), sub_base);
+    for (_, sub) in subs {
+        let here = f.len();
+        match sub {
             Sub::OPath { arg } => {
                 f.push(stmt(BPF_LD_W_ABS, arg_offset(arg)));
                 f.push(SockFilter {
@@ -385,7 +360,7 @@ fn build_tiers(t64: &Table, t32: &Table, trace_ret: Option<u32>) -> Vec<SockFilt
                     code: BPF_JA,
                     jt: 0,
                     jf: 0,
-                    k: off(here + 3, a3_idx) as u32,
+                    k: off(here + 3, a2_idx) as u32,
                 });
             }
             Sub::NsFlags => {
@@ -400,7 +375,7 @@ fn build_tiers(t64: &Table, t32: &Table, trace_ret: Option<u32>) -> Vec<SockFilt
                     code: BPF_JA,
                     jt: 0,
                     jf: 0,
-                    k: off(here + 2, a3_idx) as u32,
+                    k: off(here + 2, a2_idx) as u32,
                 });
             }
             Sub::Dumpable => {
@@ -411,7 +386,7 @@ fn build_tiers(t64: &Table, t32: &Table, trace_ret: Option<u32>) -> Vec<SockFilt
                     code: BPF_JA,
                     jt: 0,
                     jf: 0,
-                    k: off(here + 3, a3_idx) as u32,
+                    k: off(here + 3, a2_idx) as u32,
                 });
             }
             Sub::Fork => {
@@ -441,10 +416,8 @@ fn build_tiers(t64: &Table, t32: &Table, trace_ret: Option<u32>) -> Vec<SockFilt
     f.push(stmt(BPF_RET_K, SECCOMP_RET_ERRNO | libc::EPERM as u32));
     // Trailing ALLOW for sub-blocks that fall through.
     f.push(stmt(BPF_RET_K, SECCOMP_RET_ALLOW));
-    debug_assert_eq!(f.len(), a3_idx + 1);
-    let mut program = unserved();
-    program.extend(f);
-    program
+    debug_assert_eq!(f.len(), a2_idx + 1);
+    f
 }
 
 /// Whether the kernel knows `SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV`, which [`install`] uses where
@@ -637,6 +610,29 @@ mod tests {
                 );
                 let audit = abi32.audit();
                 assert_eq!(run(&p, audit, n32[n32.len() - 1] as u32), SECCOMP_RET_USER_NOTIF);
+                // In the guest-stub mode, as `launch` has them: all in one list, `clone` apart.
+                let all = |abi: Abi, served: &[i64]| {
+                    let apart = numbers(abi, &[nr::CLONE, nr::VFORK]);
+                    let mut list: Vec<i64> = numbers(abi, served);
+                    list.retain(|nr| !apart.contains(nr));
+                    list.extend([13, 14]);
+                    list
+                };
+                let mut served = [lists.as_slice(), NO_PTRACE_SYSCALLS].concat();
+                served.sort_unstable();
+                served.dedup();
+                let (a64, a32) = (all(abi64, &served), all(abi32, &served));
+                let p = build_trapped(
+                    &Table {
+                        forks: &[56],
+                        ..table(abi64, &[58], &a64, &r64, &d64)
+                    },
+                    &Table {
+                        forks: &[120],
+                        ..table(abi32, &[190], &a32, &r32, &d32)
+                    },
+                );
+                assert_eq!(run(&p, audit, a32[0] as u32), SECCOMP_RET_TRAP | layout::TAG);
             }
         }
     }
