@@ -945,6 +945,54 @@ fn launches_that_share_a_rootfs_share_its_mount_points() {
     assert!(!d.join("vk/nvidia.json").exists());
 }
 
+/// A bare command name is looked for in PATH alone, and only a file that can be run ends the
+/// search: a program of that name in the working directory was run where PATH had none, and a
+/// directory of that name in PATH hid the program further on.
+#[test]
+fn a_bare_command_name_is_searched_as_execvp_searches() {
+    let tmp = tmpdir("path-search");
+    let d = tmp.path().canonicalize().unwrap();
+    std::fs::create_dir_all(d.join("one/tool")).unwrap();
+    std::fs::create_dir_all(d.join("two")).unwrap();
+    for at in ["two/tool", "here"] {
+        std::fs::write(d.join(at), "#!/bin/sh\necho $0\n").unwrap();
+        chmod_x(&d.join(at));
+    }
+    let run = |path: &str, args: &[&str]| {
+        let o = Command::new(proot())
+            .args(["-r", "/"])
+            .args(args)
+            .current_dir(&d)
+            .env("PATH", path.replace("@", d.to_str().unwrap()))
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+        (
+            o.status.code().unwrap(),
+            stdout(&o).replace(d.to_str().unwrap(), "@"),
+            err,
+        )
+    };
+    let ran = |name: &str| (0, name.to_string(), String::new());
+    assert_eq!(run("@/one:@/two:/bin", &["tool"]), ran("@/two/tool"));
+    assert_eq!(run("/bin:", &["here"]), ran("@/here"));
+    let refused = |code, name: &str, why: &str| {
+        (
+            code,
+            String::new(),
+            format!("proot: cannot execute {name}: {why}"),
+        )
+    };
+    assert_eq!(
+        run("/bin", &["here"]),
+        refused(127, "here", "No such file or directory")
+    );
+    assert_eq!(
+        run("@/one:/bin", &["tool"]),
+        refused(126, "tool", "Permission denied")
+    );
+}
+
 /// The directories of a launch that was killed go with the next one, and those of a launch
 /// that failed, or whose guest closed a directory to itself, with that launch.
 #[test]

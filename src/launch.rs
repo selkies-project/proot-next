@@ -140,7 +140,17 @@ fn supervise(config: Config) -> Result<i32, String> {
     }
     let inherited = inherited_fds();
     let mut config = config;
-    let resolved = resolve_command_in_path(&mut config);
+    let resolved = match resolve_command_in_path(&mut config) {
+        Ok(resolved) => resolved,
+        Err(e) => {
+            let name = config.command[0].as_bytes();
+            if config.bwrap_mode {
+                return Err(failed("execvp", name, e));
+            }
+            eprintln!("{}", failed("proot: cannot execute", name, e));
+            return Ok(if e == libc::ENOENT { 127 } else { 126 });
+        }
+    };
     let access = match access::probe(
         !no_ptrace_forced() && direct::ptrace_usable(),
         guest_stub_choice(),
@@ -839,23 +849,24 @@ fn report_status(fds: &[i32], line: &str) {
 
 /// Resolves a bare command name through `PATH`, as seen from inside the guest.
 ///
-/// bubblewrap and the shells exec with PATH search; the kernel does not.  The
-/// search uses the `PATH` of the environment the command will receive and
-/// checks each candidate on the host side of the translation.  An unresolved
-/// name is left alone so the kernel reports `ENOENT`.
+/// bubblewrap and the shells exec with PATH search; the kernel does not, and
+/// would take the name for one in the working directory.  The search uses the
+/// `PATH` of the environment the command will receive and checks each
+/// candidate on the host side of the translation, going on past what cannot
+/// be run as execvp(3) does.
 ///
 /// # Arguments
 /// * `config` - Configuration whose `command[0]` may be a bare name.
 ///
 /// # Returns
-/// Whether the name was found and replaced.
-fn resolve_command_in_path(config: &mut Config) -> bool {
-    let Some(first) = config.command.first() else {
-        return false;
-    };
-    let name = first.as_bytes().to_vec();
+/// Whether the command was a bare name, now replaced by the path found.
+///
+/// # Errors
+/// `EACCES` where only something that cannot be run was found, else `ENOENT`.
+fn resolve_command_in_path(config: &mut Config) -> crate::sys::Result<bool> {
+    let name = config.command[0].as_bytes().to_vec();
     if name.is_empty() || name.contains(&b'/') {
-        return false;
+        return Ok(false);
     }
     let path_var = match &config.env {
         Some(env) => env
@@ -866,28 +877,35 @@ fn resolve_command_in_path(config: &mut Config) -> bool {
     // Without the variable the C library searches the system's own directories.
     let path_var = path_var.unwrap_or_else(|| b"/bin:/usr/bin".to_vec());
     let fs = crate::fs::Fs::new(config);
-    for dir in path_var.split(|&c| c == b':').filter(|d| !d.is_empty()) {
-        let mut guest = dir.to_vec();
-        if !guest.ends_with(b"/") {
-            guest.push(b'/');
-        }
-        guest.extend_from_slice(&name);
-        let Ok(host) = translate_path(&fs, std::process::id(), libc::AT_FDCWD, &guest, true) else {
-            continue;
+    let mut refused = libc::ENOENT;
+    for dir in path_var.split(|&c| c == b':') {
+        // An empty element, or a relative one, starts at the working directory.
+        let mut guest = match dir.first() {
+            Some(b'/') => Vec::new(),
+            _ => config.cwd.clone(),
         };
-        let Ok(c) = CString::new(host) else { continue };
-        if unsafe { libc::access(c.as_ptr(), libc::X_OK) } == 0 {
-            if let Ok(g) = CString::new(guest) {
+        for part in [dir, &name] {
+            if !(guest.ends_with(b"/") || part.starts_with(b"/") || part.is_empty()) {
+                guest.push(b'/');
+            }
+            guest.extend_from_slice(part);
+        }
+        let found = translate_path(&fs, std::process::id(), libc::AT_FDCWD, &guest, true)
+            .and_then(|host| crate::exec::nested::executable(&host));
+        match found {
+            Ok(()) => {
                 // execvp semantics: argv[0] stays the name as typed.
                 if config.argv0.is_none() {
                     config.argv0 = Some(config.command[0].clone());
                 }
-                config.command[0] = g;
+                config.command[0] = CString::new(guest).map_err(|_| libc::ENOENT)?;
+                return Ok(true);
             }
-            return true;
+            Err(libc::EACCES) => refused = libc::EACCES,
+            Err(_) => {}
         }
     }
-    false
+    Err(refused)
 }
 
 /// Sends a descriptor over a unix socket with `SCM_RIGHTS`.  Allocation free.

@@ -717,7 +717,7 @@ fn resolve_command(nested: &View, pid: u32, config: &Config, tracee: &Tracee, cw
 
 /// `execve`'s own checks on a host path: it exists, is not a directory, and
 /// is executable.
-fn executable(host: &[u8]) -> Result<()> {
+pub fn executable(host: &[u8]) -> Result<()> {
     let c = std::ffi::CString::new(host.to_vec()).map_err(|_| libc::ENOENT)?;
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     if unsafe { libc::stat(c.as_ptr(), &mut st) } < 0 {
