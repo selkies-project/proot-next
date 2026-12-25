@@ -434,10 +434,6 @@ struct Plan {
     json: [i32; FDS_MAX],
     /// Number of `json` used.
     njson: usize,
-    /// `C`: descriptors to close.
-    close: [i32; FDS_MAX],
-    /// Number of `close` used.
-    nclose: usize,
     /// `B`: descriptors to wait for a byte on.
     wait: [i32; FDS_MAX],
     /// Number of `wait` used.
@@ -628,8 +624,6 @@ extern "C" fn main(argc: i32, argv: *const *const c_char, envp: *const *const c_
             ninfo: 0,
             json: [0; FDS_MAX],
             njson: 0,
-            close: [0; FDS_MAX],
-            nclose: 0,
             wait: [0; FDS_MAX],
             nwait: 0,
             umask: -1,
@@ -713,17 +707,19 @@ extern "C" fn main(argc: i32, argv: *const *const c_char, envp: *const *const c_
                         plan.nprograms += 1;
                     }
                 }
-                b'I' | b'J' | b'C' | b'B' => {
+                b'I' | b'J' | b'B' => {
                     let (list, used) = match tag {
                         b'I' => (&mut plan.info, &mut plan.ninfo),
                         b'J' => (&mut plan.json, &mut plan.njson),
-                        b'C' => (&mut plan.close, &mut plan.nclose),
                         _ => (&mut plan.wait, &mut plan.nwait),
                     };
                     if *used < FDS_MAX {
                         list[*used] = atoi(value).0 as i32;
                         *used += 1;
                     }
+                }
+                b'C' => {
+                    libc::close(atoi(value).0 as i32);
                 }
                 b'u' => plan.umask = atoi(value).0 as i32,
                 b'W' => say(&[&value[..value.len() - 1]]),
@@ -807,9 +803,6 @@ extern "C" fn main(argc: i32, argv: *const *const c_char, envp: *const *const c_
         env_out.add(plan.envc).write(core::ptr::null());
         if plan.die_with_parent {
             libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0);
-        }
-        for i in 0..plan.nclose {
-            libc::close(plan.close[i]);
         }
         if plan.njson > 0 {
             let child = libc::fork();
