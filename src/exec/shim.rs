@@ -81,6 +81,8 @@ pub fn install() -> std::result::Result<PathBuf, String> {
     if let Some(home) = std::env::var_os("HOME") {
         candidates.push(PathBuf::from(home).join(".cache"));
     }
+    // The other three come from the environment, which may be meant for the guest.
+    candidates.push(PathBuf::from("/tmp"));
     let mut last = String::from("no candidate directory");
     // By its real path: `running` compares it with what `/proc` names.
     for base in candidates

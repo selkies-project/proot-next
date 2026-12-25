@@ -1332,6 +1332,32 @@ fn calls_that_take_a_path_answer_as_the_kernel_answers_them() {
     }
 }
 
+/// The trampoline finds a place whatever the environment says, which is as often the guest's as
+/// the host's: with a `TMPDIR` only the guest has, and no home, nothing started without ptrace.
+#[test]
+fn a_launch_needs_no_directory_from_its_environment() {
+    for (mode, value) in [
+        ("PROOT_NO_PTRACE", "1"),
+        ("PROOT_GUEST_STUB", "force"),
+        ("NO_MODE", ""),
+    ] {
+        let o = Command::new(proot())
+            .env(mode, value)
+            .env("TMPDIR", "/not/on/the/host")
+            .env("HOME", "/not/on/the/host/either")
+            .env_remove("XDG_RUNTIME_DIR")
+            .args(["-r", "/", "-b", "/etc:/pn-x", "/bin/echo", "started"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            stdout(&o),
+            "started",
+            "{mode}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+    }
+}
+
 /// Without ptrace a call's path is rewritten in the program's memory while the kernel takes it.
 /// Another thread that spawned the same constant path got `ENOENT`, as did the next call on it,
 /// and the twentieth watch or so took the exec loader's name, after which no exec worked
