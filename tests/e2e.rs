@@ -18,6 +18,7 @@ use std::io::Write;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 fn proot() -> PathBuf {
@@ -381,6 +382,48 @@ fn int3_probe() {
     }
     unsafe { std::arch::asm!("int3") };
     println!("survived int3");
+    // A handler of the program's own gets every one.
+    static CAUGHT: AtomicUsize = AtomicUsize::new(0);
+    extern "C" fn caught(_: i32) {
+        CAUGHT.fetch_add(1, Ordering::Relaxed);
+    }
+    unsafe {
+        libc::signal(libc::SIGTRAP, caught as *const () as usize);
+        std::arch::asm!("int3", "int3");
+        libc::signal(libc::SIGTRAP, libc::SIG_DFL);
+    }
+    assert_eq!(CAUGHT.load(Ordering::Relaxed), 2);
+}
+
+/// The thread that execs takes the first one's id and reports no exit of its own: a supervisor
+/// that counted it stayed until every child it was started with had ended.
+#[test]
+fn an_exec_from_a_second_thread_leaves_no_thread_to_wait_for() {
+    let probe = std::env::current_exe().unwrap();
+    let start = Instant::now();
+    let o = Command::new("/bin/sh")
+        .args(["-c", "sleep 6 >&- 2>&- & exec \"$@\"", "sh"])
+        .arg(proot())
+        .args(["-r", "/"])
+        .arg(&probe)
+        .args(["--exact", "second_thread_execs", "--nocapture"])
+        .env("PROOT_E2E_EXEC", "1")
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(7), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(start.elapsed() < Duration::from_secs(4), "{:?}", start.elapsed());
+}
+
+/// Execs a shell from this test's own thread, which is not the process's first, when asked to by
+/// [`an_exec_from_a_second_thread_leaves_no_thread_to_wait_for`].
+#[test]
+fn second_thread_execs() {
+    if std::env::var_os("PROOT_E2E_EXEC").is_none() {
+        return;
+    }
+    assert_ne!(unsafe { libc::gettid() }, unsafe { libc::getpid() });
+    let e = std::os::unix::process::CommandExt::exec(Command::new("/bin/sh").args(["-c", "exit 7"]));
+    panic!("{e}");
 }
 
 #[test]

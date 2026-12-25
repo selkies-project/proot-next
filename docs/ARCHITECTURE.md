@@ -600,8 +600,9 @@ it.  Three things learned from Steam's webhelper:
   zeroed.  Valve's assert macro checks that field and executes `int3` when a
   debugger seems present; Chromium's crash reporter also keys off it.
 * An `int3` breakpoint (SIGTRAP with `si_code == SI_KERNEL`, `0xCC` at
-  `rip-1`) is resumed past, as an attached debugger would.  A genuine crash
-  sequence is `int3; ud2` and still dies on the `ud2`.
+  `rip-1`) is resumed past, as an attached debugger would, unless the program
+  has a handler for it.  A genuine crash sequence is `int3; ud2` and still dies
+  on the `ud2`.
 * `/proc/<pid>/fd/N`, `map_files/*` and `ns/*` links are not canonicalized:
   they name objects (memfds, pipes, deleted files, namespaces) that only the
   kernel can reach, so the walk stops at the link and the host resolves it.

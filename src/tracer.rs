@@ -112,10 +112,21 @@ pub fn run(ctx: &Arc<Ctx>, root: i32) -> i32 {
                 }
             }
             libc::PTRACE_EVENT_EXEC => {
-                // Threads other than the leader vanish on exec; the leader keeps
-                // the record set by the execve handler.  The new image has run
+                // Threads other than the leader vanish on exec, and one that made it
+                // takes the leader's id with no exit of its own to report; the leader
+                // keeps the record set by the execve handler.  The new image has run
                 // nothing yet: one that is not the object the view resolved for
                 // the exec, a parent swapped since, is killed here.
+                moved.remove(&pid);
+                if let Ok(former) = ptrace::geteventmsg(pid)
+                    && former as i32 != pid
+                {
+                    let former = former as i32;
+                    ctx.forget(former);
+                    tracees.remove(&former);
+                    moved.remove(&former);
+                    tracees.insert(pid);
+                }
                 let expected = ctx.procs.take_exec_expectation(pid);
                 if expected != crate::procs::ExecExpect::Any {
                     let loaded = std::fs::metadata(format!("/proc/{pid}/exe"))
@@ -189,9 +200,11 @@ pub fn run(ctx: &Arc<Ctx>, root: i32) -> i32 {
                     // An `int3` breakpoint is what a program executes when it believes a
                     // debugger is attached and wants it to take over.  Behave like that
                     // debugger: resume past it.  A real crash sequence (`int3; ud2`)
-                    // still dies on the `ud2`.
+                    // still dies on the `ud2`.  A program with a handler has a use of its
+                    // own for breakpoints, as language runtimes and debuggers do.
                     if sig == libc::SIGTRAP
                         && si_code == 0x80
+                        && !catches(pid, sig)
                         && let Ok(regs) = Regs::fetch(pid)
                     {
                         let mut byte = [0u8; 1];
@@ -259,15 +272,19 @@ fn resume(ctx: &Ctx, pid: i32) {
 /// # Arguments
 /// * `pid` - A tracee held at its first stop.
 fn creator(pid: i32) -> Option<i32> {
-    let status = crate::sys::proc_text(format!("/proc/{pid}/status")).ok()?;
-    let field = |name: &str| {
+    let (tgid, ppid) = crate::procs::read_status(pid)?;
+    Some(if tgid != pid { tgid } else { ppid })
+}
+
+/// Whether thread `pid` has a handler for signal `sig`.
+fn catches(pid: i32, sig: i32) -> bool {
+    crate::sys::proc_text(format!("/proc/{pid}/status")).is_ok_and(|status| {
         status
             .lines()
-            .find_map(|l| l.strip_prefix(name))
-            .and_then(|v| v.trim().parse::<i32>().ok())
-    };
-    let tgid = field("Tgid:")?;
-    if tgid != pid { Some(tgid) } else { field("PPid:") }
+            .find_map(|l| l.strip_prefix("SigCgt:"))
+            .and_then(|v| u64::from_str_radix(v.trim(), 16).ok())
+            .is_some_and(|caught| caught & (1 << (sig - 1)) != 0)
+    })
 }
 
 /// One line describing a tracee's address space, for fatal-signal reports:
