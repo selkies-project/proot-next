@@ -595,6 +595,10 @@ fn retry<T>(mut f: impl FnMut() -> Result<T>) -> Result<T> {
 /// be for an unprivileged process.
 fn do_chroot(r: &Req) -> Result<Outcome> {
     let resolved = r.translate(libc::AT_FDCWD, &r.path(0)?, true)?;
+    let (_, mode) = resolved.object(true)?;
+    if mode & libc::S_IFMT != libc::S_IFDIR {
+        return Err(libc::ENOTDIR);
+    }
     if resolved.guest == b"/" {
         return Ok(Outcome::Value(Ok(0)));
     }
@@ -645,9 +649,14 @@ fn do_sockaddr(r: &Req, sockfd: i32, addr: u64, len: usize, connect: bool) -> Re
     if host.len() >= 108 {
         return Err(libc::ENAMETOOLONG);
     }
-    let Some((kind, flags)) = socket_description(r.pid, sockfd) else {
+    let Some((kind, flags, named)) = socket_description(r.pid, sockfd) else {
         return Ok(Outcome::Continue);
     };
+    // The replacement has no name yet, where the tracee's own is not to get a second one.
+    if !connect && named {
+        let taken = resolved.mode_nofollow().is_ok();
+        return Err(if taken { libc::EADDRINUSE } else { libc::EINVAL });
+    }
     let nonblock = flags & libc::O_NONBLOCK != 0;
     let cloexec = flags & libc::O_CLOEXEC != 0;
     let new = check(unsafe {
@@ -833,23 +842,23 @@ fn socket_mode(tid: u32, fd: i32) -> u32 {
 /// Type and descriptor flags of a tracee's unix socket.
 ///
 /// The inode from `/proc/<pid>/fd/N` is looked up in `/proc/net/unix` for
-/// the socket type; `/proc/<pid>/fdinfo/N` gives the flags.
+/// the socket type and its name; `/proc/<pid>/fdinfo/N` gives the flags.
 ///
 /// # Arguments
 /// * `tid` - Tracee thread id.
 /// * `fd` - Descriptor number in the tracee.
 ///
 /// # Returns
-/// `(SOCK_* type, O_* flags)`, or `None` when it is not a unix socket.
-fn socket_description(tid: u32, fd: i32) -> Option<(i32, i32)> {
+/// `(SOCK_* type, O_* flags, whether it is bound)`, or `None` when it is not a unix socket.
+fn socket_description(tid: u32, fd: i32) -> Option<(i32, i32, bool)> {
     let link = read_link(format!("/proc/{tid}/fd/{fd}").as_bytes()).ok()?;
     let inode = link.strip_prefix(b"socket:[")?.strip_suffix(b"]")?;
     let inode = std::str::from_utf8(inode).ok()?;
     let table = crate::sys::proc_text("/proc/net/unix").ok()?;
-    let kind = table.lines().skip(1).find_map(|l| {
+    let (kind, named) = table.lines().skip(1).find_map(|l| {
         let f: Vec<&str> = l.split_whitespace().collect();
         if f.len() >= 7 && f[6] == inode {
-            i32::from_str_radix(f[4], 16).ok()
+            Some((i32::from_str_radix(f[4], 16).ok()?, f.len() > 7))
         } else {
             None
         }
@@ -859,7 +868,7 @@ fn socket_description(tid: u32, fd: i32) -> Option<(i32, i32)> {
         .lines()
         .find_map(|l| l.strip_prefix("flags:"))
         .and_then(|v| i32::from_str_radix(v.trim(), 8).ok())?;
-    Some((kind, flags))
+    Some((kind, flags, named))
 }
 
 /// `inotify_add_watch`: the watch goes on the tracee's own descriptor, so the
@@ -1573,7 +1582,9 @@ mod tests {
     fn describes_own_unix_socket() {
         let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_DGRAM | libc::SOCK_NONBLOCK, 0) };
         assert!(fd >= 0);
-        let (kind, flags) = socket_description(std::process::id(), fd).expect("own socket is described");
+        let (kind, flags, named) =
+            socket_description(std::process::id(), fd).expect("own socket is described");
+        assert!(!named);
         assert_eq!(kind, libc::SOCK_DGRAM);
         assert!(flags & libc::O_NONBLOCK != 0);
         assert!(flags & libc::O_CLOEXEC == 0);

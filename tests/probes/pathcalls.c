@@ -272,6 +272,20 @@ static void refused_flags(void) {
     SAY(syscall(SYS_fchownat, AT_FDCWD, "f", -1, -1, 0x40000000));
     SAY(syscall(SYS_linkat, AT_FDCWD, "f", AT_FDCWD, "g", 0x40000000));
     SAY(syscall(SYS_utimensat, AT_FDCWD, "f", NULL, 0x40000000));
+    long mode_set = syscall(452 /* fchmodat2 */, AT_FDCWD, "f", 0600, 0x40000000);
+    printf("fchmodat2: %d\n", mode_set == 0 || (errno != EINVAL && errno != ENOSYS));
+    SAY(chroot("none"));
+    SAY(chroot("f"));
+}
+
+static void a_second_name_for_a_socket(void) {
+    struct sockaddr_un one = {.sun_family = AF_UNIX, .sun_path = "one"};
+    struct sockaddr_un two = {.sun_family = AF_UNIX, .sun_path = "two"};
+    int s = socket(AF_UNIX, SOCK_STREAM, 0);
+    SAY(bind(s, (struct sockaddr *)&one, sizeof one));
+    SAY(bind(s, (struct sockaddr *)&two, sizeof two));
+    SAY(bind(s, (struct sockaddr *)&one, sizeof one));
+    SAY(access("two", F_OK));
 }
 
 static void terminals(void) {
@@ -331,6 +345,7 @@ int main(int argc, char **argv) {
     proc_self();
     directories_that_change(argv[1]);
     refused_flags();
+    a_second_name_for_a_socket();
     terminals();
     children(argv[1]);
     return 0;

@@ -1753,6 +1753,9 @@ fn do_symlink(r: &Req, target: &[u8], newdirfd: i32, linkpath: &[u8]) -> Result<
 /// A symlink itself has no mode to change: `EOPNOTSUPP`, as `fchmodat2`
 /// says of `AT_SYMLINK_NOFOLLOW` on one.
 fn do_chmod(r: &Req, dirfd: i32, path: &[u8], mode: i64, flags: i64) -> Result<Outcome> {
+    if flags & !((libc::AT_SYMLINK_NOFOLLOW | libc::AT_EMPTY_PATH) as i64) != 0 {
+        return Err(libc::EINVAL);
+    }
     let rc = retrying(|| {
         let resolved = if flags & libc::AT_EMPTY_PATH as i64 != 0 {
             r.translate_or_dirfd(dirfd, path, follow(flags))?
