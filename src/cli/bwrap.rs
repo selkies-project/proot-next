@@ -772,7 +772,11 @@ impl<'a> Parser<'a> {
                 }
                 Op::RemountRo(dest) => layout.remount_read_only(dest),
                 Op::Proc(dest) => layout.mount(self.host.host_path(b"/proc"), dest, true, false),
-                Op::Dev(dest) => layout.mount(self.host.host_path(b"/dev"), dest, true, false),
+                Op::Dev(dest) => {
+                    // The terminal on stdout, by its name.
+                    let terminal = self.host.fd_path(1).ok().filter(|t| t.starts_with(b"/dev/pts/"));
+                    layout.devices(dest, terminal)
+                }
                 Op::Tmpfs { dest, mode } => layout.tmpfs(dest, *mode),
                 Op::Dir { dest, mode } => layout.dir(dest, *mode),
                 Op::File { dest, perms, .. } => layout.file(dest, &data, *perms),

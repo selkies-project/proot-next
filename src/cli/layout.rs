@@ -255,6 +255,47 @@ impl<'a> Layout<'a> {
         self.mount(path.as_os_str().as_bytes().to_vec(), dest, false, read_only)
     }
 
+    /// Mounts at `dest` what bubblewrap's `--dev` gives: a directory of its own with the
+    /// harmless devices, the links to a process's own descriptors, and an empty `shm`, none of
+    /// the machine's others.  The terminals are the host's, as there is no instance of `devpts`
+    /// to be had without a namespace.
+    ///
+    /// # Arguments
+    /// * `dest` - Where to mount it.
+    /// * `terminal` - Host path of the terminal the launch writes to, for `console`.
+    pub fn devices(&mut self, dest: &[u8], terminal: Option<Vec<u8>>) -> std::result::Result<(), String> {
+        self.tmpfs(dest, 0o755)?;
+        for name in ["null", "zero", "full", "random", "urandom", "tty", "ptmx"] {
+            let node = [b"/dev/", name.as_bytes()].concat();
+            // A container may lack one, which bubblewrap would refuse.
+            if self.host.exists(&node) {
+                self.mount(
+                    self.host.host_path(&node),
+                    &join(dest, name.as_bytes()),
+                    false,
+                    false,
+                )?;
+            }
+        }
+        for (name, target) in [
+            ("stdin", "/proc/self/fd/0"),
+            ("stdout", "/proc/self/fd/1"),
+            ("stderr", "/proc/self/fd/2"),
+            ("fd", "/proc/self/fd"),
+            ("core", "/proc/kcore"),
+        ] {
+            self.symlink(target.as_bytes(), &join(dest, name.as_bytes()))?;
+        }
+        self.dir(&join(dest, b"shm"), 0o755)?;
+        if self.host.exists(b"/dev/pts") {
+            self.mount(self.host.host_path(b"/dev/pts"), &join(dest, b"pts"), true, false)?;
+        }
+        if let Some(terminal) = terminal {
+            self.mount(terminal, &join(dest, b"console"), false, false)?;
+        }
+        Ok(())
+    }
+
     fn next_entry(&mut self) -> PathBuf {
         self.made += 1;
         self.dir.join(self.made.to_string())

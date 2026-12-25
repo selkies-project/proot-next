@@ -33,20 +33,28 @@ bindings:
 | bwrap | proot-next |
 |---|---|
 | `--bind`, `--dev-bind`, `--ro-bind`, the `-try` variants, `--bind-fd`, `--ro-bind-fd` | Bindings. Read-only ones refuse writes with `EROFS`, including `mkdir`, `unlink`, `rename` and `chmod`, by path or through a `/proc/self/fd` link, unless the file has a writable path too; a hard link out of one fails with `EXDEV`. A change of mode, owner, times, or attributes made on an open descriptor itself (`fchmod`, `futimens`) is not refused. |
-| `--remount-ro` | Marks the matching binding read-only. |
-| `--proc`, `--dev` | Bindings of the host's `/proc` and `/dev`, or, inside a guest, of the guest's. |
-| `--dir`, `--tmpfs`, `--mqueue`, `--symlink`, `--file`, `--bind-data`, `--ro-bind-data`, `--perms`, `--chmod` | Created in the private root. `--size` is ignored. |
-| `--chdir`, `--setenv`, `--unsetenv`, `--clearenv`, `--argv0`, `--args` | As in bwrap. |
+| `--remount-ro` | Marks the binding there read-only, and none beneath it. |
+| `--tmpfs`, `--mqueue`, `--bind-data`, `--ro-bind-data` | Bindings of a private directory or file. `--size` is checked and limits nothing. |
+| `--proc` | A binding of the host's `/proc`, or, inside a guest, of the guest's: the host's processes are visible. |
+| `--dev` | A private directory with `null`, `zero`, `full`, `random`, `urandom`, `tty`, `ptmx`, the links to the standard descriptors and an empty `shm`. `pts` is the host's. |
+| `--dir`, `--symlink`, `--file`, `--perms`, `--chmod` | Carried out in order on what the options before them show, so inside a `--bind` they change the bound directory, as in bubblewrap. |
+| `--chdir`, `--setenv`, `--unsetenv`, `--clearenv`, `--argv0`, `--args`, `--umask` | As in bwrap. |
 | `--seccomp`, `--add-seccomp-fd` | The program is installed in the child after proot-next's own filter. `ERRNO` outranks notification, so a caller's denials still apply. |
-| `--info-fd`, `--json-status-fd` | `{"child-pid": N}` after the fork; the status fd also gets `{"exit-code": N}`. |
+| `--info-fd`, `--json-status-fd` | `{ "child-pid": N }` after the fork, without the namespace ids; the status fd also gets `{ "exit-code": N }`. |
+| `--sync-fd`, `--block-fd`, `--userns-block-fd`, `--lock-file` | As in bwrap. |
+| `--uid`, `--gid` | The ids the program sees, as `-i` of the PRoot command line fakes them. Dropped in a nested launch when the outer launch has no `-0` or `-i`. |
 | `--die-with-parent` | The launch ends when its caller dies, and with `--unshare-pid` what the command left running ends with the command. Otherwise bwrap mode returns once the last process of the sandbox has gone, where bubblewrap returns with the command. |
 | `--new-session` | `setsid()` in the child. |
 | `--hostname` | Reported by `uname(2)`. Dropped in a nested launch when the outer launch has no `-k` or `--hostname`. |
-| `--unshare-*`, `--share-net`, `--uid`, `--gid`, `--cap-*`, `--userns*`, `--pidns`, `--lock-file`, `--sync-fd`, `--block-fd`, `--as-pid-1` | Accepted and ignored. |
-| `--overlay-*` | Refused. |
+| `--unshare-*`, `--share-net`, `--disable-userns`, `--cap-*`, `--userns`, `--userns2`, `--pidns`, `--as-pid-1`, `--exec-label`, `--file-label` | Checked and without effect: the network, the processes, IPC and capabilities are those of the caller. |
+| `--overlay*`, `--tmp-overlay`, `--ro-overlay` | Refused. |
 
-The private root is removed when the command exits. `PROOT_BWRAP_KEEP=1`
-keeps it for inspection.
+Command lines are read, and refused, as bubblewrap 0.13 reads them, with its
+messages and its exit status of 1. `scripts/bwrap-diff.sh` compares the two on
+a host where bubblewrap itself works.
+
+The private root is removed when the command exits, or by the next launch if
+proot-next was killed. `PROOT_BWRAP_KEEP=1` keeps it for inspection.
 
 ## Inside a guest
 
@@ -58,7 +66,8 @@ bindings composed through the caller's own view. GTK's glycin image loaders
 (every GTK 4 application, FileZilla's icons through its file chooser) run
 inside their sandbox root this way instead of falling back to running
 unsandboxed. The match on the name `bwrap` can be turned off with
-`PROOT_NEST=0`.
+`PROOT_NEST=0`. There `--umask`, `--sync-fd`, `--block-fd` and `--lock-file`
+have no effect, and the program keeps the descriptors its command line named.
 
 ## Steam
 

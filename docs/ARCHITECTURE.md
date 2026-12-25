@@ -751,9 +751,11 @@ lookups.
   answered from our own record and `cmdline` is served, but a tool outside
   the guest sees the alias.  A glibc older than 2.33 in a rootfs loses
   `--argv0`, and with it the resolved `$ORIGIN`.
-* bwrap: `--dev` binds the host `/dev`; `--uid/--gid`, `--unshare-*` and the
-  capability options are no-ops; `--hostname` only affects `uname`, and not
-  at all in a nested launch under an outer launch without `-k` or
+* bwrap: `--unshare-*` and the capability options are no-ops, so the network,
+  the processes and the terminals (`/dev/pts`) are the host's; `--uid/--gid`
+  only fake the ids, and not in a nested launch under an outer one without
+  `-0`; `--size` limits nothing; overlays are refused; `--hostname` only
+  affects `uname`, and not at all in a nested launch under an outer launch without `-k` or
   `--hostname`.
 * Nested `-0` and `-k` need the outer launch to have them.  A debugger inside
   a ptrace-mode guest still gets `EPERM`: ptrace is not emulated.

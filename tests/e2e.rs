@@ -964,6 +964,35 @@ ls run run/bwrap
     assert_eq!(out, "1\n2\n1\n1\n2\n1\nrun:\nbwrap\n\nrun/bwrap:", "{err}");
 }
 
+/// `--dev` gives the sandbox the harmless devices and a `/dev/shm` of its own, not the
+/// machine's: a program put in one to keep it from the others had every one of them.  Its
+/// terminals work.
+#[test]
+fn bwrap_dev_is_a_directory_of_its_own() {
+    let tmp = tmpdir("bwrap-dev");
+    let d = tmp.path().canonicalize().unwrap();
+    let script = r#"
+echo host > /dev/shm/$$.pn; trap "rm /dev/shm/$$.pn" EXIT
+$B $S --dev /dev sh -c 'ls /dev; echo x > /dev/null; head -c 2 /dev/zero | wc -c; ls /dev/shm; echo own > /dev/shm/own; cat /dev/shm/own; echo out > /dev/stdout'
+$B $S --dev /dev python3 -c 'import os, pty
+a, b = pty.openpty(); os.write(b, b"pty"); print(os.read(a, 9).decode(), os.ttyname(b) == os.ptsname(a))'
+$B --ro-bind / / --dev /dev --dev-bind /dev/full /dev/mine sh -c 'LC_ALL=C head -c 1 /dev/zero > /dev/mine' 2>&1 | grep -o 'No space.*'
+"#;
+    let want = "core\nfd\nfull\nnull\nptmx\npts\nrandom\nshm\nstderr\nstdin\nstdout\ntty\nurandom\nzero\n\
+                2\nown\nout\npty True\nNo space left on device";
+    for (out, err) in bwrap_script(&d, script) {
+        assert_eq!(out, want, "{err}");
+    }
+    let o = on_a_terminal(&format!(
+        "S = {:?}.split()\n\
+         pid = start({:?}, *S, '--dev', '/dev', 'sh', '-c', 'test -c \"$(tty)\" && echo named; echo typed > /dev/tty; test -c /dev/console && echo console')\n\
+         print('named' in until('typed')); until('console'); print(ended(pid))",
+        "--ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib64 /lib64 --proc /proc",
+        d.join("bwrap")
+    ));
+    assert_eq!(stdout(&o), "True\n0", "{}", String::from_utf8_lossy(&o.stderr));
+}
+
 /// PRoot's options as PRoot reads them: a `!` after a guest path is no part of its name, a
 /// relative one starts at the working directory, a binding of what does not exist is warned
 /// about and does not hide the rootfs's own file, and `-i` gives the ids it names.
@@ -2455,7 +2484,7 @@ fn a_nested_launch_takes_its_defaults_from_the_requesters_view() {
         std::fs::create_dir_all(root.join(dir)).unwrap();
     }
     std::fs::write(root.join("etc/pn-where"), "guest\n").unwrap();
-    for (dir, file) in [("fakeproc", "version"), ("fakedev", "pn-dev")] {
+    for (dir, file) in [("fakeproc", "version"), ("fakedev", "null")] {
         std::fs::create_dir_all(d.join(dir)).unwrap();
         std::fs::write(d.join(dir).join(file), format!("{dir}\n")).unwrap();
     }
@@ -2475,7 +2504,7 @@ fn a_nested_launch_takes_its_defaults_from_the_requesters_view() {
         .collect::<String>();
     let script = format!(
         "{p} {nested_binds} /bin/cat /etc/pn-where; {p} {nested_binds} /bin/cat {outside} 2>&1; \
-         /work/bwrap {bwrap_binds} --proc /proc --dev /dev /bin/cat /proc/version /dev/pn-dev",
+         /work/bwrap {bwrap_binds} --proc /proc --dev /dev /bin/cat /proc/version /dev/null",
         p = p.display(),
         outside = d.join("outside").display(),
     );
