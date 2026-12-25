@@ -703,6 +703,8 @@ lookups.
   `/proc/<pid>/mem`, which takes no notice of a page's protection: a call that
   names a read-only page for its output succeeds and changes it.
 * No link2symlink, no qemu, no sysvipc/ashmem extensions.
+* The loader maps a program as an ordinary file, so one that runs can be written to in place,
+  which natively is `ETXTBSY`.  An exec of a file open for writing is refused on Linux 6.8 and later.
 * A program the guest may run but not read is refused with `EACCES`: its interpreter cannot be
   read, and the kernel closes the memory of its process to the supervisor.
 * A lookup does not ask for search permission on a directory it leaves by

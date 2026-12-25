@@ -807,6 +807,29 @@ fn an_exec_the_kernel_refuses_fails_with_its_errno() {
     }
 }
 
+/// Whether the running kernel is `major.minor` or later.
+fn kernel_since(major: u32, minor: u32) -> bool {
+    let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap();
+    let mut n = release
+        .split(|c: char| !c.is_ascii_digit())
+        .map(|n| n.parse().unwrap_or(0));
+    (n.next().unwrap_or(0), n.next().unwrap_or(0)) >= (major, minor)
+}
+
+/// A program, a script or an interpreter that something has open for writing is not run, which
+/// it was, the loader opening it as an ordinary file.
+#[test]
+fn an_exec_of_a_file_open_for_writing_is_refused() {
+    if !kernel_since(6, 8) {
+        eprintln!("skipping: needs Linux 6.8");
+        return;
+    }
+    exec_cases(
+        &["busy-program", "busy-interpreter", "busy-script"],
+        "busy-program: ",
+    );
+}
+
 /// A program that asks for an executable stack gets it from the loader too, as one with GCC's
 /// nested functions needs: it died of SIGSEGV calling one (`tests/probes/execstack.c`).
 #[test]

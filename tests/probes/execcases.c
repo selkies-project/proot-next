@@ -192,6 +192,25 @@ static int one(const char *name) {
     CASE("plain-text") run(text("t", "echo ran\n", 0755), two);
     CASE("plain-text-644") run(text("t", "echo ran\n", 0644), two);
     CASE("empty") run(text("t", "", 0755), two);
+    CASE("busy-program") {
+        char *p = copy("p", NULL, NULL, 0755);
+        if (open(p, O_WRONLY) < 0)
+            failed("open");
+        run(p, two);
+    }
+    CASE("busy-interpreter") {
+        char script[5000], *p = copy("p", NULL, NULL, 0755);
+        snprintf(script, sizeof script, "#!%s\n", p);
+        if (open(p, O_WRONLY) < 0)
+            failed("open");
+        run(text("s", script, 0755), two);
+    }
+    CASE("busy-script") {
+        char *p = text("s", "#!%s\n", 0755);
+        if (open(p, O_WRONLY) < 0)
+            failed("open");
+        run(p, two);
+    }
     CASE("noexec-mount") {
         char at[100];
         snprintf(at, sizeof at, "/dev/shm/execcases-%d", getpid());
