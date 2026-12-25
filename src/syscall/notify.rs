@@ -1765,6 +1765,8 @@ fn do_truncate(r: &Req) -> Result<Outcome> {
     let len = match r.variant {
         Variant::Truncate64 => (r.arg(1) | (r.arg(2) << 32)) as i64,
         Variant::Truncate64Arm => (r.arg(2) | (r.arg(3) << 32)) as i64,
+        // A 32-bit `long`, sign and all.
+        _ if r.abi.ptr_size() == 4 => r.arg(1) as i32 as i64,
         _ => r.arg_i64(1),
     };
     let rc = retrying(|| {
