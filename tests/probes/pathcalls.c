@@ -265,6 +265,28 @@ static void directories_that_change(const char *top) {
     SAY(openat(999, "x", O_RDONLY));
 }
 
+// /proc marks the link of a removed directory with these words, which a name may hold too.
+static void a_name_that_ends_as_a_removed_ones_link(const char *top) {
+    char buf[4096], link[64];
+    mkdir("kept (deleted)", 0755);
+    put("kept (deleted)/x", 'k');
+    int dir = open("kept (deleted)", O_RDONLY | O_DIRECTORY);
+    if (chdir("kept (deleted)"))
+        exit(3);
+    printf("getcwd ends right: %d\n",
+           getcwd(buf, sizeof buf) && strstr(buf, "/kept (deleted)") != NULL);
+    HOLDS(open("x", O_RDONLY));
+    HOLDS(openat(dir, "x", O_RDONLY));
+    HOLDS(open("/proc/self/cwd/x", O_RDONLY));
+    snprintf(link, sizeof link, "/proc/self/fd/%d/x", dir);
+    HOLDS(open(link, O_RDONLY));
+    unlink("x");
+    rmdir("../kept (deleted)");
+    SAY(syscall(SYS_getcwd, buf, sizeof buf));
+    if (chdir(top))
+        exit(3);
+}
+
 static void refused_flags(void) {
     put("f", 'f');
     SAY(syscall(SYS_faccessat2, AT_FDCWD, "f", F_OK, 0x40000000));
@@ -344,6 +366,7 @@ int main(int argc, char **argv) {
     openat2_limits();
     proc_self();
     directories_that_change(argv[1]);
+    a_name_that_ends_as_a_removed_ones_link(argv[1]);
     refused_flags();
     a_second_name_for_a_socket();
     terminals();

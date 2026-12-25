@@ -25,7 +25,7 @@ use crate::fs::Fs;
 use crate::fs::canon::{
     At, CREATES, Entry, RETRY, Resolved, fd_path, lexical_clean, own_proc_link, readlinkat,
 };
-use crate::fs::translate::{detranslate_path, guest_cwd, read_link, strip_deleted, translate_within};
+use crate::fs::translate::{detranslate_path, guest_cwd, link_target, read_link, translate_within};
 use crate::note;
 use crate::seccomp::notify::{reply, reply_continue, reply_fd, still_valid};
 use crate::state::{Ctx, View};
@@ -191,7 +191,7 @@ impl<'a> Req<'a> {
         if dirfd == libc::AT_FDCWD {
             return self.translate(dirfd, b".", true);
         }
-        let host = strip_deleted(self.fd_link(dirfd)?);
+        let host = self.fd_link(dirfd)?;
         Ok(Resolved {
             guest: detranslate_path(self.fs(), &host),
             host,
@@ -199,9 +199,10 @@ impl<'a> Req<'a> {
         })
     }
 
-    /// What the `/proc` link of the tracee's descriptor `fd` reads.
+    /// What the `/proc` link of the tracee's descriptor `fd` names.
     fn fd_link(&self, fd: i32) -> Result<Vec<u8>> {
-        read_link(format!("/proc/{}/fd/{fd}", self.pid).as_bytes())
+        link_target(format!("/proc/{}/fd/{fd}", self.pid).as_bytes())
+            .map(|(host, _)| host)
             .map_err(|e| if e == libc::ENOENT { libc::EBADF } else { e })
     }
 

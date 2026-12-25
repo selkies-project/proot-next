@@ -497,7 +497,7 @@ fn walk(
                 let host = fs.substitute_guest_to_host(&candidate);
                 match read_link(&host) {
                     Ok(target) if target.first() == Some(&b'/') => {
-                        let target = super::translate::strip_deleted(target);
+                        let (target, _) = super::translate::unmarked(&host, target);
                         result = fs.substitute_host_to_guest(&target).unwrap_or(target);
                         if candidate.ends_with(b"/root") {
                             result = b"/".to_vec();

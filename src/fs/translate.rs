@@ -40,26 +40,66 @@ pub fn guest_cwd(fs: &Fs, pid: u32) -> Result<Vec<u8>> {
             Ok(cwd.guest)
         };
     }
-    let (host, removed) = split_deleted(read_link(format!("/proc/{pid}/cwd").as_bytes())?);
+    let (host, removed) = link_target(format!("/proc/{pid}/cwd").as_bytes())?;
     if removed {
         return Err(libc::ENOENT);
     }
     Ok(detranslate_path(fs, &host))
 }
 
-/// Drops the ` (deleted)` marker `/proc` appends to links of unlinked targets.
-pub fn strip_deleted(host: Vec<u8>) -> Vec<u8> {
-    split_deleted(host).0
-}
+/// The marker `/proc` appends to the links of removed objects.
+const DELETED: &[u8] = b" (deleted)";
 
 /// A `/proc` link's path without the ` (deleted)` marker, and whether it had one.
-pub fn split_deleted(mut host: Vec<u8>) -> (Vec<u8>, bool) {
-    const MARK: &[u8] = b" (deleted)";
-    let deleted = host.len() > MARK.len() + 1 && host.ends_with(MARK);
-    if deleted {
-        host.truncate(host.len() - MARK.len());
+///
+/// A name may end in the same words: where something has it, it is taken for a name.
+/// [`link_target`] tells the two apart by the object.
+pub fn split_deleted(host: Vec<u8>) -> (Vec<u8>, bool) {
+    if !marked(&host) || identity(&host, libc::AT_SYMLINK_NOFOLLOW).is_some() {
+        return (host, false);
     }
-    (host, deleted)
+    unmark(host)
+}
+
+/// The path a `/proc` link to an open file or a working directory names, without the marker of
+/// one that was removed, and whether it was.
+///
+/// # Arguments
+/// * `link` - Host path of the link.
+///
+/// # Errors
+/// Errno from `readlink`.
+pub fn link_target(link: &[u8]) -> Result<(Vec<u8>, bool)> {
+    Ok(unmarked(link, read_link(link)?))
+}
+
+/// [`link_target`] for a link that was read already, as `text`.
+pub fn unmarked(link: &[u8], text: Vec<u8>) -> (Vec<u8>, bool) {
+    if !marked(&text) {
+        return (text, false);
+    }
+    let object = identity(link, 0);
+    if object.is_some() && object == identity(&text, libc::AT_SYMLINK_NOFOLLOW) {
+        return (text, false);
+    }
+    unmark(text)
+}
+
+fn marked(text: &[u8]) -> bool {
+    text.len() > DELETED.len() + 1 && text.ends_with(DELETED)
+}
+
+fn unmark(mut text: Vec<u8>) -> (Vec<u8>, bool) {
+    text.truncate(text.len() - DELETED.len());
+    (text, true)
+}
+
+/// The device and inode at a host path, `None` where nothing is found.
+fn identity(host: &[u8], flags: i32) -> Option<(u64, u64)> {
+    let c = CString::new(host.to_vec()).ok()?;
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let found = unsafe { libc::fstatat(libc::AT_FDCWD, c.as_ptr(), &mut st, flags) } == 0;
+    found.then_some((st.st_dev as u64, st.st_ino as u64))
 }
 
 /// Reads the guest path of a tracee's open directory descriptor.
@@ -72,24 +112,24 @@ pub fn split_deleted(mut host: Vec<u8>) -> (Vec<u8>, bool) {
 /// # Errors
 /// `EBADF` for a descriptor that is not open, `ENOTDIR` for one that has no path.
 pub fn guest_fd_path(fs: &Fs, pid: u32, fd: i32) -> Result<Vec<u8>> {
-    Ok(detranslate_path(fs, &strip_deleted(fd_link(pid, fd)?)))
+    Ok(detranslate_path(fs, &fd_link(pid, fd)?.0))
 }
 
-/// What the `/proc` link of a tracee's descriptor reads, a path.
+/// What the `/proc` link of a tracee's descriptor names, a path, and whether it was removed.
 ///
 /// # Errors
 /// As [`guest_fd_path`].
-fn fd_link(pid: u32, fd: i32) -> Result<Vec<u8>> {
+fn fd_link(pid: u32, fd: i32) -> Result<(Vec<u8>, bool)> {
     if fd < 0 {
         return Err(libc::EBADF);
     }
-    let link = read_link(format!("/proc/{pid}/fd/{fd}").as_bytes())
-        .map_err(|e| if e == libc::ENOENT { libc::EBADF } else { e })?;
-    if link.first() != Some(&b'/') {
+    let link = format!("/proc/{pid}/fd/{fd}");
+    let text = read_link(link.as_bytes()).map_err(|e| if e == libc::ENOENT { libc::EBADF } else { e })?;
+    if text.first() != Some(&b'/') {
         // Pipes, sockets and anonymous inodes read like `pipe:[123]`.
         return Err(libc::ENOTDIR);
     }
-    Ok(link)
+    Ok(unmarked(link.as_bytes(), text))
 }
 
 /// The guest path of `dirfd` itself, or of the tracee's cwd for `AT_FDCWD`:
@@ -120,17 +160,16 @@ pub fn guest_dirfd_path(fs: &Fs, pid: u32, dirfd: i32) -> Result<Vec<u8>> {
 /// # Errors
 /// `EBADF` for a descriptor that is not open, `ENOTDIR` for one on anything but a directory.
 pub fn base_dir(fs: &Fs, pid: u32, dirfd: i32) -> Result<Base> {
-    let (link, link_path) = if dirfd == libc::AT_FDCWD {
+    let ((host, removed), link_path) = if dirfd == libc::AT_FDCWD {
         if let Some(cwd) = fs.virtual_cwd(pid as i32) {
             return Ok(cwd.now(fs));
         }
         let path = format!("/proc/{pid}/cwd");
-        (read_link(path.as_bytes())?, path)
+        (link_target(path.as_bytes())?, path)
     } else {
         (fd_link(pid, dirfd)?, format!("/proc/{pid}/fd/{dirfd}"))
     };
     let seen = fs.cache_generation();
-    let (host, removed) = split_deleted(link);
     let guest = detranslate_path(fs, &host);
     // A path the view leads back to this directory names it in the cache too.
     let named = !removed && fs.substitute_guest_to_host(&guest) == host;

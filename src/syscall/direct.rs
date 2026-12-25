@@ -39,7 +39,7 @@ use crate::exec::program::Named;
 use crate::exec::shim::Trapped;
 use crate::exec::{self, ArgSource, ExecPlan, shim};
 use crate::fs::canon::{RETRY, Resolved};
-use crate::fs::translate::{read_link, strip_deleted};
+use crate::fs::translate::{link_target, read_link};
 use crate::guest_stub::layout;
 use crate::note;
 use crate::procs::Cwd;
@@ -1128,10 +1128,9 @@ pub fn do_open_path(r: &Req, dirfd: i32, path: &[u8], path_addr: u64, flags: i64
 /// * `path` - Path relative to it, as the tracee passed it.
 /// * `host` - What translation resolved it to.
 fn kernel_walks_alike(pid: u32, dirfd: i32, path: &[u8], host: &[u8]) -> bool {
-    let Ok(dir) = read_link(format!("/proc/{pid}/fd/{dirfd}").as_bytes()) else {
+    let Ok((mut joined, _)) = link_target(format!("/proc/{pid}/fd/{dirfd}").as_bytes()) else {
         return false;
     };
-    let mut joined = strip_deleted(dir);
     if joined.first() != Some(&b'/') {
         return false;
     }
