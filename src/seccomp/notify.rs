@@ -225,6 +225,35 @@ pub fn reply_continue(listener: i32, id: u64) {
     unsafe { libc::ioctl(listener, SECCOMP_IOCTL_NOTIF_SEND as _, &resp as *const _) };
 }
 
+/// Threads between installing a descriptor in a tracee, which then runs on, and having closed
+/// their own.
+static HANDING_OVER: AtomicUsize = AtomicUsize::new(0);
+
+/// Held while a descriptor is handed over, until this process has closed its own.
+pub struct HandOver(());
+
+impl HandOver {
+    /// Begins one.
+    pub fn begin() -> HandOver {
+        HANDING_OVER.fetch_add(1, Ordering::SeqCst);
+        HandOver(())
+    }
+}
+
+impl Drop for HandOver {
+    fn drop(&mut self) {
+        HANDING_OVER.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Whether a file a tracee was given may still be open here.
+///
+/// The count is taken down when the `close` has returned, by which time the kernel has let go of
+/// the file; `/proc/self/fd` loses the descriptor before that.
+pub fn hands_over() -> bool {
+    HANDING_OVER.load(Ordering::SeqCst) != 0
+}
+
 /// Installs `fd` into the tracee and completes the syscall with its number.
 ///
 /// Closes the supervisor's copy of `fd` afterwards.
@@ -235,6 +264,7 @@ pub fn reply_continue(listener: i32, id: u64) {
 /// * `fd` - Supervisor-side descriptor to hand over.
 /// * `cloexec` - Set `O_CLOEXEC` on the tracee's copy.
 pub fn reply_fd(listener: i32, id: u64, fd: i32, cloexec: bool) {
+    let _handing_over = HandOver::begin();
     let add = SeccompNotifAddfd {
         id,
         flags: SECCOMP_ADDFD_FLAG_SEND,

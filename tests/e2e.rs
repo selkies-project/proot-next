@@ -4051,9 +4051,11 @@ fn an_exec_never_runs_a_program_a_swapped_parent_leads_out_of_the_view_to() {
             .unwrap();
         let out = stdout(&o);
         eprintln!(
-            "no_ptrace={no_ptrace}: inner {} outside {}",
+            "no_ptrace={no_ptrace}: inner {} outside {}, {}: {}",
             out.matches("INNER").count(),
-            out.matches("OUTSIDE").count()
+            out.matches("OUTSIDE").count(),
+            o.status,
+            String::from_utf8_lossy(&o.stderr)
         );
         seen.push_str(&out);
     }

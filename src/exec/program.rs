@@ -5,10 +5,10 @@ use crate::fs::Fs;
 use crate::fs::translate::{
     base_dir, detranslate_path, guest_dirfd_path, read_link, split_deleted, translate,
 };
+use crate::seccomp::notify::hands_over;
 use crate::sys::{self, Result, errno};
-use std::ffi::{CStr, CString, OsStr};
+use std::ffi::{CStr, CString};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::ffi::OsStrExt;
 use std::sync::{Arc, OnceLock};
 
 /// `AT_EXECVE_CHECK` (Linux 6.14): say whether the program may be executed, and do not.
@@ -252,26 +252,12 @@ fn open_for_writing(program: &CStr) -> bool {
         if !is_busy(program) {
             return false;
         }
-        if !open_here(program) {
+        if !hands_over() {
             break;
         }
         std::thread::sleep(std::time::Duration::from_micros(500));
     }
     is_busy(program)
-}
-
-/// Whether a descriptor of this process is open on `program`.
-fn open_here(program: &CStr) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    let Ok(fds) = std::fs::read_dir("/proc/self/fd") else {
-        return false;
-    };
-    let id = |m: std::fs::Metadata| (m.dev(), m.ino());
-    let Ok(program) = std::fs::metadata(OsStr::from_bytes(program.to_bytes())).map(id) else {
-        return false;
-    };
-    fds.flatten()
-        .any(|fd| std::fs::metadata(fd.path()).is_ok_and(|m| id(m) == program))
 }
 
 /// Whether the kernel refuses to execute `program` because something has it open for writing.
@@ -288,6 +274,7 @@ fn is_busy(program: &CStr) -> bool {
 mod tests {
     use super::*;
     use std::io::Write;
+    use std::os::unix::ffi::OsStrExt;
 
     #[test]
     fn a_descriptor_closed_late_here_does_not_make_a_program_busy() {
@@ -298,13 +285,14 @@ mod tests {
             eprintln!("skipping: the kernel does not say before Linux 6.8");
             return;
         }
-        assert!(open_here(&path));
+        let handing_over = crate::seccomp::notify::HandOver::begin();
         let closing = std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(5));
-            file.into_temp_path()
+            let path = file.into_temp_path();
+            drop(handing_over);
+            path
         });
         assert!(!open_for_writing(&path));
-        assert!(!open_here(&path));
         drop(closing.join());
     }
 }
