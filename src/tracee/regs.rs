@@ -333,6 +333,59 @@ impl Regs {
         arch::abi(&self.cur)
     }
 
+    /// Whether a 64-bit program enters this syscall by the 32-bit ABI, through `int 0x80`.  Its
+    /// arguments are cut to 32 bits, so they cannot name what is written on its stack.
+    pub fn crosses_abi(&self) -> bool {
+        #[cfg(target_arch = "x86_64")]
+        {
+            self.abi() == Abi::X86_64
+                && super::ptrace::syscall_arch(self.pid)
+                    .is_ok_and(|arch| arch != crate::sys::AUDIT_ARCH_X86_64)
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        false
+    }
+
+    /// Whether the thread, stopped for a signal, was in a wait without a timeout that the signal
+    /// ended with `EINTR`, which the kernel never restarts by itself.
+    ///
+    /// Always false on aarch64, where the result has replaced the first argument.
+    pub fn wait_ended(&self) -> bool {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let forever = |i: usize| (self.arg(i) as i32) < 0;
+            let none = |i: usize| self.arg(i) == 0;
+            let waits = match (self.abi(), self.sysnum()) {
+                // epoll_wait, epoll_pwait
+                (Abi::X86_64, 232 | 281) | (Abi::I386, 256 | 319) => forever(3),
+                // epoll_pwait2
+                (_, 441) => none(3),
+                // rt_sigtimedwait, and with 64-bit times
+                (Abi::X86_64, 128) | (Abi::I386, 177 | 421) => none(2),
+                // semop
+                (Abi::X86_64, 65) => true,
+                // semtimedop, and with 64-bit times
+                (Abi::X86_64, 220) | (Abi::I386, 420) => none(3),
+                // ipc: semop and semtimedop
+                (Abi::I386, 117) => match self.arg(0) {
+                    1 => true,
+                    4 => none(4),
+                    _ => false,
+                },
+                _ => false,
+            };
+            waits && self.result() == Err(libc::EINTR)
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        false
+    }
+
+    /// Has the thread make the call of [`Regs::wait_ended`] again.
+    pub fn wait_again(&mut self) {
+        let nr = self.sysnum();
+        arch::repeat(&mut self.cur, nr);
+    }
+
     /// Syscall number being entered, in the tracee's own ABI numbering.
     pub fn sysnum(&self) -> i64 {
         arch::sysnum(&self.cur)

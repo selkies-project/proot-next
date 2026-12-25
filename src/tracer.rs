@@ -110,6 +110,14 @@ pub fn run(ctx: &Arc<Ctx>, root: i32) -> i32 {
                         cont(ctx, pid, 0);
                         continue;
                     }
+                    if regs.crosses_abi() {
+                        regs.fail(libc::ENOSYS);
+                        if let Err(e) = regs.commit() {
+                            note!(ctx, 1, "pid {pid}: setregs: {}", strerror(e));
+                        }
+                        cont(ctx, pid, 0);
+                        continue;
+                    }
                     if let Some(answer) = traced::handle(ctx, &mut regs)
                         && execs.start(ctx, &mut regs, answer)
                     {
@@ -200,10 +208,14 @@ pub fn run(ctx: &Arc<Ctx>, root: i32) -> i32 {
             0 => {
                 // Signal-delivery stop: the tracee gets exactly what it was sent.
                 deliver = sig;
-                if let Some(m) = moved.remove(&pid)
-                    && let Ok(mut regs) = Regs::fetch(pid)
-                {
-                    regs.restore(&m);
+                if let Ok(mut regs) = Regs::fetch(pid) {
+                    if let Some(m) = moved.remove(&pid) {
+                        regs.restore(&m);
+                    }
+                    // Untraced, a signal the guest ignores would not have been sent at all.
+                    if regs.wait_ended() && ignored_alone(pid, sig) {
+                        regs.wait_again();
+                    }
                     if let Err(e) = regs.commit() {
                         note!(ctx, 1, "pid {pid}: setregs: {}", strerror(e));
                     }
@@ -442,13 +454,37 @@ fn creator(pid: i32) -> Option<i32> {
 
 /// Whether thread `pid` has a handler for signal `sig`.
 fn catches(pid: i32, sig: i32) -> bool {
-    crate::sys::proc_text(format!("/proc/{pid}/status")).is_ok_and(|status| {
-        status
-            .lines()
-            .find_map(|l| l.strip_prefix("SigCgt:"))
-            .and_then(|v| u64::from_str_radix(v.trim(), 16).ok())
-            .is_some_and(|caught| caught & (1 << (sig - 1)) != 0)
-    })
+    signal_sets(pid, ["SigCgt:"]).is_some_and(|[caught]| caught & bit(sig) != 0)
+}
+
+/// Whether thread `pid` ignores signal `sig`, and no other signal is due to it, which would
+/// have ended its wait too.
+fn ignored_alone(pid: i32, sig: i32) -> bool {
+    let sets = ["SigIgn:", "SigCgt:", "SigBlk:", "SigPnd:", "ShdPnd:"];
+    let Some([ignored, caught, blocked, own, shared]) = signal_sets(pid, sets) else {
+        return false;
+    };
+    let by_default = [libc::SIGCHLD, libc::SIGURG, libc::SIGWINCH]
+        .iter()
+        .fold(0, |set, &s| set | bit(s));
+    let ignored = ignored | (by_default & !caught);
+    ignored & bit(sig) != 0 && (own | shared) & !blocked & !ignored == 0
+}
+
+/// The bit of signal `sig` in the sets of `/proc/<pid>/status`.
+fn bit(sig: i32) -> u64 {
+    1 << (sig - 1)
+}
+
+/// The signal sets of thread `pid` that `/proc/<pid>/status` has under `names`.
+fn signal_sets<const N: usize>(pid: i32, names: [&str; N]) -> Option<[u64; N]> {
+    let status = crate::sys::proc_text(format!("/proc/{pid}/status")).ok()?;
+    let mut sets = [0; N];
+    for (set, name) in sets.iter_mut().zip(names) {
+        let line = status.lines().find_map(|l| l.strip_prefix(name))?;
+        *set = u64::from_str_radix(line.trim(), 16).ok()?;
+    }
+    Some(sets)
 }
 
 /// One line describing a tracee's address space, for fatal-signal reports:

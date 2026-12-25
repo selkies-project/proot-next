@@ -113,3 +113,15 @@ pub fn setregset(pid: i32, nt: u32, buf: *mut u8, len: usize) -> Result<()> {
     };
     check(unsafe { libc::ptrace(libc::PTRACE_SETREGSET, pid, nt as usize, &mut iov as *mut _) }).map(|_| ())
 }
+
+/// The audit architecture of the syscall `pid` is entering, stopped at its seccomp event.
+#[cfg(target_arch = "x86_64")]
+pub fn syscall_arch(pid: i32) -> Result<u32> {
+    // Not among the constants of every C library.
+    const PTRACE_GET_SYSCALL_INFO: u32 = 0x420e;
+    // `struct ptrace_syscall_info`: `op`, three bytes of padding and `arch` come first.
+    let mut info = [0u32; 22];
+    let size = std::mem::size_of_val(&info);
+    check(unsafe { libc::ptrace(PTRACE_GET_SYSCALL_INFO as _, pid, size, info.as_mut_ptr()) })?;
+    Ok(info[1])
+}

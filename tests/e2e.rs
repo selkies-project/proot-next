@@ -763,6 +763,7 @@ $B --ro-bind / / --tmpfs /mnt sh -c 'echo t > /mnt/x; cat /mnt/x'
 fn on_a_terminal(script: &str) -> Output {
     let helpers = r#"
 import os, pty, signal, sys, time, select, fcntl, termios
+signal.signal(signal.SIGINT, signal.SIG_DFL)  # A test run in the background starts with it ignored.
 P = sys.argv[1]
 top, tty = pty.openpty()
 if os.fork():
@@ -850,6 +851,7 @@ fn signals_to_the_supervisor_reach_the_guest() {
     let script = r#"
 import os, signal, subprocess, sys, time
 P = sys.argv[1]
+signal.signal(signal.SIGINT, signal.SIG_DFL)  # A test run in the background starts with it ignored.
 def run(*args):
     return subprocess.Popen([P, '-r', '/', *args], stdout=subprocess.PIPE, text=True)
 for name in ('TERM', 'HUP', 'INT'):
@@ -1304,6 +1306,42 @@ fn a_string_rewritten_for_one_call_serves_the_others() {
     for o in [run(&args), run_no_ptrace(&args)] {
         assert_eq!(stdout(&o), want, "{}", String::from_utf8_lossy(&o.stderr));
     }
+}
+
+/// A signal the program ignores ends no wait: with ptrace, whose tracer hears of every signal,
+/// the exit of any child ended an `epoll_wait`, `sigwaitinfo` or `semop` with `EINTR`
+/// (`tests/probes/waits.c`).  On aarch64 it still does.
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn an_ignored_signal_ends_no_wait() {
+    let tmp = tmpdir("waits");
+    let bin = compile_probe("waits", tmp.path());
+    let want = stdout(&Command::new(&bin).output().unwrap());
+    assert!(want.contains("epoll_wait: 1 , handled 0"), "natively: {want}");
+    assert!(
+        want.contains("semop and a handler: -1 Interrupted"),
+        "natively: {want}"
+    );
+    let o = run(&["-r", "/", bin.to_str().unwrap()]);
+    assert_eq!(stdout(&o), want, "{}", String::from_utf8_lossy(&o.stderr));
+}
+
+/// A 64-bit program's `chdir` by `int 0x80` was taken for the 64-bit call of the same number, so
+/// that the kernel looked the path up on the host.
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn a_call_by_the_other_abi_does_not_pass_the_tracer() {
+    if no_ptrace_suite() {
+        return;
+    }
+    let tmp = tmpdir("int80");
+    let bin = compile_probe("waits", tmp.path());
+    if stdout(&Command::new(&bin).arg("int80").output().unwrap()) != "done" {
+        eprintln!("skipping: no 32-bit calls on this kernel");
+        return;
+    }
+    let o = run(&["-r", "/", bin.to_str().unwrap(), "int80"]);
+    assert_eq!(stdout(&o), "Function not implemented");
 }
 
 /// Runs cases of `tests/probes/execcases.c` natively and in every mode, and compares.

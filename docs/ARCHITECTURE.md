@@ -766,9 +766,12 @@ lookups.
 * Nested `-0` and `-k` need the outer launch to have them.  A debugger inside
   a ptrace-mode guest still gets `EPERM`: ptrace is not emulated.
 * Under ptrace a signal the guest ignores, `SIGCHLD` by default among them,
-  still ends the waits the kernel never restarts (`epoll_wait`,
-  `sigtimedwait`, `semtimedop`) with `EINTR`: the kernel reports every signal
-  of a traced process to its tracer, ignored or not.
+  still ends `epoll_wait`, `sigtimedwait` and `semtimedop` with `EINTR` where
+  they have a timeout, and on aarch64 without one as well: the kernel reports
+  every signal of a traced process to its tracer, ignored or not, and never
+  restarts these.  Without a timeout the tracer has them made again on x86_64.
+* Under ptrace a 64-bit program that calls `execve`, `chdir`, `bind` and the
+  other calls of the trace tier by the 32-bit ABI (`int 0x80`) gets `ENOSYS`.
 * `name_to_handle_at` returns `EOPNOTSUPP`.
 * In the user namespace used at Yama scope 2, only the caller's uid and gid
   are mapped: other owners read as `nobody` through calls the kernel answers
