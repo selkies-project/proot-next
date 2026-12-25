@@ -2556,8 +2556,9 @@ fn run_guest_stub(args: &[&str]) -> Output {
 
 /// What a program takes for granted about its syscalls holds under the
 /// guest stub (`tests/probes/stubprobe.c`): the registers a syscall
-/// preserves, NULL and over-long paths, output buffers, 48 threads at once,
-/// every signal blocked, a handler with a full mask, a `SIGSYS` handler of
+/// preserves, NULL and over-long paths, output buffers, pointers the kernel
+/// refuses, which faulted in the stub, 48 threads at once, every signal
+/// blocked, a handler with a full mask, a `SIGSYS` handler of
 /// the program's own, spawn and vfork, and an exec whose environment does
 /// not fit in a mailbox slot.  The probe is built for the host and, where
 /// the compiler has `-m32` (gcc-multilib on x86_64), for i386, whose

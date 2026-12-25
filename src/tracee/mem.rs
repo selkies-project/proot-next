@@ -86,6 +86,9 @@ impl Mem {
     /// # Errors
     /// `EFAULT` for unmapped memory, `ESRCH` when the tracee is gone.
     pub fn read(&self, pid: u32, addr: u64, buf: &mut [u8]) -> Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
         if let Some(w) = in_window(addr, buf.len()) {
             let (at, n) = w?;
             unsafe { std::ptr::copy_nonoverlapping(at, buf.as_mut_ptr(), n) };

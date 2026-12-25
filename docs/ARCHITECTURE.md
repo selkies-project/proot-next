@@ -293,7 +293,10 @@ from the signal frame, then, by the table in `layout.rs`:
    NULL, one without a NUL in 4096 bytes fails with `ENAMETOOLONG`), every
    input buffer (`struct open_how`, a socket address, a `timespec` pair,
    an extended attribute value) after them, and reserves room for every
-   output buffer, pointing those arguments at the copies;
+   output buffer, pointing those arguments at the copies.  A pointer the
+   kernel would refuse must be `EFAULT` and not a fault of the handler's, so
+   the kernel is asked about each page first, by an `rt_sigprocmask` without a
+   valid `how`, which is `EFAULT` or `EINVAL`;
 2. makes the syscall itself from the notify gate.  The supervisor answers
    it from the copies, injects a descriptor, or lets it continue, in which
    case the kernel runs it on the copies, which are valid memory in the
@@ -301,7 +304,8 @@ from the signal frame, then, by the table in `layout.rs`:
    `inotify_add_watch`) is replaced in place by its host path, which the
    4 KiB area always has room for;
 3. copies back what the call wrote (the whole `struct stat`, or as many
-   bytes as `readlink` returned), frees the slot and stores the result in
+   bytes as `readlink` returned), by a `process_vm_writev` to itself where
+   the container allows it, frees the slot and stores the result in
    the saved result register (`rax`, `eax`, `x0`, `r0`).
 
 The other saved registers are never touched, so the program finds them as
@@ -401,8 +405,6 @@ mailbox descriptor it inherited.
   `AT_EXECFN`.
 - A vfork child that changes the `SIGSYS` action changes it for its parent
   too, since the recorded action lives in shared memory.
-- A program that passes an invalid non-NULL pointer to a trapped syscall
-  faults in the handler rather than getting `EFAULT`.
 - A program that longjmps out of a signal handler that interrupted the
   stub leaves a slot claimed until the thread exits.
 

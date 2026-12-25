@@ -1,7 +1,7 @@
 /*
  * What a program may take for granted about a syscall, checked under the
  * guest stub: registers survive, NULL and long paths behave, output buffers
- * come back, many threads at once, blocked signals, a SIGSYS handler of its
+ * come back, pointers the kernel refuses, many threads at once, blocked signals, a SIGSYS handler of its
  * own, spawn, vfork, and an exec with a large environment.
  *
  *   stubprobe DIR    DIR is an empty directory, as the program sees it
@@ -21,9 +21,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 
 extern char **environ;
@@ -268,6 +270,51 @@ static void *worker(void *arg) {
     return (void *)bad;
 }
 
+/* Pointers the kernel refuses, as programs that walk a stack ask it about an address (a set for
+ * rt_sigprocmask with a how there is none of): nothing mapped, a string that runs into a hole, a
+ * buffer that can be read only. */
+static void bad_pointers(void) {
+    struct stat st;
+    long page = sysconf(_SC_PAGESIZE);
+    char *area = mmap(NULL, 3 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    char *hole = area + page, *constant = area + 2 * page, *bad = (char *)8;
+    char *args[] = {"x", bad, NULL}, *good[] = {"x", NULL};
+    munmap(hole, page);
+    mprotect(constant, page, PROT_READ);
+    char *tail = hole - strlen(file) - 1;
+#define REFUSED(name, call)                                                                        \
+    do {                                                                                           \
+        errno = 0;                                                                                 \
+        long rc_ = (call);                                                                         \
+        CHECK(name, rc_ == -1 && errno == EFAULT, "%ld", rc_);                                     \
+    } while (0)
+    REFUSED("bad-path", syscall(SYS_openat, AT_FDCWD, bad, O_RDONLY));
+    REFUSED("bad-path-high", syscall(SYS_openat, AT_FDCWD, -1L, O_RDONLY));
+    memcpy(tail, file, strlen(file) + 1);
+    CHECK("path-before-a-hole", access(tail, F_OK) == 0, "refused");
+    memset(tail, 'x', strlen(file) + 1);
+    REFUSED("path-into-a-hole", access(tail, F_OK));
+    REFUSED("bad-stat", syscall(SYS_statx, AT_FDCWD, file, 0, STATX_BASIC_STATS, bad));
+    REFUSED("constant-stat", syscall(SYS_statx, AT_FDCWD, file, 0, STATX_BASIC_STATS, constant));
+    REFUSED("bad-getcwd", syscall(SYS_getcwd, bad, 4096));
+    REFUSED("bad-readlink", syscall(SYS_readlinkat, AT_FDCWD, "/proc/self/exe", bad, 100));
+    REFUSED("bad-connect", syscall(SYS_connect, 0, bad, 16));
+    REFUSED("bad-set", syscall(SYS_rt_sigprocmask, -1, bad, NULL, 8));
+    REFUSED("hole-set", syscall(SYS_rt_sigprocmask, -1, hole, NULL, 8));
+    CHECK("good-set", syscall(SYS_rt_sigprocmask, -1, area, NULL, 8) == -1 && errno == EINVAL, "no");
+    REFUSED("bad-old-set", syscall(SYS_rt_sigprocmask, SIG_BLOCK, NULL, bad, 8));
+    REFUSED("constant-old-set", syscall(SYS_rt_sigprocmask, SIG_BLOCK, NULL, constant, 8));
+    REFUSED("bad-action", syscall(SYS_rt_sigaction, SIGUSR1, bad, NULL, 8));
+    REFUSED("bad-old-action", syscall(SYS_rt_sigaction, SIGSYS, NULL, bad, 8));
+    REFUSED("bad-exec-path", execve(bad, good, environ));
+    REFUSED("bad-exec-vector", execve("/bin/true", (char **)bad, environ));
+    REFUSED("bad-exec-argument", execve("/bin/true", args, environ));
+    REFUSED("bad-exec-environment", execve("/bin/true", good, (char **)bad));
+    CHECK("empty-xattr-value", setxattr(file, "user.t", NULL, 0, 0) == 0 || errno == ENOTSUP, "no");
+    munmap(area, page);
+    munmap(constant, page);
+}
+
 static void threads(void) {
     pthread_t t[48];
     long bad = 0;
@@ -415,6 +462,7 @@ int main(int argc, char **argv) {
     null_paths();
     long_paths();
     outputs();
+    bad_pointers();
     threads();
     blocked();
     full_mask_handler();

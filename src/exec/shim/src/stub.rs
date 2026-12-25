@@ -34,7 +34,7 @@
 //! since the thread pointer belongs to the program.
 
 use crate::layout::{self, Len, Produced, Stage};
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 /// `si_code` of a `SIGSYS` raised by a seccomp filter.
 const SYS_SECCOMP: i32 = 1;
@@ -704,40 +704,140 @@ impl Bump {
     }
 }
 
-/// Copies the NUL-terminated string at `src` to `dst`.
-///
-/// # Arguments
-/// * `src` - The string in the caller's memory.
-/// * `dst` - Where to copy it.
-/// * `max` - Room at `dst`, terminating NUL included.
-///
-/// # Returns
-/// The bytes copied, NUL included, or `None` when no NUL came within `max`.
-unsafe fn copy_str(src: usize, dst: usize, max: usize) -> Option<usize> {
-    let (s, d) = (src as *const u8, dst as *mut u8);
-    for i in 0..max {
-        let b = unsafe { s.add(i).read_volatile() };
-        unsafe { d.add(i).write(b) };
-        if b == 0 {
-            return Some(i + 1);
-        }
-    }
-    None
+/// Why the caller's memory could not be staged.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Unstaged {
+    /// It does not fit.
+    Full,
+    /// Some of it cannot be read.
+    Fault,
 }
 
-/// Length of a NUL-terminated string.
-///
-/// # Arguments
-/// * `s` - Address of the string.
-///
-/// # Returns
-/// Its length without the NUL.
-unsafe fn strlen(s: usize) -> usize {
-    let mut n = 0;
-    while unsafe { (s as *const u8).add(n).read_volatile() } != 0 {
-        n += 1;
+/// Reads the caller's memory.  A pointer the kernel would refuse with `EFAULT` must not fault
+/// here instead, so the kernel is asked about every page before it is touched.
+struct Reader {
+    /// The last page seen to be readable.
+    page: usize,
+}
+
+impl Reader {
+    /// A reader that knows no page.
+    ///
+    /// # Returns
+    /// The reader.
+    fn new() -> Reader {
+        Reader { page: usize::MAX }
     }
-    n
+
+    /// Whether the page of `addr` can be read: `rt_sigprocmask` copies a set in before it
+    /// refuses a `how` there is none of.
+    ///
+    /// # Arguments
+    /// * `addr` - An address of the caller's.
+    ///
+    /// # Returns
+    /// `true` when it can.
+    fn page_ok(&mut self, addr: usize) -> bool {
+        let page = addr & !(layout::PAGE - 1);
+        if page == self.page {
+            return true;
+        }
+        let set = addr & !(SIGSET_SIZE - 1);
+        let ok = sys(
+            libc::SYS_rt_sigprocmask as isize,
+            [usize::MAX, set, 0, SIGSET_SIZE, 0, 0],
+        ) != err(libc::EFAULT);
+        if ok {
+            self.page = page;
+        }
+        ok
+    }
+
+    /// Whether `len` bytes at `addr` can be read.
+    ///
+    /// # Arguments
+    /// * `addr` - An address of the caller's.
+    /// * `len` - Bytes from there.
+    ///
+    /// # Returns
+    /// `true` when all can.
+    fn all_ok(&mut self, addr: usize, len: usize) -> bool {
+        let mut at = addr;
+        while at - addr < len {
+            if !self.page_ok(at) {
+                return false;
+            }
+            at = (at & !(layout::PAGE - 1)).wrapping_add(layout::PAGE);
+            if at == 0 {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Copies the NUL-terminated string at `src` to `dst`.
+    ///
+    /// # Arguments
+    /// * `src` - The string in the caller's memory.
+    /// * `dst` - Where to copy it.
+    /// * `max` - Room at `dst`, terminating NUL included.
+    ///
+    /// # Returns
+    /// The bytes copied, NUL included.
+    ///
+    /// # Errors
+    /// [`Unstaged::Full`] when no NUL came within `max`.
+    unsafe fn copy_str(&mut self, src: usize, dst: usize, max: usize) -> Result<usize, Unstaged> {
+        for i in 0..max {
+            let at = src.wrapping_add(i);
+            if !self.page_ok(at) {
+                return Err(Unstaged::Fault);
+            }
+            let b = unsafe { (at as *const u8).read_volatile() };
+            unsafe { ((dst + i) as *mut u8).write(b) };
+            if b == 0 {
+                return Ok(i + 1);
+            }
+        }
+        Err(Unstaged::Full)
+    }
+
+    /// Copies `len` bytes in.
+    ///
+    /// # Arguments
+    /// * `src` - Where from, in the caller's memory.
+    /// * `dst` - Where to.
+    /// * `len` - How many.
+    ///
+    /// # Errors
+    /// [`Unstaged::Fault`] when some cannot be read.
+    unsafe fn copy(&mut self, src: usize, dst: usize, len: usize) -> Result<(), Unstaged> {
+        if !self.all_ok(src, len) {
+            return Err(Unstaged::Fault);
+        }
+        unsafe { copy(src, dst, len) };
+        Ok(())
+    }
+
+    /// Reads word `i` of the array at `array`.
+    ///
+    /// # Arguments
+    /// * `array` - An array in the caller's memory.
+    /// * `i` - The index.
+    ///
+    /// # Returns
+    /// The word.
+    ///
+    /// # Errors
+    /// [`Unstaged::Fault`] when it cannot be read.
+    unsafe fn word(&mut self, array: usize, i: usize) -> Result<usize, Unstaged> {
+        const W: usize = core::mem::size_of::<usize>();
+        let at = array.wrapping_add(i * W);
+        if !self.all_ok(at, W) {
+            return Err(Unstaged::Fault);
+        }
+        Ok(unsafe { (at as *const usize).read_unaligned() })
+    }
 }
 
 /// Copies bytes.
@@ -754,6 +854,42 @@ unsafe fn copy(src: usize, dst: usize, len: usize) {
                 .write((src as *const u8).add(i).read_volatile())
         };
     }
+}
+
+/// Whether `process_vm_writev` is refused here, as some seccomp profiles do.
+static NO_WRITEV: AtomicBool = AtomicBool::new(false);
+
+/// Copies what a call wrote back to the caller's buffer, through the kernel where it lets a
+/// process name itself to `process_vm_writev`, so a buffer that cannot be written is an error.
+///
+/// # Arguments
+/// * `src` - Where from.
+/// * `dst` - The caller's buffer.
+/// * `len` - How many bytes.
+///
+/// # Returns
+/// `false` when some could not be written.
+unsafe fn give(src: usize, dst: usize, len: usize) -> bool {
+    if len == 0 {
+        return true;
+    }
+    if !NO_WRITEV.load(Ordering::Relaxed) {
+        let (from, to) = ([src, len], [dst, len]);
+        let me = sys(libc::SYS_getpid as isize, [0; 6]) as usize;
+        let r = sys(
+            libc::SYS_process_vm_writev as isize,
+            [me, from.as_ptr() as usize, 1, to.as_ptr() as usize, 1, 0],
+        );
+        if r == len as isize {
+            return true;
+        }
+        if r >= 0 || r == err(libc::EFAULT) {
+            return false;
+        }
+        NO_WRITEV.store(true, Ordering::Relaxed);
+    }
+    unsafe { copy(src, dst, len) };
+    true
 }
 
 /// The length a [`Len`] names.
@@ -820,6 +956,7 @@ unsafe extern "C" fn handler(sig: i32, si: *mut u8, uc: *mut u8) {
 unsafe fn forward(nr: isize, mut a: [usize; 6], spec: &[(usize, Stage)]) -> isize {
     let slot = claim();
     let mut room = Bump::new(slot);
+    let mut from = Reader::new();
     let mut outs = [(0usize, 0usize, 0usize, Produced::Whole); 3];
     let mut nouts = 0;
     let mut ret = 0isize;
@@ -834,11 +971,17 @@ unsafe fn forward(nr: isize, mut a: [usize; 6], spec: &[(usize, Stage)]) -> isiz
                     ret = err(libc::ENAMETOOLONG);
                     break;
                 };
-                if unsafe { copy_str(p, dst, layout::PATH_AREA) }.is_none() {
-                    ret = err(libc::ENAMETOOLONG);
-                    break;
+                match unsafe { from.copy_str(p, dst, layout::PATH_AREA) } {
+                    Ok(_) => a[i] = dst,
+                    Err(e) => {
+                        ret = err(if e == Unstaged::Full {
+                            libc::ENAMETOOLONG
+                        } else {
+                            libc::EFAULT
+                        });
+                        break;
+                    }
                 }
-                a[i] = dst;
             }
             Stage::In { len, max, too_big } => {
                 let n = length(len, &a);
@@ -850,7 +993,10 @@ unsafe fn forward(nr: isize, mut a: [usize; 6], spec: &[(usize, Stage)]) -> isiz
                     ret = err(too_big);
                     break;
                 };
-                unsafe { copy(p, dst, n) };
+                if unsafe { from.copy(p, dst, n) }.is_err() {
+                    ret = err(libc::EFAULT);
+                    break;
+                }
                 a[i] = dst;
             }
             Stage::Out(len, produced) => {
@@ -884,8 +1030,8 @@ unsafe fn forward(nr: isize, mut a: [usize; 6], spec: &[(usize, Stage)]) -> isiz
                     Produced::Ret => (ret as usize).min(n),
                     Produced::RetElems(size) => (ret as usize).saturating_mul(size).min(n),
                 };
-                if from != to {
-                    unsafe { copy(from, to, done) };
+                if from != to && !unsafe { give(from, to, done) } {
+                    ret = err(libc::EFAULT);
                 }
             }
         }
@@ -910,13 +1056,11 @@ unsafe fn socketcall(a: [usize; 6]) -> isize {
     if (call != BIND && call != CONNECT) || args == 0 {
         return sys(layout::SOCKETCALL_I386 as isize, a);
     }
-    let v = args as *const usize;
-    let (fd, addr, len) = unsafe {
-        (
-            v.read_volatile(),
-            v.add(1).read_volatile(),
-            v.add(2).read_volatile(),
-        )
+    let mut from = Reader::new();
+    let (Ok(fd), Ok(addr), Ok(len)) =
+        (unsafe { (from.word(args, 0), from.word(args, 1), from.word(args, 2)) })
+    else {
+        return err(libc::EFAULT);
     };
     if len > layout::SOCKADDR_MAX {
         return err(libc::EINVAL);
@@ -926,7 +1070,10 @@ unsafe fn socketcall(a: [usize; 6]) -> isize {
     let staged = match (addr, room.take(len)) {
         (0, _) | (_, None) => addr,
         (_, Some(dst)) => {
-            unsafe { copy(addr, dst, len) };
+            if unsafe { from.copy(addr, dst, len) }.is_err() {
+                release(slot);
+                return err(libc::EFAULT);
+            }
             dst
         }
     };
@@ -950,33 +1097,39 @@ unsafe fn socketcall(a: [usize; 6]) -> isize {
 ///
 /// # Arguments
 /// * `room` - The slot's space.
+/// * `from` - Reads the caller's memory.
 /// * `vec` - The caller's NULL-terminated pointer array, or 0.
 /// * `first` - Stage only its first entry.
 ///
 /// # Returns
-/// Address of the staged array (0 for a NULL vector), or `None` when it
-/// does not fit.
-unsafe fn stage_vector(room: &mut Bump, vec: usize, first: bool) -> Option<usize> {
+/// Address of the staged array (0 for a NULL vector).
+///
+/// # Errors
+/// Why it could not be staged.
+unsafe fn stage_vector(
+    room: &mut Bump,
+    from: &mut Reader,
+    vec: usize,
+    first: bool,
+) -> Result<usize, Unstaged> {
     if vec == 0 {
-        return Some(0);
+        return Ok(0);
     }
-    let src = vec as *const usize;
     let mut n = 0;
-    while unsafe { src.add(n).read_volatile() } != 0 && !(first && n == 1) {
+    while !(first && n == 1) && unsafe { from.word(vec, n) }? != 0 {
         n += 1;
     }
-    let arr = room.take((n + 1) * core::mem::size_of::<usize>())? as *mut usize;
+    let arr = room
+        .take((n + 1) * core::mem::size_of::<usize>())
+        .ok_or(Unstaged::Full)? as *mut usize;
     for i in 0..n {
-        let s = unsafe { src.add(i).read_volatile() };
-        let len = unsafe { strlen(s) } + 1;
-        let dst = room.take(len)?;
-        unsafe {
-            copy(s, dst, len);
-            arr.add(i).write(dst);
-        }
+        let s = unsafe { from.word(vec, i) }?;
+        let len = unsafe { from.copy_str(s, room.cur, room.room()) }?;
+        unsafe { arr.add(i).write(room.cur) };
+        room.take(len);
     }
     unsafe { arr.add(n).write(0) };
-    Some(arr as usize)
+    Ok(arr as usize)
 }
 
 /// `execve`/`execveat`: the supervisor plans the exec from a staged copy,
@@ -1000,32 +1153,44 @@ unsafe fn exec(nr: isize, a: [usize; 6]) -> isize {
     };
     let slot = claim();
     let mut room = Bump::new(slot);
+    let mut from = Reader::new();
     let mut b = a;
     b[layout::EXEC_TRUNCATED_ARG] = 0;
     if a[path] != 0 {
         let dst = room.take(layout::PATH_AREA).unwrap_or(0);
-        if unsafe { copy_str(a[path], dst, layout::PATH_AREA) }.is_none() {
+        if let Err(e) = unsafe { from.copy_str(a[path], dst, layout::PATH_AREA) } {
             release(slot);
-            return err(libc::ENAMETOOLONG);
+            return err(if e == Unstaged::Full {
+                libc::ENAMETOOLONG
+            } else {
+                libc::EFAULT
+            });
         }
         b[path] = dst;
     }
     let mark = room.cur;
     let full = unsafe {
-        stage_vector(&mut room, a[argv], false)
-            .and_then(|v| stage_vector(&mut room, a[envp], false).map(|e| (v, e)))
+        stage_vector(&mut room, &mut from, a[argv], false)
+            .and_then(|v| stage_vector(&mut room, &mut from, a[envp], false).map(|e| (v, e)))
     };
-    let staged = full.or_else(|| {
-        room.cur = mark;
-        b[layout::EXEC_TRUNCATED_ARG] = 1;
-        let v = unsafe { stage_vector(&mut room, a[argv], true) }?;
-        let e = room.take(core::mem::size_of::<usize>())?;
-        unsafe { (e as *mut usize).write(0) };
-        Some((v, e))
-    });
-    let Some((v, e)) = staged else {
-        release(slot);
-        return err(libc::E2BIG);
+    let staged = match full {
+        Err(Unstaged::Full) => {
+            room.cur = mark;
+            b[layout::EXEC_TRUNCATED_ARG] = 1;
+            unsafe { stage_vector(&mut room, &mut from, a[argv], true) }.map(|v| (v, 0))
+        }
+        staged => staged,
+    };
+    let (v, e) = match staged {
+        Ok(staged) => staged,
+        Err(e) => {
+            release(slot);
+            return err(if e == Unstaged::Full {
+                libc::E2BIG
+            } else {
+                libc::EFAULT
+            });
+        }
     };
     b[argv] = v;
     b[envp] = e;
@@ -1049,7 +1214,8 @@ unsafe fn exec(nr: isize, a: [usize; 6]) -> isize {
 /// * `a` - `how`, `set`, `oldset`, `sigsetsize`.
 ///
 /// # Returns
-/// 0, or `-EINVAL` as the kernel would answer.
+/// 0, or `-EINVAL` or `-EFAULT` as the kernel would answer: programs that walk stacks ask it
+/// whether an address can be read by a call with a `how` there is none of.
 unsafe fn sigprocmask(mask: *mut u8, a: [usize; 6]) -> isize {
     let [how, set, old, size, ..] = a;
     if size != SIGSET_SIZE {
@@ -1058,6 +1224,9 @@ unsafe fn sigprocmask(mask: *mut u8, a: [usize; 6]) -> isize {
     let mask = mask as *mut u64;
     let cur = unsafe { mask.read_unaligned() };
     if set != 0 {
+        if !Reader::new().all_ok(set, SIGSET_SIZE) {
+            return err(libc::EFAULT);
+        }
         let s = unsafe { (set as *const u64).read_unaligned() };
         let new = match how as i32 {
             libc::SIG_BLOCK => cur | s,
@@ -1065,12 +1234,10 @@ unsafe fn sigprocmask(mask: *mut u8, a: [usize; 6]) -> isize {
             libc::SIG_SETMASK => s,
             _ => return err(libc::EINVAL),
         };
-        if old != 0 {
-            unsafe { (old as *mut u64).write_unaligned(cur) };
-        }
         unsafe { mask.write_unaligned(new & !(UNBLOCKABLE | SIGSYS_BIT)) };
-    } else if old != 0 {
-        unsafe { (old as *mut u64).write_unaligned(cur) };
+    }
+    if old != 0 && !unsafe { give(&cur as *const u64 as usize, old, SIGSET_SIZE) } {
+        return err(libc::EFAULT);
     }
     0
 }
@@ -1088,14 +1255,19 @@ unsafe fn sigaction(a: [usize; 6]) -> isize {
     if size != SIGSET_SIZE {
         return err(libc::EINVAL);
     }
+    let whole = core::mem::size_of::<KernelAction>();
+    if act != 0 && !Reader::new().all_ok(act, whole) {
+        return err(libc::EFAULT);
+    }
     if sig == SIGSYS {
         let chained = core::ptr::addr_of_mut!(CHAINED);
         let new = (act != 0).then(|| unsafe { (act as *const KernelAction).read_unaligned() });
-        if old != 0 {
-            unsafe { (old as *mut KernelAction).write_unaligned(chained.read()) };
-        }
+        let was = unsafe { chained.read() };
         if let Some(new) = new {
             unsafe { chained.write(new) };
+        }
+        if old != 0 && !unsafe { give(&was as *const KernelAction as usize, old, whole) } {
+            return err(libc::EFAULT);
         }
         return 0;
     }
