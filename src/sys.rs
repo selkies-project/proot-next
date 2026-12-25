@@ -105,9 +105,13 @@ pub fn strerror(e: Errno) -> String {
 /// Whether `dir` is a directory itself, not a link to one, that this user
 /// owns and may write to and no one else may.
 pub fn is_private_dir(dir: &std::path::Path) -> bool {
+    std::fs::symlink_metadata(dir).is_ok_and(|m| is_private(&m))
+}
+
+/// [`is_private_dir`] for what `lstat` said.
+pub fn is_private(meta: &std::fs::Metadata) -> bool {
     use std::os::unix::fs::MetadataExt;
-    let uid = unsafe { libc::getuid() };
-    std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir() && m.uid() == uid && m.mode() & 0o222 == 0o200)
+    meta.is_dir() && meta.uid() == unsafe { libc::getuid() } && meta.mode() & 0o222 == 0o200
 }
 
 /// Creates `dir` with mode `0700`, or takes the one of that name already
@@ -123,16 +127,19 @@ pub fn is_private_dir(dir: &std::path::Path) -> bool {
 /// The `mkdir` error, or `PermissionDenied` for a directory that is not
 /// this user's alone.
 pub fn make_private_dir(dir: &std::path::Path) -> std::io::Result<()> {
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
-    match std::fs::DirBuilder::new().mode(0o700).create(dir) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(e),
-    }
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
     let parent_shared = dir
         .parent()
         .and_then(|p| std::fs::metadata(p).ok())
         .is_some_and(|m| m.mode() & 0o002 != 0 && m.mode() & 0o1000 == 0);
+    if !parent_shared {
+        match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+            // Whatever the umask is.
+            Ok(()) => std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
     if parent_shared || !is_private_dir(dir) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,

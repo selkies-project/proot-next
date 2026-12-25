@@ -124,7 +124,7 @@ pub fn run(config: Config) -> Result<i32, String> {
     let ended = supervise(config);
     crate::exec::remove_alias_dir();
     if let Some(dir) = shim::path().and_then(|p| p.parent().map(|d| d.to_path_buf())) {
-        scratch::remove(&dir);
+        scratch::remove_own(&dir);
     }
     // PROOT_BWRAP_KEEP=1 leaves the materialized root behind for inspection.
     let keep = std::env::var_os("PROOT_BWRAP_KEEP").is_some();
@@ -367,12 +367,6 @@ fn supervise(config: Config) -> Result<i32, String> {
     let slash = CString::new("/").unwrap();
     let mailbox = ctx.mailbox;
     let alias = shim::install();
-    if let Ok(dir) = &alias {
-        scratch::claim(dir);
-        if let Some(base) = dir.parent() {
-            scratch::sweep(base, is_alias_dir);
-        }
-    }
     let pinned_cwd: Option<CString> = if no_ptrace {
         let dir = alias?;
         become_subreaper();
@@ -774,12 +768,6 @@ fn guest_stub_choice() -> Option<bool> {
         Some(v) => Some(v == "force"),
         None => Some(false),
     }
-}
-
-/// Whether `name` is that of a launch's alias directory.
-fn is_alias_dir(name: &str) -> bool {
-    name.strip_prefix("proot-next-")
-        .is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// Whether `PROOT_NO_PTRACE` forces the mode without a ptrace tier (any

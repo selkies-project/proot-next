@@ -30,6 +30,7 @@
 //! `no_std` crate in `shim/` and embedded here; one per host architecture.
 
 use crate::exec::ExecPlan;
+use crate::scratch;
 use crate::sys::Result;
 use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
@@ -66,7 +67,9 @@ static HAS_LOADER: OnceLock<bool> = OnceLock::new();
 ///
 /// The directory becomes every tracee's kernel working directory.  A base
 /// where the trampoline cannot be executed (a `noexec` mount) is skipped for
-/// the next candidate.
+/// the next candidate.  In each it lies in a directory of this user's own, so
+/// that looking for those of killed launches does not read a full `/tmp`; where
+/// somebody else has that name it goes beside it.
 ///
 /// # Errors
 /// A message when no candidate directory can hold an executable file.
@@ -91,20 +94,40 @@ pub fn install() -> std::result::Result<PathBuf, String> {
         .filter_map(|b| b.canonicalize().ok())
         .filter(|b| b.is_dir())
     {
-        let dir = base.join(format!("proot-next-{}", std::process::id()));
-        match install_in(&dir) {
-            Ok(()) => {
-                let _ = INSTALLED.set(dir.clone());
-                crate::exec::set_alias_dir(dir.clone());
-                return Ok(dir);
-            }
-            Err(e) => {
-                last = format!("{}: {e}", dir.display());
-                let _ = std::fs::remove_dir_all(&dir);
+        for make in [scratch::create_own, beside] {
+            let dir = match make(&base) {
+                Ok(dir) => dir,
+                Err(e) => {
+                    last = format!("{}: {e}", base.display());
+                    continue;
+                }
+            };
+            match install_in(&dir) {
+                Ok(()) => {
+                    let _ = INSTALLED.set(dir.clone());
+                    crate::exec::set_alias_dir(dir.clone());
+                    return Ok(dir);
+                }
+                Err(e) => {
+                    last = format!("{}: {e}", dir.display());
+                    scratch::remove_own(&dir);
+                }
             }
         }
     }
     Err(format!("cannot install the exec shim ({last})"))
+}
+
+/// Makes a directory named by this process in `base`.
+fn beside(base: &Path) -> std::io::Result<PathBuf> {
+    let dir = base.join(format!("proot-next-{}", std::process::id()));
+    crate::sys::make_private_dir(&dir)?;
+    scratch::claim(&dir);
+    scratch::sweep(base, |name| {
+        let pid = name.strip_prefix("proot-next-");
+        pid.is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()))
+    });
+    Ok(dir)
 }
 
 /// Writes the trampoline into `dir` and checks it runs there.
@@ -114,10 +137,9 @@ pub fn install() -> std::result::Result<PathBuf, String> {
 /// wrong architecture).
 ///
 /// # Arguments
-/// * `dir` - Directory to install into, created if needed.
+/// * `dir` - Directory to install into.
 fn install_in(dir: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    crate::sys::make_private_dir(dir)?;
     let runs = |name: &str, bytes: &[u8]| -> std::io::Result<std::process::Output> {
         let path = dir.join(name);
         std::fs::write(&path, bytes)?;

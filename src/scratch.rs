@@ -30,7 +30,11 @@ pub fn claim(dir: &Path) {
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW)
         .open(dir.join(LOCK));
+    // Whatever the umask is, a later launch has to be able to open it.
     if let Ok(file) = lock
+        && file
+            .set_permissions(std::fs::Permissions::from_mode(0o600))
+            .is_ok()
         && locks(&file)
     {
         claimed().push((dir.to_path_buf(), file));
@@ -126,12 +130,52 @@ pub fn create(base: &Path) -> std::io::Result<PathBuf> {
         let dir = base.join(format!("{pid}-{:08x}", seed as u32));
         match DirBuilder::new().mode(0o700).create(&dir) {
             Ok(()) => {
+                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
                 claim(&dir);
                 return Ok(dir);
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
         }
+    }
+}
+
+/// Creates a private directory in the one this user has in `base`, `proot-next-u<uid>`, and removes
+/// from there those whose supervisor is gone.
+///
+/// # Errors
+/// Where `base` cannot hold a directory of this user's alone ([`crate::sys::make_private_dir`]).
+pub fn create_own(base: &Path) -> std::io::Result<PathBuf> {
+    let own = base.join(format!("proot-next-u{}", unsafe { libc::getuid() }));
+    let mut tries = 0;
+    loop {
+        let made = crate::sys::make_private_dir(&own).and_then(|()| {
+            sweep(&own, is_created);
+            create(&own)
+        });
+        // A launch that ended in between may have removed the empty directory, at any step.
+        let gone = |e: &std::io::Error| {
+            use std::io::ErrorKind::{NotFound, PermissionDenied};
+            matches!(e.kind(), NotFound | PermissionDenied)
+                && std::fs::symlink_metadata(&own).map_or(true, |m| crate::sys::is_private(&m))
+        };
+        if tries == 100 || !made.as_ref().is_err_and(gone) {
+            return made;
+        }
+        tries += 1;
+    }
+}
+
+/// Removes a directory [`create_own`] made, and the one it lies in where that is empty now.
+pub fn remove_own(dir: &Path) {
+    remove(dir);
+    let own = |d: &&Path| {
+        d.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("proot-next-u"))
+    };
+    if let Some(own) = dir.parent().filter(own) {
+        let _ = std::fs::remove_dir(own);
     }
 }
 
@@ -175,5 +219,23 @@ mod tests {
         assert!(!left.exists() && held.exists() && other.exists());
         remove(&held);
         assert!(!held.exists());
+    }
+
+    /// Launches that end while others begin remove the directory they share only once it is empty.
+    #[test]
+    fn a_directory_of_ones_own_is_shared_and_leaves_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    for _ in 0..200 {
+                        let dir = create_own(tmp.path()).unwrap();
+                        assert!(dir.join(LOCK).exists());
+                        remove_own(&dir);
+                    }
+                });
+            }
+        });
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
     }
 }
