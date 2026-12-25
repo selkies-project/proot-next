@@ -138,6 +138,60 @@ pub fn make_private_dir(dir: &std::path::Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// The umask the program was started with, which [`clear_umask`] puts aside.
+static LAUNCH_UMASK: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+
+/// The umask the program was started with.
+pub fn launch_umask() -> u32 {
+    *LAUNCH_UMASK.get_or_init(|| {
+        let mask = unsafe { libc::umask(0) };
+        unsafe { libc::umask(mask) };
+        mask as u32
+    })
+}
+
+/// Clears the supervisor's own umask, so that what it creates for a tracee
+/// gets the mode the tracee's umask leaves ([`umask_of`]) and no other.
+///
+/// Called once the first tracee is forked.  What the supervisor creates for
+/// itself from then on names its mode, or goes through [`make_dirs`].
+pub fn clear_umask() {
+    launch_umask();
+    unsafe { libc::umask(0) };
+}
+
+/// The umask of thread `tid`, or the launch's where it cannot be read.
+///
+/// # Arguments
+/// * `tid` - Thread id.
+pub fn umask_of(tid: u32) -> u32 {
+    use std::io::Read;
+    // The second line of the file, after a name of at most 64 escaped bytes.
+    let mut head = [0u8; 256];
+    std::fs::File::open(format!("/proc/{tid}/status"))
+        .and_then(|mut f| f.read(&mut head))
+        .ok()
+        .and_then(|n| {
+            head[..n]
+                .split(|&b| b == b'\n')
+                .find_map(|l| l.strip_prefix(b"Umask:"))
+                .and_then(|v| u32::from_str_radix(std::str::from_utf8(v).ok()?.trim(), 8).ok())
+        })
+        .unwrap_or_else(launch_umask)
+}
+
+/// Creates `dir` and its missing parents with the mode the launch's umask gives a directory.
+///
+/// # Errors
+/// The `mkdir` error.
+pub fn make_dirs(dir: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o777 & !launch_umask())
+        .create(dir)
+}
+
 /// Logs to stderr when `verbose` is at least `level`.
 macro_rules! note {
     ($ctx:expr, $level:expr, $($arg:tt)*) => {
@@ -145,6 +199,27 @@ macro_rules! note {
     };
 }
 pub(crate) use note;
+
+#[cfg(test)]
+mod umask_tests {
+    use super::{launch_umask, umask_of};
+
+    #[test]
+    fn a_threads_umask_is_read_from_proc() {
+        assert_eq!(umask_of(std::process::id()), launch_umask());
+        let child = std::process::Command::new("/bin/sh")
+            .args(["-c", "umask 031; echo; read -r _"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn();
+        let mut child = child.unwrap();
+        std::io::Read::read_exact(child.stdout.as_mut().unwrap(), &mut [0]).unwrap();
+        assert_eq!(umask_of(child.id()), 0o031);
+        drop(child.stdin.take());
+        child.wait().unwrap();
+        assert_eq!(umask_of(u32::MAX >> 1), launch_umask(), "no such thread");
+    }
+}
 
 #[cfg(test)]
 mod private_dir_tests {

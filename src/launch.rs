@@ -330,6 +330,7 @@ pub fn run(config: Config) -> Result<i32, String> {
             libc::_exit(if e == libc::ENOENT { 127 } else { 126 });
         }
     }
+    crate::sys::clear_umask();
     unsafe { libc::close(sv[1]) };
     let listener = match recv_fd(sv[0]) {
         Some(fd) => fd,

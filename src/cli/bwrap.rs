@@ -385,13 +385,13 @@ fn apply_ops(
             }
             "--dir" | "--tmpfs" | "--mqueue" => {
                 let p = under_root_path(root, a(0));
-                fs::create_dir_all(&p).map_err(|e| usage(&op.option, a(0), e))?;
+                crate::sys::make_dirs(&p).map_err(|e| usage(&op.option, a(0), e))?;
                 set_mode(&p, op.perms.unwrap_or(0o755));
             }
             "--symlink" => {
                 let link = entry_under_root(root, a(1));
                 if let Some(parent) = link.parent() {
-                    let _ = fs::create_dir_all(parent);
+                    let _ = crate::sys::make_dirs(parent);
                 }
                 match fs::symlink_metadata(&link) {
                     Ok(m)
@@ -414,9 +414,9 @@ fn apply_ops(
                     .map_err(|e| CliError::Usage(format!("bwrap: {}: fd {fd}: {e}", op.option)))?;
                 let p = under_root_path(root, a(1));
                 if let Some(parent) = p.parent() {
-                    let _ = fs::create_dir_all(parent);
+                    let _ = crate::sys::make_dirs(parent);
                 }
-                let mode = op.perms.unwrap_or(0o666 & !umask());
+                let mode = op.perms.unwrap_or(0o666 & !crate::sys::launch_umask());
                 fs::OpenOptions::new()
                     .write(true)
                     .create(true)
@@ -581,15 +581,16 @@ fn ensure_mount_point(root: &Path, dest: &[u8], is_dir: bool) {
         return;
     }
     if is_dir {
-        let _ = fs::create_dir_all(&p);
+        let _ = crate::sys::make_dirs(&p);
     } else {
         if let Some(parent) = p.parent() {
-            let _ = fs::create_dir_all(parent);
+            let _ = crate::sys::make_dirs(parent);
         }
         let _ = fs::OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(false)
+            .mode(0o666 & !crate::sys::launch_umask())
             .open(&p);
     }
 }
@@ -663,12 +664,6 @@ fn os(b: &[u8]) -> &std::ffi::OsStr {
 
 fn set_mode(p: &Path, mode: u32) {
     let _ = fs::set_permissions(p, fs::Permissions::from_mode(mode));
-}
-
-fn umask() -> u32 {
-    let m = unsafe { libc::umask(0) };
-    unsafe { libc::umask(m) };
-    m as u32
 }
 
 fn usage(option: &str, path: &[u8], e: std::io::Error) -> CliError {

@@ -303,6 +303,7 @@ pub fn write_record(tgid: i32, plan: &ExecPlan, trapped: Option<&Trapped>) -> Re
         .write(true)
         .create(true)
         .truncate(true)
+        .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW)
         .open(dir.join(format!("r{tgid}")))
         .and_then(|mut f| f.write_all(&rec.bytes))

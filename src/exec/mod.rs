@@ -623,12 +623,12 @@ fn loader_alias(host_interp: &[u8], name: &[u8]) -> Option<Vec<u8>> {
         Ok(_) => {
             crate::sys::make_private_dir(aliases).ok()?;
             let _ = std::fs::remove_file(&link);
-            std::fs::create_dir_all(&dir).ok()?;
+            crate::sys::make_dirs(&dir).ok()?;
             std::os::unix::fs::symlink(std::ffi::OsStr::from_bytes(host_interp), &link).ok()?;
         }
         Err(_) => {
             crate::sys::make_private_dir(aliases).ok()?;
-            std::fs::create_dir_all(&dir).ok()?;
+            crate::sys::make_dirs(&dir).ok()?;
             if let Err(e) = std::os::unix::fs::symlink(std::ffi::OsStr::from_bytes(host_interp), &link)
                 && e.kind() != std::io::ErrorKind::AlreadyExists
             {

@@ -659,6 +659,9 @@ fn do_sockaddr(r: &Req, sockfd: i32, addr: u64, len: usize, connect: bool) -> Re
     let done = if connect {
         connect_waiting(r, new, sun_ptr, sun_len, nonblock)
     } else {
+        // The socket's file takes the mode of the socket itself without the caller's umask.
+        let mode = socket_mode(r.pid, sockfd) & !crate::sys::umask_of(r.pid);
+        unsafe { libc::fchmod(new, mode) };
         check(unsafe { libc::bind(new, sun_ptr, sun_len) } as i64).map(|_| ())
     };
     done.inspect_err(|_| unsafe {
@@ -747,6 +750,16 @@ fn signal_due(tid: u32) -> Option<i32> {
         1 => ERESTARTSYS,
         _ => libc::EINTR,
     })
+}
+
+/// Permission bits of a tracee's socket, which `fchmod` may have changed.
+///
+/// # Arguments
+/// * `tid` - Tracee thread id.
+/// * `fd` - Descriptor number in the tracee.
+fn socket_mode(tid: u32, fd: i32) -> u32 {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(format!("/proc/{tid}/fd/{fd}")).map_or(0o777, |m| m.mode() & 0o777)
 }
 
 /// Type and descriptor flags of a tracee's unix socket.

@@ -47,6 +47,11 @@ const RETRIES: u32 = 3;
 /// Largest extended attribute value or list we shuttle through.
 const XATTR_MAX: usize = 65536;
 
+/// Whether `open(2)` flags may make a file, whose mode argument then counts.
+fn creates(flags: i64) -> bool {
+    flags & libc::O_CREAT as i64 != 0 || flags & libc::O_TMPFILE as i64 == libc::O_TMPFILE as i64
+}
+
 /// `open(2)` flags that imply the caller intends to modify the file.
 ///
 /// `O_TMPFILE` is deliberately absent: its value includes the `O_DIRECTORY`
@@ -580,6 +585,7 @@ fn do_open(r: &Req, dirfd: i32, path: &[u8], path_addr: u64, flags: i64, mode: i
         let (dfd, c, nofollow) = resolved.at(!deref)?;
         let host_flags =
             (flags & !(libc::O_NOFOLLOW as i64)) | libc::O_CLOEXEC as i64 | nofollow_open_flag(nofollow);
+        let mode = if creates(flags) { created_mode(r, dfd, mode) } else { 0 };
         let fd = match check(unsafe { libc::syscall(libc::SYS_openat, dfd, c.as_ptr(), host_flags, mode) }) {
             // A symlink where the walk followed none: swapped in since.
             Err(libc::ELOOP) if deref && resolved.pinned() => return Err(RETRY),
@@ -819,6 +825,26 @@ fn readonly_memfd(name: &str, content: &[u8]) -> Result<i32> {
     Ok(ro)
 }
 
+/// The mode a file created in `parent` gets of the `mode` the tracee asked for: without its
+/// umask's bits, except in a directory with a default access control list, which stands in
+/// for the umask.
+///
+/// # Arguments
+/// * `r` - The notification.
+/// * `parent` - Descriptor of the directory, or `AT_FDCWD`.
+/// * `mode` - The mode argument.
+fn created_mode(r: &Req, parent: i32, mode: i64) -> i64 {
+    let mask = crate::sys::umask_of(r.pid) as i64;
+    if mode & mask & 0o777 == 0 {
+        return mode;
+    }
+    let dir = CString::new(format!("/proc/self/fd/{parent}")).unwrap();
+    let acl = c"system.posix_acl_default";
+    let has_acl =
+        parent >= 0 && unsafe { libc::getxattr(dir.as_ptr(), acl.as_ptr(), std::ptr::null_mut(), 0) } > 0;
+    if has_acl { mode } else { mode & !mask }
+}
+
 /// `openat2`: like `openat` with a `struct open_how`.
 fn do_openat2(r: &Req) -> Result<Outcome> {
     let path = r.path(1)?;
@@ -869,6 +895,10 @@ fn do_openat2(r: &Req) -> Result<Outcome> {
         let mut how = how;
         let host_flags = (flags & !(libc::O_NOFOLLOW as i64)) | nofollow_open_flag(nofollow);
         how[0..8].copy_from_slice(&(host_flags as u64).to_ne_bytes());
+        if creates(flags) {
+            let mode = i64::from_ne_bytes(how[8..16].try_into().unwrap());
+            how[8..16].copy_from_slice(&created_mode(r, dfd, mode).to_ne_bytes());
+        }
         if resolved.is_mount_point() {
             let resolve = u64::from_ne_bytes(how[16..24].try_into().unwrap());
             let keep = resolve & !(libc::RESOLVE_NO_SYMLINKS | libc::RESOLVE_NO_MAGICLINKS);
@@ -1390,6 +1420,7 @@ fn do_mkdir(r: &Req, dirfd: i32, path: &[u8], mode: i64) -> Result<Outcome> {
     r.valid()?;
     r.check_writable(&resolved)?;
     let (dfd, c, _) = resolved.at(true)?;
+    let mode = created_mode(r, dfd, mode);
     let rc = check(unsafe { libc::syscall(libc::SYS_mkdirat, dfd, c.as_ptr(), mode) });
     r.fs().flush_cache();
     Ok(Outcome::Value(rc))
@@ -1567,6 +1598,7 @@ fn do_mknod(r: &Req, dirfd: i32, path: &[u8], mode: i64, dev: i64) -> Result<Out
     r.valid()?;
     r.check_writable(&resolved)?;
     let (dfd, c, _) = resolved.at(true)?;
+    let mode = created_mode(r, dfd, mode);
     let rc = check(unsafe { libc::syscall(libc::SYS_mknodat, dfd, c.as_ptr(), mode, dev) });
     Ok(Outcome::Value(forgive_as_root(r, rc)))
 }
