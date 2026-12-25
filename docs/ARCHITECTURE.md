@@ -528,7 +528,10 @@ on by name to the binding's own descriptor, as PRoot resolves it lexically.
 The directory cache (`DirCache`) holds the `O_PATH` descriptors of canonical
 guest directories already walked, keyed by view, capped at 512 descriptors
 and flushed on every syscall that may replace a directory; a walk that began
-before a flush records nothing after it.  A lookup through
+before a flush records nothing after it.  A `chmod` that takes a search right from a
+directory flushes it too, and a directory reached from a descriptor or the working
+directory is kept apart from those walked from the root, since that says nothing of
+whether its parents may be searched.  A lookup through
 a cached entry lands in the directory the entry pinned, whatever the name
 points to now, so the stale answer a change made outside proot-next can give
 is that directory, never a path the kernel walks.  Without the cache
@@ -752,7 +755,10 @@ lookups.
 * A program the guest may run but not read is refused with `EACCES`: its interpreter cannot be
   read, and the kernel closes the memory of its process to the supervisor.
 * A lookup does not ask for search permission on a directory it leaves by
-  `..`.
+  `..`, and one through a cached directory misses an `fchmod` that closed a parent.
+* `fchmod`, `fchown`, `fsetxattr` and `fremovexattr` are held to a read-only binding of the first
+  launch, whose filter notifies them, but not to one that only a nested launch has; the file
+  attributes an `ioctl` sets (`chattr`) to neither.
 * A mount point left by a supervisor that was killed stays on a filesystem
   without user extended attributes; elsewhere the next launch removes it.
 * Kernel-level `/proc/<pid>/exe` names the loader alias; `readlink` is

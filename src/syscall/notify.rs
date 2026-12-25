@@ -423,11 +423,15 @@ fn dispatch(r: &Req, nr: i64) -> Result<Outcome> {
         READLINKAT => do_readlink(r, r.dirfd(0), &r.path(1)?, r.arg(2), r.arg(3) as usize),
         GETCWD => do_getcwd(r),
         UNAME => do_uname(r),
+        FCHOWN if r.view().fake_root => do_fchown(r),
+        FCHMOD | FCHOWN | FSETXATTR | FREMOVEXATTR => {
+            r.check_fd_writable(r.arg(0) as i32)?;
+            Ok(Outcome::Continue)
+        }
         // -0: the tracee is root as far as it can tell, with a virtual identity it can drop.
         // A nested view without -0 inside a launch with it is left to the kernel.
         GETUID | GETGID | GETEUID | GETEGID | GETRESUID | GETRESGID | SETUID | SETGID | SETREUID
         | SETREGID | SETRESUID | SETRESGID | SETFSUID | SETFSGID | SETGROUPS | GETGROUPS | CAPSET
-        | FCHOWN
             if !r.view().fake_root =>
         {
             Ok(Outcome::Continue)
@@ -437,7 +441,6 @@ fn dispatch(r: &Req, nr: i64) -> Result<Outcome> {
         SETGROUPS => do_setgroups(r),
         GETGROUPS => do_getgroups(r),
         CAPSET => Ok(Outcome::Value(Ok(0))),
-        FCHOWN => do_fchown(r),
         MKDIR => do_mkdir(r, libc::AT_FDCWD, &r.path(0)?, r.arg_i64(1)),
         MKDIRAT => do_mkdir(r, r.dirfd(0), &r.path(1)?, r.arg_i64(2)),
         RMDIR => do_unlink(r, libc::AT_FDCWD, &r.path(0)?, libc::AT_REMOVEDIR as i64),
@@ -1667,6 +1670,7 @@ fn do_getgroups(r: &Req) -> Result<Outcome> {
 
 /// `fchown` under `-0`: through the descriptor's `/proc` link; a refusal is forgiven.
 fn do_fchown(r: &Req) -> Result<Outcome> {
+    r.check_fd_writable(r.arg(0) as i32)?;
     let c = cstr(format!("/proc/{}/fd/{}", r.pid, r.arg(0) as i32).as_bytes())?;
     let rc = check(unsafe {
         libc::syscall(

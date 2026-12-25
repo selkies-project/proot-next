@@ -35,8 +35,8 @@ use crate::signals;
 use crate::state::Ctx;
 use crate::sys::{errno, strerror};
 use crate::syscall::{
-    DUMPABLE_SYSCALLS, NAMESPACE_FLAG_SYSCALLS, NO_PTRACE_SYSCALLS, NOTIFY_SYSCALLS, REFUSED_SYSCALLS,
-    TRACE_SYSCALLS, direct, nr,
+    DUMPABLE_SYSCALLS, HELD_READ_ONLY_SYSCALLS, NAMESPACE_FLAG_SYSCALLS, NO_PTRACE_SYSCALLS, NOTIFY_SYSCALLS,
+    REFUSED_SYSCALLS, TRACE_SYSCALLS, direct, nr,
 };
 use crate::tracee::ptrace;
 use crate::tracer;
@@ -201,6 +201,13 @@ fn supervise(config: Config) -> Result<i32, String> {
     }
     if ctx.config.fake_root {
         notify_list.extend_from_slice(crate::syscall::FAKE_ROOT_SYSCALLS);
+    }
+    if ctx.root.fs.bindings.iter().any(|b| b.read_only) {
+        let missing = HELD_READ_ONLY_SYSCALLS
+            .iter()
+            .filter(|nr| !notify_list.contains(nr));
+        let missing: Vec<i64> = missing.copied().collect();
+        notify_list.extend(missing);
     }
     let (native, compat) = (crate::abi::Abi::native(), crate::abi::Abi::compat());
     let (notify64, trace64) = (native.numbers_for(&notify_list), native.numbers_for(trace_list));

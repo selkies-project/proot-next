@@ -129,6 +129,13 @@ int main(int argc, char **argv) {
     IS(EROFS, openat(d, "none", O_CREAT | O_RDWR, 0600));
     IS(EROFS, futimens(f, NULL));
     IS(EROFS, syscall(SYS_fchownat, f, "", -1, -1, AT_EMPTY_PATH));
+    IS(EROFS, fchmod(f, 0600));
+    IS(EROFS, fchmod(d, 0700));
+    IS(EROFS, fchown(f, -1, -1));
+    IS(EROFS, fsetxattr(f, "user.a", "b", 1, 0));
+    IS(EROFS, fremovexattr(f, "user.a"));
+    IS(EBADF, fchmod(999, 0600));
+    IS(EBADF, fchown(999, -1, -1));
     IS(0, fchmod(w, 0600));
     IS(0, fchown(w, -1, -1));
     IS(0, fsync(w));

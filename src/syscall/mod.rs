@@ -73,6 +73,10 @@ pub const FAKE_ROOT_SYSCALLS: &[i64] = &[
     SETRESGID, SETFSUID, SETFSGID, SETGROUPS, GETGROUPS, CAPSET, FCHOWN,
 ];
 
+/// Changes to what a descriptor is open on that need no right to write, notified in a launch
+/// with a read-only binding: the kernel, which knows of none, would make them there.
+pub const HELD_READ_ONLY_SYSCALLS: &[i64] = &[FCHMOD, FCHOWN, FSETXATTR, FREMOVEXATTR];
+
 /// Syscalls served through notification instead of a ptrace stop when
 /// there is no ptrace: the trace tier plus `fchdir` (the working directory
 /// is virtual then) and the `clone` family (the child's state is snapshotted

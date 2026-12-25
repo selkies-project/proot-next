@@ -566,6 +566,44 @@ mod tests {
         run_args(prog, arch, nr, [0; 6])
     }
 
+    /// Every list a launch can ask for fits the program at once: its jumps are eight bits wide.
+    #[test]
+    fn the_largest_filter_fits() {
+        use crate::syscall::*;
+        let mut lists: Vec<i64> = [NOTIFY_SYSCALLS, FAKE_ROOT_SYSCALLS, HELD_READ_ONLY_SYSCALLS].concat();
+        lists.push(nr::UNAME);
+        lists.sort_unstable();
+        lists.dedup();
+        for (abi64, abi32) in [(Abi::X86_64, Abi::I386), (Abi::Aarch64, Abi::Arm)] {
+            for tier in [NO_PTRACE_SYSCALLS, TRACE_SYSCALLS] {
+                let numbers = |abi: Abi, list: &[i64]| abi.numbers_for(list);
+                let (n64, n32) = (numbers(abi64, &lists), numbers(abi32, &lists));
+                let (t64, t32) = (numbers(abi64, tier), numbers(abi32, tier));
+                let (d64, d32) = (
+                    numbers(abi64, DUMPABLE_SYSCALLS),
+                    numbers(abi32, DUMPABLE_SYSCALLS),
+                );
+                let (r64, r32) = (numbers(abi64, REFUSED_SYSCALLS), numbers(abi32, REFUSED_SYSCALLS));
+                let ns: &[i64] = &[1, 2];
+                let table = |abi, notify, trace, refused, dumpable| Table {
+                    abi,
+                    notify,
+                    trace,
+                    ns_flags: ns,
+                    refused,
+                    dumpable,
+                };
+                let p = build(
+                    &table(abi64, &n64, &t64, &r64, &d64),
+                    &table(abi32, &n32, &t32, &r32, &d32),
+                    false,
+                );
+                let audit = abi32.audit();
+                assert_eq!(run(&p, audit, n32[n32.len() - 1] as u32), SECCOMP_RET_USER_NOTIF);
+            }
+        }
+    }
+
     /// The calls that would reach the host's paths untranslated are refused on every ABI and in
     /// every mode, x32's numbers with them, and their neighbors are not.
     #[test]
