@@ -471,6 +471,43 @@ fn programs_keep_their_name() {
     assert_eq!(stdout(&o), "sleep");
 }
 
+/// A static program goes by the name it was started by too, where that is a symlink's or a
+/// script's, and not its file's.
+#[test]
+fn static_programs_keep_the_name_they_were_started_by() {
+    if no_ptrace_suite() {
+        return;
+    }
+    let tmp = tmpdir("static-name");
+    let d = tmp.path();
+    std::fs::write(
+        d.join("comm.c"),
+        "#include <stdio.h>\nint main(void){char b[64];FILE*f=fopen(\"/proc/self/comm\",\"r\");\
+         return !(f&&fgets(b,64,f)&&printf(\"%s\",b));}\n",
+    )
+    .unwrap();
+    let cc = Command::new("cc")
+        .args(["-static", "-o"])
+        .args([d.join("file"), d.join("comm.c")])
+        .status();
+    if !cc.is_ok_and(|s| s.success()) {
+        eprintln!("skipping: no static libc");
+        return;
+    }
+    std::os::unix::fs::symlink("file", d.join("link")).unwrap();
+    std::fs::write(d.join("script"), format!("#!{}\n", d.join("file").display())).unwrap();
+    chmod_x(&d.join("script"));
+    let at = d.display();
+    let script = format!("{at}/file; {at}/link; {at}/script");
+    let o = run(&["-r", "/", "-b", "/etc:/pn-x", "/bin/sh", "-c", &script]);
+    assert_eq!(
+        stdout(&o),
+        "file\nlink\nscript",
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+}
+
 #[test]
 fn execs_carry_arguments_and_environment_entries_longer_than_a_path() {
     let p = proot();

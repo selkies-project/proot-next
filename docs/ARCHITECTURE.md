@@ -643,7 +643,9 @@ the kernel would set it, a script keeping its own name, and
 `pgrep -f` see the argv the tracee passed.  The guest path of the program is
 remembered per process so `readlink(/proc/self/exe)` is answered truthfully.
 Known gap: the kernel's own notion of the exe, seen from outside the guest,
-is the alias.
+is the alias.  A static program the kernel loads itself; with ptrace it is
+reached through such an alias where its file has another name than it was
+started by, without ptrace it goes by the file's name.
 
 ## Looking like nothing is there
 

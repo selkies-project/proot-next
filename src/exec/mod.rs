@@ -523,7 +523,7 @@ pub fn handle_execve(ctx: &Ctx, regs: &Regs) -> Result<Answer> {
             ctx.mem.read_ptr_array_sized(pid, argv, MAX_ARGV, ptr_size)?
         };
         tail.drain(..tail.len().min(1));
-        (plan.exec_path, plan.argv, tail)
+        (named_path(&plan), plan.argv, tail)
     };
     Ok(Answer::Instead(
         exe,
@@ -535,6 +535,18 @@ pub fn handle_execve(ctx: &Ctx, regs: &Regs) -> Result<Answer> {
             ptr_size,
         },
     ))
+}
+
+/// The path to exec a plan by at the ptrace stop: that of a program the kernel loads itself, a
+/// static one, through an alias where it would take another name from it than the program was
+/// asked for by, a symlink's or a script's.  The exec stop sees what the alias led to.
+fn named_path(plan: &ExecPlan) -> Vec<u8> {
+    let base = |p: &[u8]| p.rsplit(|&b| b == b'/').next().map(<[u8]>::to_vec);
+    let name = exec_name(&plan.user_path, &plan.guest_prog);
+    if !plan.understood || plan.exec_path != plan.host_prog || base(name) == base(&plan.host_prog) {
+        return plan.exec_path.clone();
+    }
+    loader_alias(&plan.host_prog, name).unwrap_or_else(|| plan.exec_path.clone())
 }
 
 /// An exec to be made with another path and vector than the tracee's.
