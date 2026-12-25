@@ -181,19 +181,15 @@ except OSError: print(\"locked\")"; wait'
 c 'lock-file missing' '$B $S --lock-file /nosuch true'
 c 'stdin closed' '$B $S sh -c "[ -e /proc/self/fd/0 ] && echo open || echo closed" <&-'
 
-# seccomp.
-P='import struct,sys
-def prog(nr, err): return struct.pack("HBBI", 0x20, 0, 0, 0) + struct.pack("HBBI", 0x15, 0, 1, nr) + struct.pack("HBBI", 6, 0, 0, 0x50000 | err) + struct.pack("HBBI", 6, 0, 0, 0x7fff0000)
-sys.stdout.buffer.write(prog(int(sys.argv[1]), int(sys.argv[2])))'
-export P
-c 'seccomp denies' 'python3 -c "$P" 90 13 > p; $B $S --bind src /x --seccomp 9 chmod 700 /x/a 9< p'
-c 'seccomp twice' 'python3 -c "$P" 90 13 > p; python3 -c "$P" 82 13 > q; $B $S --bind src /x --seccomp 8 --seccomp 9 sh -c "chmod 700 /x/a; echo \$?" 8< p 9< q'
-c 'add-seccomp-fd twice' 'python3 -c "$P" 90 13 > p; python3 -c "$P" 161 7 > q; $B $S --bind src /x --add-seccomp-fd 8 --add-seccomp-fd 9 python3 -c "import os
+# seccomp; $DENY writes a program that fails one syscall with an errno.
+c 'seccomp denies' '$DENY 90 13 > p; $B $S --bind src /x --seccomp 9 chmod 700 /x/a 9< p'
+c 'seccomp twice' '$DENY 90 13 > p; $DENY 82 13 > q; $B $S --bind src /x --seccomp 8 --seccomp 9 sh -c "chmod 700 /x/a; echo \$?" 8< p 9< q'
+c 'add-seccomp-fd twice' '$DENY 90 13 > p; $DENY 161 7 > q; $B $S --bind src /x --add-seccomp-fd 8 --add-seccomp-fd 9 python3 -c "import os
 for f in (lambda: os.chmod(\"/x/a\", 0o700), lambda: os.chroot(\"/\")):
   try: f(); print(\"ok\")
   except OSError as e: print(e.errno)" 8< p 9< q'
-c 'seccomp and add-seccomp-fd' 'python3 -c "$P" 90 13 > p; $B $S --seccomp 8 --add-seccomp-fd 9 true 8< p 9< p'
-c 'add-seccomp-fd and seccomp' 'python3 -c "$P" 90 13 > p; $B $S --add-seccomp-fd 8 --seccomp 9 true 8< p 9< p'
+c 'seccomp and add-seccomp-fd' '$DENY 90 13 > p; $B $S --seccomp 8 --add-seccomp-fd 9 true 8< p 9< p'
+c 'add-seccomp-fd and seccomp' '$DENY 90 13 > p; $B $S --add-seccomp-fd 8 --seccomp 9 true 8< p 9< p'
 c 'seccomp of a bad length' 'echo > p; $B $S --seccomp 9 true 9< p'
 c 'seccomp of an invalid program' 'head -c 16 /dev/zero > p; $B $S --seccomp 9 true 9< p'
 c 'seccomp of an empty program' '$B $S --seccomp 9 echo ran 9< /dev/null'

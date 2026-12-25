@@ -36,6 +36,14 @@ fixture() {
 S="--ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib64 /lib64 --proc /proc"
 export S
 
+cat > "$top/deny.py" << 'PY'
+import struct, sys
+nr, err = int(sys.argv[1]), int(sys.argv[2])
+ops = (0x20, 0, 0, 0), (0x15, 0, 1, nr), (6, 0, 0, 0x50000 | err), (6, 0, 0, 0x7FFF0000)
+sys.stdout.buffer.write(b"".join(struct.pack("HBBI", *op) for op in ops))
+PY
+export DENY="python3 $top/deny.py"
+
 run() {  # run BWRAP BODY OUT [OUTER...]
     local b=$1 body=$2 out=$3
     shift 3
@@ -63,6 +71,7 @@ c() {  # c NAME BODY
     [ -n "${QUIET:-}" ] || diff -u --label bubblewrap --label proot-next "$top/real" "$top/ours" | sed 's/^/        /'
 }
 
+# shellcheck source=scripts/bwrap-diff-cases.sh
 . "$(dirname "$(readlink -f "$0")")/bwrap-diff-cases.sh"
 echo "$same the same, $differ different, $known different by design"
 [ "$differ" = 0 ]
