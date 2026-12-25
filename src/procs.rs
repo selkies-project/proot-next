@@ -17,7 +17,7 @@
 //! the wrong process for longer than that.
 
 use crate::fs::canon::fd_path;
-use crate::fs::translate::{Base, detranslate_path, read_link, split_deleted};
+use crate::fs::translate::{Base, detranslate_path, read_link, unmarked};
 use crate::state::View;
 use crate::sys::{Result, errno};
 use crate::syscall::rewrites::{Place, Rewrites};
@@ -111,7 +111,7 @@ impl Cwd {
             };
         };
         let link = read_link(fd_path(dir).as_bytes()).unwrap_or_else(|_| entered.clone());
-        let (host, removed) = split_deleted(link);
+        let (host, removed) = unmarked(fd_path(dir).as_bytes(), link);
         Base {
             guest: if host == *entered {
                 self.guest.clone()

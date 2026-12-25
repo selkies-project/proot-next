@@ -345,6 +345,16 @@ static void a_name_that_ends_as_a_removed_ones_link(const char *top) {
     SAY(syscall(SYS_getcwd, buf, sizeof buf));
     if (chdir(top))
         exit(3);
+    // Removed, beside another that has the name its link shows.
+    mkdir("beside", 0755);
+    mkdir("beside (deleted)", 0755);
+    put("beside (deleted)/x", 'b');
+    if (chdir("beside") || rmdir("../beside"))
+        exit(3);
+    SAY(syscall(SYS_getcwd, buf, sizeof buf));
+    HOLDS(open("x", O_RDONLY));
+    if (chdir(top))
+        exit(3);
 }
 
 // Opened for both, or without waiting for the other end.
