@@ -183,7 +183,7 @@ impl Fs {
     /// * `cache` - Directory cache shared with the supervisor's other views.
     pub fn with_cache(config: &Config, procs: Arc<ProcTable>, cache: Arc<DirCache>) -> Fs {
         let root = resolve_host(&config.root);
-        let mut bindings: Vec<Binding> = config
+        let bindings: Vec<Binding> = config
             .bindings
             .iter()
             .map(|b| Binding {
@@ -192,12 +192,34 @@ impl Fs {
                 read_only: b.read_only,
             })
             .collect();
+        let mut fs = Fs::of(root, bindings, procs, cache);
+        fs.canonicalize_bindings();
+        fs.proc_is_host = fs.substitute_guest_to_host(b"/proc") == b"/proc";
+        fs
+    }
+
+    /// Builds the view from a table that holds real host paths and canonical guest paths
+    /// already, without a walk for each: what [`crate::cli::layout`] does for every mount of a
+    /// command line, on all those before it.
+    ///
+    /// # Arguments
+    /// * `config` - The root and bindings, in the order they were made.
+    pub fn settled(config: Config) -> Fs {
+        Fs::of(
+            config.root,
+            config.bindings,
+            Arc::new(ProcTable::new(false)),
+            Arc::new(DirCache::new()),
+        )
+    }
+
+    fn of(root: Vec<u8>, mut bindings: Vec<Binding>, procs: Arc<ProcTable>, cache: Arc<DirCache>) -> Fs {
         // Stable sort: longer guest prefix first, later command-line entries first on ties.
         bindings.reverse();
         bindings.sort_by_key(|b| std::cmp::Reverse(b.guest.len()));
         let identity = root == b"/" && bindings.iter().all(|b| b.host == b.guest);
         let pins = bindings.iter().map(|b| Pin::new(b.host.clone())).collect();
-        let mut fs = Fs {
+        Fs {
             root_pin: Pin::new(root.clone()),
             root,
             bindings,
@@ -207,10 +229,7 @@ impl Fs {
             id: NEXT_VIEW_ID.fetch_add(1, Ordering::Relaxed),
             cache,
             procs,
-        };
-        fs.canonicalize_bindings();
-        fs.proc_is_host = fs.substitute_guest_to_host(b"/proc") == b"/proc";
-        fs
+        }
     }
 
     /// Rewrites every binding's guest path to the canonical form lookups use.

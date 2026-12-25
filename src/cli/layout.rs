@@ -12,7 +12,7 @@
 use super::host::Host;
 use crate::config::{Binding, Config};
 use crate::fs::Fs;
-use crate::fs::binding::is_prefix;
+use crate::fs::binding::{is_prefix, resolve_host};
 use crate::fs::canon::Resolved;
 use crate::fs::translate::translate;
 use crate::sys::{Errno, Result, check, errno, strerror};
@@ -55,6 +55,7 @@ impl<'a> Layout<'a> {
     /// * `host` - The process the command line is interpreted for.
     /// * `dir` - A private directory for what the operations mount.
     pub fn new(config: &'a mut Config, host: &'a dyn Host, dir: PathBuf) -> Layout<'a> {
+        config.root = resolve_host(&config.root);
         Layout {
             config,
             host,
@@ -76,7 +77,7 @@ impl<'a> Layout<'a> {
                 ..Config::default()
             };
             host.carry(&mut now);
-            Fs::new(&now)
+            Fs::settled(now)
         })
     }
 
@@ -216,7 +217,7 @@ impl<'a> Layout<'a> {
         };
         self.config.bindings.retain(|b| !is_prefix(&guest, &b.guest));
         self.config.bindings.push(Binding {
-            host: source,
+            host: resolve_host(&source),
             guest,
             read_only,
         });
