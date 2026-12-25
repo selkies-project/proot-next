@@ -59,6 +59,11 @@ fn temporary(flags: i64) -> bool {
     flags & libc::O_TMPFILE as i64 == libc::O_TMPFILE as i64
 }
 
+/// Whether they make one that could not be written, which the kernel refuses before a look.
+fn temporary_for_reading(flags: i64) -> bool {
+    temporary(flags) && flags & libc::O_ACCMODE as i64 == libc::O_RDONLY as i64
+}
+
 /// Whether `open(2)` flags ask for a file that was not there.
 fn exclusive(flags: i64) -> bool {
     let both = (libc::O_CREAT | libc::O_EXCL) as i64;
@@ -69,6 +74,9 @@ fn exclusive(flags: i64) -> bool {
 fn writes(flags: i64) -> bool {
     flags & (libc::O_ACCMODE | libc::O_TRUNC) as i64 != 0
 }
+
+/// The `AT_*` flags the walk answers.
+const AT_FLAGS: i32 = libc::AT_SYMLINK_NOFOLLOW | libc::AT_EMPTY_PATH;
 
 /// `IN_DONT_FOLLOW` for `inotify_add_watch(2)`.
 const IN_DONT_FOLLOW: u64 = 0x0200_0000;
@@ -520,6 +528,18 @@ fn other_flags(flags: i64, answered: i32) -> i64 {
     flags as i32 as i64 & !(answered as i64)
 }
 
+/// The errno of a lookup that failed, or `EINVAL` for `flags` the kernel refuses before it looks
+/// anything up.  What is found is left to the kernel, which may know more flags than `known`.
+fn flags_first<T>(looked: Result<T>, flags: i64, known: i32) -> Result<T> {
+    looked.map_err(|e| {
+        if other_flags(flags, known) == 0 {
+            e
+        } else {
+            libc::EINVAL
+        }
+    })
+}
+
 /// Reads all of an open descriptor without taking ownership of it.
 fn read_all(fd: i32) -> Result<Vec<u8>> {
     let file = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(fd) });
@@ -738,6 +758,9 @@ fn do_open(r: &Req, dirfd: i32, path: &[u8], path_addr: u64, flags: i64, mode: i
     let flags = r.abi.open_flags_to_host(flags);
     if flags & libc::O_PATH as i64 != 0 && r.ctx.no_ptrace {
         return direct::do_open_path(r, dirfd, path, path_addr, flags);
+    }
+    if temporary_for_reading(flags) {
+        return Err(libc::EINVAL);
     }
     refuse_directory_name(r, dirfd, path, flags)?;
     let deref = flags & libc::O_NOFOLLOW as i64 == 0 && !exclusive(flags);
@@ -1069,15 +1092,22 @@ fn do_openat2(r: &Req) -> Result<Outcome> {
     const WALKED: u64 = SCOPED | libc::RESOLVE_NO_SYMLINKS | libc::RESOLVE_NO_MAGICLINKS;
     let path = r.path(1)?;
     let [flags, mode, resolve] = open_how(r)?;
-    if resolve & SCOPED == SCOPED {
+    let unknown = flags & !0xffff_ffff;
+    let mut flags = r.abi.open_flags_to_host((flags & 0xffff_ffff) as i64);
+    let limits = WALKED | libc::RESOLVE_NO_XDEV | libc::RESOLVE_CACHED;
+    let permissions = if creates(flags) { 0o7777 } else { 0 };
+    if resolve & SCOPED == SCOPED
+        || resolve & !limits != 0
+        || unknown != 0
+        || mode & !permissions != 0
+        || temporary_for_reading(flags)
+    {
         return Err(libc::EINVAL);
     }
     // Asks for an answer from the kernel's cache alone, which it may always decline.
     if resolve & libc::RESOLVE_CACHED != 0 {
         return Err(libc::EAGAIN);
     }
-    let unknown = flags & !0xffff_ffff;
-    let mut flags = r.abi.open_flags_to_host((flags & 0xffff_ffff) as i64);
     let mut stands_in = false;
     if flags & libc::O_PATH as i64 != 0 {
         // An O_PATH descriptor cannot be injected; ENOSYS makes callers fall
@@ -1094,7 +1124,6 @@ fn do_openat2(r: &Req) -> Result<Outcome> {
     let deref = flags & libc::O_NOFOLLOW as i64 == 0 && !exclusive(flags);
     // A lookup the caller restricted keeps its own path, which an alias would take outside it.
     let path_addr = (resolve == 0 && !stands_in).then(|| r.arg(1));
-    let makes = creates(flags);
     retrying(|| {
         let resolved = r.translate_within(r.dirfd(0), &path, deref, resolve | creating(flags))?;
         r.valid()?;
@@ -1108,17 +1137,15 @@ fn do_openat2(r: &Req) -> Result<Outcome> {
             | nofollow_open_flag(nofollow);
         let mode = if creates(flags) {
             created_mode(r, dfd, &c, flags, mode as i64) as u64
-        } else if makes {
+        } else {
             // What is there already is opened without the flag, and the kernel takes no mode then.
             0
-        } else {
-            mode
         };
         let mut limits = resolve & !WALKED;
         if resolved.is_mount_point() {
             limits &= !libc::RESOLVE_NO_XDEV;
         }
-        let how: [u64; 3] = [host_flags as u64 | unknown, mode, limits];
+        let how: [u64; 3] = [host_flags as u64, mode, limits];
         let fd = match check(unsafe {
             libc::syscall(libc::SYS_openat2, dfd, c.as_ptr(), how.as_ptr(), 24usize)
         }) {
@@ -1143,8 +1170,9 @@ fn do_stat(r: &Req, dirfd: i32, path: &[u8], buf: u64, flags: i64) -> Result<Out
     if targets_fd(path, flags) {
         return Ok(Outcome::Continue);
     }
+    let known = AT_FLAGS | libc::AT_NO_AUTOMOUNT | libc::AT_STATX_SYNC_TYPE;
     let st = retrying(|| {
-        let resolved = r.translate(dirfd, path, follow(flags))?;
+        let resolved = flags_first(r.translate(dirfd, path, follow(flags)), flags, known)?;
         r.valid()?;
         let (dfd, c, nofollow) = resolved.at(!follow(flags))?;
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
@@ -1183,6 +1211,7 @@ fn do_stat(r: &Req, dirfd: i32, path: &[u8], buf: u64, flags: i64) -> Result<Out
 /// `statx`: fill a 256-byte `struct statx` in the tracee.
 fn do_statx(r: &Req) -> Result<Outcome> {
     const STATX_TYPE: u32 = 0x1;
+    const STATX_RESERVED: i32 = i32::MIN;
     let flags = r.arg_i64(2);
     if r.arg(1) == 0 {
         return Ok(Outcome::Continue);
@@ -1191,8 +1220,13 @@ fn do_statx(r: &Req) -> Result<Outcome> {
     if targets_fd(&path, flags) {
         return Ok(Outcome::Continue);
     }
+    let both = libc::AT_STATX_SYNC_TYPE as i64;
+    if flags & both == both || r.arg(3) as i32 & STATX_RESERVED != 0 {
+        return Err(libc::EINVAL);
+    }
+    let known = AT_FLAGS | libc::AT_NO_AUTOMOUNT | libc::AT_STATX_SYNC_TYPE;
     let mut st = retrying(|| {
-        let resolved = r.translate(r.dirfd(0), &path, follow(flags))?;
+        let resolved = flags_first(r.translate(r.dirfd(0), &path, follow(flags)), flags, known)?;
         r.valid()?;
         let (dfd, c, nofollow) = resolved.at(!follow(flags))?;
         let mut st = [0u8; 256];
@@ -1257,11 +1291,15 @@ fn do_statfs(r: &Req) -> Result<Outcome> {
 
 /// `access`/`faccessat`/`faccessat2`.
 fn do_access(r: &Req, dirfd: i32, path: &[u8], mode: i64, flags: i64) -> Result<Outcome> {
-    let resolved = if flags & libc::AT_EMPTY_PATH as i64 != 0 {
-        r.translate_or_dirfd(dirfd, path, follow(flags))?
+    if mode as i32 & !(libc::R_OK | libc::W_OK | libc::X_OK) != 0 {
+        return Err(libc::EINVAL);
+    }
+    let looked = if flags & libc::AT_EMPTY_PATH as i64 != 0 {
+        r.translate_or_dirfd(dirfd, path, follow(flags))
     } else {
-        r.translate(dirfd, path, follow(flags))?
+        r.translate(dirfd, path, follow(flags))
     };
+    let resolved = flags_first(looked, flags, AT_FLAGS | libc::AT_EACCESS)?;
     r.valid()?;
     let (dfd, c, nofollow) = resolved.at(!follow(flags))?;
     let answered = libc::AT_SYMLINK_NOFOLLOW | libc::AT_EMPTY_PATH;
@@ -1687,7 +1725,7 @@ fn do_unlink(r: &Req, dirfd: i32, path: &[u8], flags: i64) -> Result<Outcome> {
     } else {
         [libc::EISDIR; 2]
     };
-    let entry = r.entry(dirfd, path, dots)?;
+    let entry = flags_first(r.entry(dirfd, path, dots), flags, libc::AT_REMOVEDIR)?;
     r.valid()?;
     r.check_writable(&entry.resolved)?;
     if entry.resolved.is_mount_point() {
@@ -1702,17 +1740,22 @@ fn do_unlink(r: &Req, dirfd: i32, path: &[u8], flags: i64) -> Result<Outcome> {
 /// `rename`/`renameat`/`renameat2`.  A mount point of the view is busy, as a
 /// mount point is.
 fn do_rename(r: &Req, olddirfd: i32, old: &[u8], newdirfd: i32, new: &[u8], flags: i64) -> Result<Outcome> {
+    let known = (libc::RENAME_NOREPLACE | libc::RENAME_EXCHANGE | libc::RENAME_WHITEOUT) as i32;
+    let alone = (libc::RENAME_NOREPLACE | libc::RENAME_WHITEOUT) as i64;
+    if flags & libc::RENAME_EXCHANGE as i64 != 0 && flags & alone != 0 {
+        return Err(libc::EINVAL);
+    }
     // Both directories are looked up before a name in either is judged.
     let from = r.entry(olddirfd, old, [libc::EBUSY; 2]);
     if let Err(e) = from
         && e != libc::EBUSY
     {
-        return Err(e);
+        return flags_first(Err(e), flags, known);
     }
     let taken = flags & libc::RENAME_NOREPLACE as i64 != 0;
     let to = r.entry(newdirfd, new, [if taken { libc::EEXIST } else { libc::EBUSY }; 2]);
     let (from, to) = match (from, to) {
-        (_, Err(e)) if e != libc::EBUSY && e != libc::EEXIST => return Err(e),
+        (_, Err(e)) if e != libc::EBUSY && e != libc::EEXIST => return flags_first(Err(e), flags, known),
         (from, to) => (from?, to?),
     };
     r.valid()?;
@@ -1732,15 +1775,17 @@ fn do_rename(r: &Req, olddirfd: i32, old: &[u8], newdirfd: i32, new: &[u8], flag
 /// descriptor via its `/proc` entry.  The walk followed the old side when
 /// asked to, so the kernel is never asked to follow it again.
 fn do_link(r: &Req, olddirfd: i32, old: &[u8], newdirfd: i32, new: &[u8], flags: i64) -> Result<Outcome> {
+    let known = libc::AT_SYMLINK_FOLLOW | libc::AT_EMPTY_PATH;
     let from = if targets_fd(old, flags) {
         None
     } else {
-        let from = r.translate(olddirfd, old, flags & libc::AT_SYMLINK_FOLLOW as i64 != 0)?;
-        // What is linked is looked up, and missed, before where it goes.
-        from.mode_nofollow()?;
-        Some(from)
+        let from = r
+            .translate(olddirfd, old, flags & libc::AT_SYMLINK_FOLLOW as i64 != 0)
+            // What is linked is looked up, and missed, before where it goes.
+            .and_then(|from| from.mode_nofollow().map(|_| from));
+        Some(flags_first(from, flags, known)?)
     };
-    let to = r.entry(newdirfd, new, [libc::EEXIST; 2])?;
+    let to = flags_first(r.entry(newdirfd, new, [libc::EEXIST; 2]), flags, known)?;
     r.valid()?;
     r.check_creatable(&to.resolved)?;
     // A read-only binding is a mount of its own, which no link leaves: what it
@@ -1773,7 +1818,7 @@ fn do_link(r: &Req, olddirfd: i32, old: &[u8], newdirfd: i32, new: &[u8], flags:
         }
     };
     let (dfn, cn) = to.at()?;
-    let host_flags = host_flags | other_flags(flags, libc::AT_SYMLINK_FOLLOW | libc::AT_EMPTY_PATH);
+    let host_flags = host_flags | other_flags(flags, known);
     let rc =
         check(unsafe { libc::syscall(libc::SYS_linkat, dfo, co.as_ptr(), dfn, cn.as_ptr(), host_flags) });
     r.fs().flush_cache();
@@ -1832,7 +1877,7 @@ fn do_chown(r: &Req, dirfd: i32, path: &[u8], uid: i64, gid: i64, flags: i64) ->
         r.check_fd_writable(dirfd)?;
         return Ok(Outcome::Continue);
     }
-    let resolved = r.translate(dirfd, path, follow(flags))?;
+    let resolved = flags_first(r.translate(dirfd, path, follow(flags)), flags, AT_FLAGS)?;
     r.valid()?;
     r.check_writable(&resolved)?;
     let (dfd, c, nofollow) = resolved.at(!follow(flags))?;
@@ -1860,6 +1905,9 @@ fn do_truncate(r: &Req) -> Result<Outcome> {
         _ if r.abi.ptr_size() == 4 => r.arg(1) as i32 as i64,
         _ => r.arg_i64(1),
     };
+    if len < 0 {
+        return Err(libc::EINVAL);
+    }
     let rc = retrying(|| {
         let resolved = r.translate(libc::AT_FDCWD, &path, true)?;
         r.valid()?;
@@ -1933,7 +1981,12 @@ fn do_utimensat(r: &Req) -> Result<Outcome> {
         return Ok(Outcome::Continue);
     }
     let times = timespecs_from_tracee(r, r.arg(2))?;
-    let resolved = r.translate(r.dirfd(0), &path, follow(flags))?;
+    let omitted = |part: &[u8]| part == libc::UTIME_OMIT.to_ne_bytes();
+    if times.is_some_and(|t| omitted(&t[8..16]) && omitted(&t[24..32])) {
+        // Nothing to do, and the kernel does not even look the path up.
+        return Ok(Outcome::Value(Ok(0)));
+    }
+    let resolved = flags_first(r.translate(r.dirfd(0), &path, follow(flags)), flags, AT_FLAGS)?;
     r.valid()?;
     Ok(Outcome::Value(host_utimensat(
         r,
