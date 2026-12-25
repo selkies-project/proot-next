@@ -430,6 +430,9 @@ pub enum Answer {
     AsAsked(Exe),
     /// It is made with another path and vector.
     Instead(Exe, Rewritten),
+    /// It is asked again in a moment: what it needs is still being written, by a process that
+    /// may need the tracer for it.
+    Later,
 }
 
 /// The program an exec replaces the process's with.
@@ -483,7 +486,10 @@ pub fn handle_execve(ctx: &Ctx, regs: &Regs) -> Result<Answer> {
         envp: regs.arg(argv_idx + 1),
         ptr_size,
     };
-    let plan = plan(ctx, pid, named, argv, env)?;
+    let plan = match plan(ctx, pid, named, argv, env) {
+        Err(nested::NOT_YET) => return Ok(Answer::Later),
+        plan => plan?,
+    };
     if named.is_check() {
         return Ok(Answer::Checked);
     }

@@ -314,6 +314,8 @@ struct Execs {
     scratch: Scratch,
     /// Threads mapping an area in place of the exec they made, with their registers at its entry.
     mapping: HashMap<i32, (Regs, Rewritten)>,
+    /// Threads waiting a moment in place of the exec they made, with their registers at its entry.
+    waiting: HashMap<i32, Regs>,
     /// Threads sent back to make the exec again, with the path and vector it now names.
     ready: HashMap<i32, [u64; 3]>,
     /// The program each thread's exec under way loads.
@@ -357,6 +359,15 @@ impl Execs {
                 self.loading.insert(regs.pid(), exe);
                 self.place(ctx, regs, exec)
             }
+            Answer::Later => {
+                let entry = regs.clone();
+                regs.pause_instead();
+                if let Err(e) = regs.commit() {
+                    note!(ctx, 1, "pid {}: setregs: {}", regs.pid(), strerror(e));
+                }
+                self.waiting.insert(entry.pid(), entry);
+                true
+            }
         }
     }
 
@@ -388,9 +399,19 @@ impl Execs {
         true
     }
 
-    /// Serves the return of the `mmap` thread `pid` made: writes the exec there and sends the
-    /// thread back to make it, or fails the exec.
+    /// Serves the return of the syscall thread `pid` made in place of an exec.  After the wait it
+    /// is sent back to make the exec; after the `mmap` the exec is written there first, or fails.
     fn mapped(&mut self, ctx: &Ctx, pid: i32) {
+        if let Some(entry) = self.waiting.remove(&pid) {
+            let again = Regs::fetch(pid).and_then(|mut regs| {
+                regs.make_again(&entry);
+                regs.commit()
+            });
+            if let Err(e) = again {
+                note!(ctx, 1, "pid {pid}: exec: {}", strerror(e));
+            }
+            return;
+        }
         let Some((mut entry, exec)) = self.mapping.remove(&pid) else {
             return;
         };
@@ -435,6 +456,9 @@ impl Execs {
     /// Forgets a thread or process that is gone, or whose memory an exec replaced.
     fn gone(&mut self, pid: i32) {
         self.mapping.remove(&pid);
+        if self.waiting.remove(&pid).is_some() {
+            crate::exec::nested::forget_partial(pid as u32);
+        }
         self.ready.remove(&pid);
         self.loading.remove(&pid);
         self.scratch.release(pid);

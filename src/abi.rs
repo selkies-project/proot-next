@@ -78,6 +78,16 @@ impl Abi {
         }
     }
 
+    /// A syscall that waits a moment and touches no memory, with its first three arguments:
+    /// `poll` of nothing for 5 ms, or where only `ppoll` is to be had, `sched_yield`.
+    pub fn pause(self) -> (i64, [u64; 3]) {
+        match self {
+            Abi::X86_64 => (7, [0, 0, 5]),
+            Abi::I386 | Abi::Arm => (168, [0, 0, 5]),
+            Abi::Aarch64 => (124, [0; 3]),
+        }
+    }
+
     /// Maps a syscall number of this ABI onto the canonical (x86_64) number.
     ///
     /// # Arguments

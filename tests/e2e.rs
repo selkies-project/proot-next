@@ -972,6 +972,23 @@ fn a_shell_goes_on_after_a_nested_launch_that_ran_nothing() {
     });
 }
 
+/// The writer of a pipe a nested command line names may need the supervisor to get on: under
+/// ptrace the parse waited for it on the tracer's own thread, and gave up after five seconds.
+/// What came first is kept, for every descriptor.
+#[test]
+fn a_nested_bwrap_reads_what_a_guest_is_still_writing() {
+    let tmp = tmpdir("nested-pipes");
+    let d = tmp.path().canonicalize().unwrap();
+    let script = r#"
+$B --args 3 $S --file 4 /f cat /f 3< <(printf -- '--dir\0'; sleep 0.3; printf '/x\0') 4< <(echo one; sleep 0.3; ls /bin/true)
+$B --args 3 $S echo closed 3< <(exec sleep 0.3)
+"#;
+    let started = Instant::now();
+    let (out, err) = bwrap_script_in(&["-r", "/", "-b", "/etc:/pn-outer"], &d, script);
+    assert_eq!(out, "one\n/bin/true\nclosed", "{err}");
+    assert!(started.elapsed() < Duration::from_secs(4));
+}
+
 /// A bare command name is looked for in PATH alone, and only a file that can be run ends the
 /// search: a program of that name in the working directory was run where PATH had none, and a
 /// directory of that name in PATH hid the program further on.

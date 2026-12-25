@@ -433,6 +433,15 @@ impl Regs {
         }
     }
 
+    /// Has the thread wait a moment in place of the syscall it is entering.
+    pub fn pause_instead(&mut self) {
+        let (nr, args) = self.abi().pause();
+        arch::set_sysnum(&mut self.cur, nr);
+        for (i, v) in args.into_iter().enumerate() {
+            arch::set_arg(&mut self.cur, i, v);
+        }
+    }
+
     /// The result of the syscall the thread is returning from.
     ///
     /// # Errors

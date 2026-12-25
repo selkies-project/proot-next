@@ -127,6 +127,26 @@ struct Tracee<'a> {
     /// Each host path [`Host::host_path`] gave, with the identity of the object the requester's
     /// view reached for it: a nested binding is checked to hold that object (`check_sources`).
     sources: std::cell::RefCell<Vec<Source>>,
+    /// The parse runs on the tracer's thread, which the writer of a pipe may need to get on.
+    tracing: bool,
+    /// A descriptor had no more to read yet, for a `tracing` parse to be made again.
+    unread: std::cell::Cell<bool>,
+}
+
+/// What [`plan`] fails with where a descriptor of the command line has more to come.
+pub const NOT_YET: i32 = libc::ERESTART;
+
+/// What was read of a requester's descriptor so far, and whether that is all of it.
+type Partial = std::collections::HashMap<(u32, i32), (Vec<u8>, bool)>;
+
+/// The descriptors of launches that are asked again.
+static PARTIAL: std::sync::Mutex<Option<Partial>> = std::sync::Mutex::new(None);
+
+/// Drops what was read for the launch of process `pid`, planned or gone.
+pub fn forget_partial(pid: u32) {
+    if let Some(p) = PARTIAL.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        p.retain(|(of, _), _| *of != pid);
+    }
 }
 
 impl Host for Tracee<'_> {
@@ -188,7 +208,30 @@ impl Host for Tracee<'_> {
         if fd < 0 {
             return Err(std::io::Error::from_raw_os_error(libc::EBADF));
         }
-        read_bounded(format!("/proc/{}/fd/{fd}", self.pid)).map_err(|e| match e.raw_os_error() {
+        let path = format!("/proc/{}/fd/{fd}", self.pid);
+        let read = if self.tracing {
+            let mut partial = PARTIAL.lock().unwrap_or_else(|e| e.into_inner());
+            let (data, all) = partial.get_or_insert_default().entry((self.pid, fd)).or_default();
+            let read = if *all {
+                Ok(())
+            } else {
+                read_bounded(path, data, false)
+            };
+            match read {
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    self.unread.set(true);
+                    return Err(e);
+                }
+                read => read.map(|()| {
+                    *all = true;
+                    data.clone()
+                }),
+            }
+        } else {
+            let mut data = Vec::new();
+            read_bounded(path, &mut data, true).map(|()| data)
+        };
+        read.map_err(|e| match e.raw_os_error() {
             Some(libc::ENOENT) => std::io::Error::from_raw_os_error(libc::EBADF),
             _ => e,
         })
@@ -232,11 +275,12 @@ fn translate_guest(tracee: &Tracee, path: &[u8]) -> Option<Vec<u8>> {
 const FD_READ_MAX: usize = 16 << 20;
 const FD_READ_STALL: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Reads what `path`, a requester's descriptor, holds to its end: without blocking on the open,
-/// waiting at most `FD_READ_STALL` for each further byte, and at most `FD_READ_MAX` in all. The
-/// parse runs on the worker that serves every tracee, which a pipe whose writer never writes or
-/// never closes, or one that never ends, would otherwise hold.
-fn read_bounded(path: String) -> std::io::Result<Vec<u8>> {
+/// Reads what `path`, a requester's descriptor, holds to its end into `data`: without blocking on
+/// the open, waiting at most `FD_READ_STALL` for each further byte, or with `wait` unset failing
+/// with `EAGAIN` instead, and at most `FD_READ_MAX` in all. The parse runs on the worker that
+/// serves every tracee, which a pipe whose writer never writes or never closes, or one that never
+/// ends, would otherwise hold.
+fn read_bounded(path: String, data: &mut Vec<u8>, wait: bool) -> std::io::Result<()> {
     use std::io::Read;
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::OpenOptionsExt;
@@ -244,11 +288,10 @@ fn read_bounded(path: String) -> std::io::Result<Vec<u8>> {
         .read(true)
         .custom_flags(libc::O_NONBLOCK)
         .open(path)?;
-    let mut data = Vec::new();
     let mut chunk = [0u8; 65536];
     loop {
         match file.read(&mut chunk) {
-            Ok(0) => return Ok(data),
+            Ok(0) => return Ok(()),
             Ok(n) => {
                 if data.len() + n > FD_READ_MAX {
                     return Err(std::io::Error::from_raw_os_error(libc::E2BIG));
@@ -256,7 +299,7 @@ fn read_bounded(path: String) -> std::io::Result<Vec<u8>> {
                 data.extend_from_slice(&chunk[..n]);
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+            Err(e) if wait && e.kind() == std::io::ErrorKind::WouldBlock => {
                 let mut pfd = libc::pollfd {
                     fd: file.as_raw_fd(),
                     events: libc::POLLIN,
@@ -332,6 +375,8 @@ pub fn plan(
         pid,
         env,
         sources: Default::default(),
+        tracing: !ctx.no_ptrace,
+        unread: Default::default(),
     };
     let args: Vec<OsString> = argv
         .iter()
@@ -342,6 +387,12 @@ pub fn plan(
         FrontEnd::Proot => cli::parse(args, &tracee),
         FrontEnd::Bwrap => cli::bwrap::parse(args, &tracee),
     };
+    if tracee.unread.get() {
+        return Err(NOT_YET);
+    }
+    if tracee.tracing {
+        forget_partial(pid);
+    }
     let message = |code: i32, text: String, to_stdout: bool| -> Result<ExecPlan> {
         note!(ctx, 1, "pid {pid} nested launch: {}", text.trim_end());
         Ok(ExecPlan::message(Trampoline {
@@ -800,6 +851,8 @@ mod tests {
                 pid: std::process::id(),
                 env: Vec::new(),
                 sources: Default::default(),
+                tracing: false,
+                unread: Default::default(),
             };
             let host = tracee.host_path(b"/pn-outer/inside");
             if swap {
