@@ -666,6 +666,72 @@ rm -r src
     }
 }
 
+/// What bubblewrap refuses is refused in its words and with its status of 1, which programs
+/// that start it read; they got `proot: bwrap: ...` and 125, or a sandbox without what they
+/// asked for.  An `--args` file holds options alone, empty ones included.
+#[test]
+fn bwrap_refuses_in_bubblewraps_words() {
+    let tmp = tmpdir("bwrap-words");
+    let d = tmp.path().canonicalize().unwrap();
+    for (line, message) in [
+        ("$B --bogus true", "Unknown option --bogus"),
+        (
+            "$B --bind /missing /x true",
+            "Can't find source path /missing: No such file or directory",
+        ),
+        (
+            "$B $S --perms 0700 --bind / /x true",
+            "--perms must be followed by an option that creates a file",
+        ),
+        (
+            "$B $S --chdir /missing true",
+            "Can't chdir to /missing: No such file or directory",
+        ),
+        ("$B $S nosuch", "execvp nosuch: No such file or directory"),
+        ("$B $S /usr", "execvp /usr: Permission denied"),
+        ("$B --args 9 true", "Can't read --args data: Bad file descriptor"),
+    ] {
+        for (out, err) in bwrap_script(&d, &format!("{line}; echo $?")) {
+            assert_eq!((out.as_str(), err), ("1", format!("bwrap: {message}")), "{line}");
+        }
+    }
+    let script = r#"
+$B $S --args 5 --setenv B b sh -c 'echo "${A-unset}|$B"' 5< <(printf -- '--setenv\0A\0\0--\0ls\0')
+echo 'echo ran $1' > s; chmod +x s; $B $S --bind . /d /d/s it
+$B $S --clearenv echo found
+"#;
+    for (out, err) in bwrap_script(&d, script) {
+        assert_eq!(out, "|b\nran it\nfound", "{err}");
+    }
+}
+
+/// The descriptors a bwrap command line names are the launcher's: the command gets none of
+/// them, `--info-fd` ends once it is written, `--sync-fd` with the sandbox, `--block-fd` holds
+/// the command back, and `--lock-file` is locked while it runs.  All of them were passed on,
+/// and the last three ignored.
+#[test]
+fn bwrap_descriptors_are_the_launchers() {
+    let tmp = tmpdir("bwrap-fds");
+    let d = tmp.path().canonicalize().unwrap();
+    let script = r#"
+open='for i in 3 4 5 6 7 8 9; do [ ! -e /proc/self/fd/$i ] || echo $i; done'
+$B $S --args 3 --file 4 /f --ro-bind-fd 5 /g --info-fd 6 --json-status-fd 7 --sync-fd 8 sh -c "$open" \
+  3< /dev/null 4< /dev/null 5< / 6> i 7> j 8> k 9> l
+cat j | sed 's/[0-9][0-9]*/N/'
+{ $B $S --info-fd 5 sh -c 'sleep 0.5; echo command' 5>&1 >&2 | { cat > /dev/null; echo info >&2; }; } 2>&1
+{ $B $S --sync-fd 5 sleep 0.5 5>&1 >&2 | { cat > /dev/null; echo sync; }; }
+mkfifo p; (sleep 0.5; echo released; echo > p) & $B $S --block-fd 5 echo ran 5<> p; wait
+touch lock; $B $S --bind . /d --lock-file /d/lock sleep 1 & sleep 0.5
+python3 -c 'import fcntl
+try: fcntl.lockf(open("lock", "a"), fcntl.LOCK_EX | fcntl.LOCK_NB); print("free")
+except OSError: print("locked")'; wait
+$B $S --json-status-fd 5 /nosuch 5> j 2> /dev/null; grep -c exit-code j
+"#;
+    let (out, err) = bwrap_script_in(&[], &d, script);
+    let want = "9\n{ \"child-pid\": N }\n{ \"exit-code\": N }\ninfo\ncommand\nsync\nreleased\nran\nlocked\n0";
+    assert_eq!(out, want, "{err}");
+}
+
 /// A launch inside a sandbox of a `--tmpfs` and read-only binds keeps to them: its own binds of
 /// `/` bring the outer mounts along, read-only ones read-only, and its own mounts hide them.
 #[test]

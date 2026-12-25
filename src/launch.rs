@@ -22,6 +22,7 @@
 
 use crate::access;
 use crate::cli::bwrap;
+use crate::cli::layout::failed;
 use crate::config::Config;
 use crate::exec::shim;
 use crate::fs::translate::{detranslate_path, translate_path};
@@ -121,7 +122,7 @@ pub fn run(config: Config) -> Result<i32, String> {
     }
     let inherited = inherited_fds();
     let mut config = config;
-    resolve_command_in_path(&mut config);
+    let resolved = resolve_command_in_path(&mut config);
     let access = match access::probe(
         !no_ptrace_forced() && direct::ptrace_usable(),
         guest_stub_choice(),
@@ -251,18 +252,21 @@ pub fn run(config: Config) -> Result<i32, String> {
     .collect();
     // The initial cwd is a guest path; the child's chdir(2) is a traced syscall
     // so the tracer translates it like any other.
-    let is_dir = |guest: &[u8]| {
-        translate_path(&ctx.root.fs, std::process::id(), libc::AT_FDCWD, guest, true)
-            .map(|h| {
-                std::fs::metadata(std::ffi::OsStr::from_bytes_hack(&h))
-                    .map(|m| m.is_dir())
-                    .unwrap_or(false)
-            })
-            .unwrap_or(false)
+    let find_dir = |guest: &[u8]| -> crate::sys::Result<()> {
+        let host = translate_path(&ctx.root.fs, std::process::id(), libc::AT_FDCWD, guest, true)?;
+        match std::fs::metadata(std::ffi::OsStr::from_bytes_hack(&host)) {
+            Ok(m) if m.is_dir() => Ok(()),
+            Ok(_) => Err(libc::ENOTDIR),
+            Err(e) => Err(e.raw_os_error().unwrap_or(libc::EIO)),
+        }
     };
-    let start = bwrap::start_dir(&ctx.config, is_dir);
+    let start = bwrap::start_dir(&ctx.config, |guest| find_dir(guest).is_ok());
     let host_cwd_exists = start.is_some();
     if !(host_cwd_exists || (ctx.config.bwrap_mode && ctx.config.cwd_default)) {
+        if ctx.config.bwrap_mode {
+            let reason = find_dir(&ctx.config.cwd).err().unwrap_or(libc::ENOENT);
+            return Err(failed("Can't chdir to", &ctx.config.cwd, reason));
+        }
         eprintln!(
             "proot: can't chdir to {} in the guest rootfs, using /",
             String::from_utf8_lossy(&ctx.config.cwd)
@@ -287,6 +291,28 @@ pub fn run(config: Config) -> Result<i32, String> {
         Some(v) => v.as_ptr(),
         None => unsafe { environ },
     };
+    // What execvp(3) does with a file the kernel does not know: `/bin/sh` reads it.
+    let shell = CString::new("/bin/sh").unwrap();
+    let shell_argv: Vec<*const libc::c_char> = [shell.as_ptr(), program_path]
+        .into_iter()
+        .chain(argv.iter().skip(1).copied())
+        .collect();
+    let bwrap_mode = ctx.config.bwrap_mode;
+    let named = ctx.config.argv0.as_ref().unwrap_or(&ctx.config.command[0]);
+    let exec_failure = [
+        if bwrap_mode {
+            &b"bwrap: execvp "[..]
+        } else {
+            b"proot: cannot execute "
+        },
+        if resolved {
+            named.as_bytes()
+        } else {
+            ctx.config.command[0].as_bytes()
+        },
+        b": ",
+    ]
+    .concat();
     let slash = CString::new("/").unwrap();
     let mailbox = ctx.mailbox;
     let pinned_cwd: Option<CString> = if no_ptrace {
@@ -311,7 +337,7 @@ pub fn run(config: Config) -> Result<i32, String> {
         .iter()
         .map(|bytes| filter::from_bytes(bytes))
         .collect::<std::result::Result<_, _>>()
-        .map_err(|e| format!("--seccomp program: {e}"))?;
+        .map_err(|_| refused_program())?;
 
     let mut sv = [0i32; 2];
     if unsafe {
@@ -324,6 +350,22 @@ pub fn run(config: Config) -> Result<i32, String> {
     } < 0
     {
         return Err(format!("socketpair: {}", strerror(errno())));
+    }
+    let own_fds: Vec<i32> = [
+        &ctx.config.consumed_fds,
+        &ctx.config.sync_fds,
+        &ctx.config.info_fds,
+        &ctx.config.json_status_fds,
+    ]
+    .into_iter()
+    .flatten()
+    .chain(&ctx.config.userns_block_fd)
+    .copied()
+    .collect();
+    // Held to the end, when the process closes them.
+    let _locks = lock_files(&ctx)?;
+    for warning in &ctx.config.warnings {
+        eprintln!("{warning}");
     }
     let pid = unsafe { libc::fork() };
     if pid < 0 {
@@ -358,12 +400,19 @@ pub fn run(config: Config) -> Result<i32, String> {
                 libc::_exit(123);
             }
             libc::close(fd);
+            // Descriptors the command line used up, and those only the supervisor keeps.
+            for &fd in own_fds.iter() {
+                libc::close(fd);
+            }
+            if let Some(mask) = ctx.config.umask {
+                libc::umask(mask);
+            }
             if ctx.config.new_session {
                 libc::setsid();
             }
             for prog in &extra_programs {
                 if filter::install_plain(prog).is_err() {
-                    libc::_exit(124);
+                    libc::_exit(SECCOMP_REFUSED);
                 }
             }
             // Wait for the parent to seize us before the first traced syscall.
@@ -371,14 +420,19 @@ pub fn run(config: Config) -> Result<i32, String> {
             if libc::read(sv[1], &mut go as *mut u8 as *mut _, 1) != 1 {
                 libc::_exit(125);
             }
-            libc::close(sv[1]);
-            if go != 0 {
-                libc::_exit(go as i32);
+            if go != GO && go != GO_SHELL {
+                exec_failed(sv[1], &exec_failure, go as i32, bwrap_mode);
+            }
+            // A caller holds the command back until its own part of the set-up is done.
+            if let Some(fd) = ctx.config.block_fd {
+                wait_for_byte(fd);
+                libc::close(fd);
             }
             // From here on every traced syscall is served by the parent.
             if pinned_cwd.is_none() && (!host_cwd_exists || libc::chdir(cwd.as_ptr()) < 0) {
                 libc::chdir(slash.as_ptr());
             }
+            let argv = if go == GO_SHELL { &shell_argv } else { &argv };
             if let Some(mail) = mailbox {
                 guest_stub::exec_trampoline(
                     mail,
@@ -388,15 +442,22 @@ pub fn run(config: Config) -> Result<i32, String> {
                 );
             }
             libc::execve(program_path, argv.as_ptr(), envp);
-            let e = *libc::__errno_location();
-            libc::_exit(if e == libc::ENOENT { 127 } else { 126 });
+            if *libc::__errno_location() == libc::ENOEXEC {
+                libc::execve(shell.as_ptr(), shell_argv.as_ptr(), envp);
+            }
+            exec_failed(sv[1], &exec_failure, *libc::__errno_location(), bwrap_mode);
         }
     }
     crate::sys::clear_umask();
     // The guest has its own copies.  One kept here would hold a pipe open that the guest
     // closed, and its reader would wait for the end of the launch.
+    let held = [
+        &ctx.config.sync_fds,
+        &ctx.config.info_fds,
+        &ctx.config.json_status_fds,
+    ];
     for fd in inherited {
-        if !ctx.config.json_status_fds.contains(&fd) && !ctx.config.info_fds.contains(&fd) {
+        if !held.iter().any(|list| list.contains(&fd)) && ctx.config.userns_block_fd != Some(fd) {
             unsafe { libc::close(fd) };
         }
     }
@@ -416,7 +477,6 @@ pub fn run(config: Config) -> Result<i32, String> {
                     .into(),
                 120 => "PR_SET_NO_NEW_PRIVS refused".into(),
                 121 => "cannot enter the alias directory".into(),
-                124 => "the caller's --seccomp program was refused by the kernel".into(),
                 122 => "seccomp user notification is not available on this kernel or is filtered".into(),
                 _ => "child failed before handing over the seccomp listener".into(),
             });
@@ -452,25 +512,41 @@ pub fn run(config: Config) -> Result<i32, String> {
             e => format!("ptrace(PTRACE_SEIZE): {}", strerror(e)),
         });
     }
-    report_status(&ctx.config.info_fds, &format!("{{\"child-pid\": {pid}}}\n"));
+    report_status(
+        &ctx.config.info_fds,
+        &format!("{{\n    \"child-pid\": {pid}\n}}\n"),
+    );
+    // Its reader reads to the end.
+    for &fd in &ctx.config.info_fds {
+        unsafe { libc::close(fd) };
+    }
     report_status(
         &ctx.config.json_status_fds,
-        &format!("{{\"child-pid\": {pid}}}\n"),
+        &format!("{{ \"child-pid\": {pid} }}\n"),
     );
+    if let Some(fd) = ctx.config.userns_block_fd {
+        wait_for_byte(fd);
+        unsafe { libc::close(fd) };
+    }
     let go = if trap_mode {
-        match plan_first_trapped(&ctx, pid, env.as_deref()) {
-            Ok(()) => 0u8,
-            Err(libc::ENOENT) => 127,
-            Err(_) => 126,
+        match plan_first_trapped(&ctx, pid, env.as_deref(), false) {
+            Err(libc::ENOEXEC) => {
+                plan_first_trapped(&ctx, pid, env.as_deref(), true).map_or_else(|e| e as u8, |()| GO_SHELL)
+            }
+            planned => planned.map_or_else(|e| e as u8, |()| GO),
         }
     } else {
-        0
+        GO
     };
     let pool = notify::start(listener, ctx.clone());
     if unsafe { libc::write(sv[0], &go as *const u8 as *const _, 1) } != 1 {
-        return Err("could not release the first tracee".into());
+        let mut st = 0;
+        unsafe { libc::waitpid(pid, &mut st, libc::__WALL) };
+        return Err(match libc::WEXITSTATUS(st) {
+            SECCOMP_REFUSED => refused_program(),
+            _ => "could not release the first tracee".into(),
+        });
     }
-    unsafe { libc::close(sv[0]) };
     let code = if no_ptrace {
         let code = wait_root(pid);
         pool.wait_closed();
@@ -479,10 +555,16 @@ pub fn run(config: Config) -> Result<i32, String> {
         tracer::run(&ctx, pid)
     };
     unsafe { libc::close(listener) };
-    report_status(
-        &ctx.config.json_status_fds,
-        &format!("{{\"exit-code\": {code}}}\n"),
-    );
+    // The exec closes the child's end; a byte in it says there was none, and no status either.
+    let mut byte = 0u8;
+    let failed = unsafe { libc::recv(sv[0], (&raw mut byte).cast(), 1, libc::MSG_DONTWAIT) } == 1;
+    unsafe { libc::close(sv[0]) };
+    if !failed {
+        report_status(
+            &ctx.config.json_status_fds,
+            &format!("{{ \"exit-code\": {code} }}\n"),
+        );
+    }
     // PROOT_BWRAP_KEEP=1 leaves the materialized root behind for inspection.
     let keep = std::env::var_os("PROOT_BWRAP_KEEP").is_some();
     ctx.root.remove_placeholders();
@@ -499,6 +581,90 @@ pub fn run(config: Config) -> Result<i32, String> {
     Ok(code)
 }
 
+/// The byte that releases the first tracee, to exec the command or `/bin/sh` on it; any other
+/// is the errno its exec would fail with.
+const GO: u8 = 0;
+const GO_SHELL: u8 = 255;
+
+/// The first child's exit status where the kernel refuses a `--seccomp` program.
+const SECCOMP_REFUSED: i32 = 124;
+
+/// bubblewrap's message for a `--seccomp` program the kernel refuses.
+fn refused_program() -> String {
+    "Unable to set up system call filtering as requested: prctl(PR_SET_SECCOMP) reported EINVAL. \
+     (Hint: this requires a kernel configured with CONFIG_SECCOMP and CONFIG_SECCOMP_FILTER.)"
+        .into()
+}
+
+/// Ends the first child whose exec failed: the reason on stderr, a byte to the parent, and the
+/// status the front end gives.  Allocation free.
+///
+/// # Arguments
+/// * `parent` - The child's end of the socketpair.
+/// * `what` - The message up to the reason.
+/// * `e` - The errno.
+/// * `bwrap_mode` - Exit as bubblewrap does, with 1, and not as a shell.
+fn exec_failed(parent: i32, what: &[u8], e: i32, bwrap_mode: bool) -> ! {
+    let mut reason = [0u8; 128];
+    unsafe {
+        libc::write(parent, [1u8].as_ptr().cast(), 1);
+        libc::strerror_r(e, reason.as_mut_ptr().cast(), reason.len());
+        let len = libc::strlen(reason.as_ptr().cast());
+        let parts = [what, &reason[..len], b"\n"].map(|part| libc::iovec {
+            iov_base: part.as_ptr() as *mut _,
+            iov_len: part.len(),
+        });
+        libc::writev(2, parts.as_ptr(), parts.len() as i32);
+        libc::_exit(match e {
+            _ if bwrap_mode => 1,
+            libc::ENOENT => 127,
+            _ => 126,
+        })
+    }
+}
+
+/// Waits until `fd` has a byte, or ends.  Allocation free.
+fn wait_for_byte(fd: i32) {
+    let mut byte = 0u8;
+    while unsafe { libc::read(fd, (&raw mut byte).cast(), 1) } < 0
+        && unsafe { *libc::__errno_location() } == libc::EINTR
+    {}
+}
+
+/// Opens the `--lock-file` files, as the guest names them, and takes a read lock on each.
+///
+/// The lock belongs to the open file and not to the process, which opens and closes files for
+/// the guest, maybe that one; one of the process would go with the first of those closed.
+///
+/// # Errors
+/// bubblewrap's message for a file that cannot be opened or locked.
+fn lock_files(ctx: &Ctx) -> Result<Vec<std::fs::File>, String> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut held = Vec::new();
+    for path in &ctx.config.lock_files {
+        let mut guest = b"/".to_vec();
+        guest.extend_from_slice(path);
+        let file = translate_path(&ctx.root.fs, std::process::id(), libc::AT_FDCWD, &guest, true)
+            .and_then(|host| {
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NOCTTY)
+                    .open(std::ffi::OsStr::from_bytes_hack(&host))
+                    .map_err(|e| e.raw_os_error().unwrap_or(libc::EIO))
+            })
+            .map_err(|e| failed("Unable to open lock file", path, e))?;
+        let mut lock: libc::flock = unsafe { std::mem::zeroed() };
+        lock.l_type = libc::F_RDLCK as _;
+        lock.l_whence = libc::SEEK_SET as _;
+        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_OFD_SETLK, &lock) } < 0 {
+            return Err(failed("Unable to lock file", path, errno()));
+        }
+        held.push(file);
+    }
+    Ok(held)
+}
+
 /// Plans the first tracee's exec in the guest-stub restricted mode: its
 /// command, argument vector and environment as the child will exec them.
 ///
@@ -506,14 +672,22 @@ pub fn run(config: Config) -> Result<i32, String> {
 /// * `ctx` - Shared supervisor state, with the first tracee registered.
 /// * `pid` - The first tracee.
 /// * `env` - The environment the child execs with, `None` for the supervisor's.
+/// * `shell` - The command is a file for `/bin/sh` to read.
 ///
 /// # Errors
 /// The errno the exec would have failed with.
-fn plan_first_trapped(ctx: &Ctx, pid: i32, env: Option<&[CString]>) -> crate::sys::Result<()> {
-    let argv: Vec<Vec<u8>> = std::iter::once(ctx.config.argv0.as_ref().unwrap_or(&ctx.config.command[0]))
-        .chain(ctx.config.command.iter().skip(1))
+fn plan_first_trapped(ctx: &Ctx, pid: i32, env: Option<&[CString]>, shell: bool) -> crate::sys::Result<()> {
+    let command = &ctx.config.command;
+    let mut argv: Vec<Vec<u8>> = std::iter::once(ctx.config.argv0.as_ref().unwrap_or(&command[0]))
+        .chain(command.iter().skip(1))
         .map(|c| c.as_bytes().to_vec())
         .collect();
+    let mut program = command[0].as_bytes();
+    if shell {
+        argv[0] = program.to_vec();
+        argv.insert(0, b"/bin/sh".to_vec());
+        program = b"/bin/sh";
+    }
     let split = |e: &[u8]| match e.iter().position(|&b| b == b'=') {
         Some(i) => (e[..i].to_vec(), e[i + 1..].to_vec()),
         None => (e.to_vec(), Vec::new()),
@@ -524,7 +698,7 @@ fn plan_first_trapped(ctx: &Ctx, pid: i32, env: Option<&[CString]>) -> crate::sy
             .map(|(k, v)| (k.into_vec(), v.into_vec()))
             .collect(),
     };
-    direct::plan_first_trapped(ctx, pid, ctx.config.command[0].as_bytes(), argv, env)
+    direct::plan_first_trapped(ctx, pid, program, argv, env)
 }
 
 /// When the guest-stub restricted mode may be used, from `PROOT_GUEST_STUB`:
@@ -642,23 +816,25 @@ fn report_status(fds: &[i32], line: &str) {
 ///
 /// # Arguments
 /// * `config` - Configuration whose `command[0]` may be a bare name.
-fn resolve_command_in_path(config: &mut Config) {
+///
+/// # Returns
+/// Whether the name was found and replaced.
+fn resolve_command_in_path(config: &mut Config) -> bool {
     let Some(first) = config.command.first() else {
-        return;
+        return false;
     };
     let name = first.as_bytes().to_vec();
     if name.is_empty() || name.contains(&b'/') {
-        return;
+        return false;
     }
-    let path_var: Vec<u8> = match &config.env {
+    let path_var = match &config.env {
         Some(env) => env
             .iter()
-            .find_map(|e| e.as_bytes().strip_prefix(b"PATH=").map(|v| v.to_vec()))
-            .unwrap_or_default(),
-        None => std::env::var_os("PATH")
-            .map(|p| std::os::unix::ffi::OsStrExt::as_bytes(p.as_os_str()).to_vec())
-            .unwrap_or_default(),
+            .find_map(|e| e.as_bytes().strip_prefix(b"PATH=").map(|v| v.to_vec())),
+        None => std::env::var_os("PATH").map(|p| p.into_vec()),
     };
+    // Without the variable the C library searches the system's own directories.
+    let path_var = path_var.unwrap_or_else(|| b"/bin:/usr/bin".to_vec());
     let fs = crate::fs::Fs::new(config);
     for dir in path_var.split(|&c| c == b':').filter(|d| !d.is_empty()) {
         let mut guest = dir.to_vec();
@@ -678,9 +854,10 @@ fn resolve_command_in_path(config: &mut Config) {
                 }
                 config.command[0] = g;
             }
-            return;
+            return true;
         }
     }
+    false
 }
 
 /// Sends a descriptor over a unix socket with `SCM_RIGHTS`.  Allocation free.
