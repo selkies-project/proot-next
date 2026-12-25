@@ -757,6 +757,12 @@ lookups.
   `-0`; `--size` limits nothing; overlays are refused; `--hostname` only
   affects `uname`, and not at all in a nested launch under an outer launch without `-k` or
   `--hostname`.
+* Started as real root, a guest process that changes its uid (`setpriv`, `su`, a
+  daemon that drops its privileges) gets `EACCES` from every path lookup and
+  exec: the kernel closes such a process to a supervisor without
+  `CAP_SYS_PTRACE`, which containers do not have, and with it the process still
+  cannot enter the supervisor's own directories.  With `-0` the change is
+  virtual and the program goes on, its files root's.
 * Nested `-0` and `-k` need the outer launch to have them.  A debugger inside
   a ptrace-mode guest still gets `EPERM`: ptrace is not emulated.
 * Under ptrace a signal the guest ignores, `SIGCHLD` by default among them,

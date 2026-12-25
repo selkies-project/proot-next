@@ -68,6 +68,12 @@ file, as a shell would.
 The kernel is older than 5.0, or a seccomp policy outside Docker's default
 blocks the listener flag of the `seccomp` syscall.
 
+### `Permission denied` after a program changed its user
+
+proot-next was started as real root, as in a container, and the program gave
+root up. The kernel then closes the process to a supervisor without
+`CAP_SYS_PTRACE`. Start with `-0`: the change of user is virtual then.
+
 ### A program sits there doing nothing
 
 Run with `PROOT_VERBOSE=2` (or `-v 2`) and look at the last translation before
