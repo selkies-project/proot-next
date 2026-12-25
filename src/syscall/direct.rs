@@ -700,7 +700,8 @@ fn do_sockaddr(r: &Req, sockfd: i32, addr: u64, len: usize, connect: bool) -> Re
         let sun_ptr = &sun as *const libc::sockaddr_un as *const libc::sockaddr;
         check(unsafe { libc::bind(new.as_raw_fd(), sun_ptr, sun_len) } as i64)?;
         if let Some(inode) = names::unix_socket(std::process::id(), new.as_raw_fd()) {
-            r.ctx.names.bound(inode, &path, &host);
+            let parent = resolved.pinned_parent().map(|(dir, _)| dir);
+            r.ctx.names.bound(inode, &path, &host, parent);
         }
         addfd_at(r.listener, r.id, new.into_raw_fd(), sockfd, cloexec)?;
         return Ok(Outcome::Value(Ok(0)));

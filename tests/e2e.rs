@@ -2377,6 +2377,12 @@ for name in ('/mnt/s', 'relative'):
     s = socket.socket(socket.AF_UNIX); s.bind(name); s.listen()
     c = socket.socket(socket.AF_UNIX); c.connect(s.getsockname())
     print(s.getsockname(), s.accept()[0].getsockname(), repr(c.getsockname()))
+kept = []
+for i in range(6):
+    os.mkdir(str(i)); s = socket.socket(socket.AF_UNIX); s.bind(f'/mnt/{i}/s'); s.listen(); kept.append(s)
+for i, s in enumerate(kept):
+    c = socket.socket(socket.AF_UNIX); c.connect(f'/mnt/{i}/s'); a = s.accept()[0]
+    if a.getsockname() != f'/mnt/{i}/s': print('accepted by', i, 'is', a.getsockname())
 t = socket.socket(); t.bind(('127.0.0.1', 0)); print(t.getsockname()[0])
 import multiprocessing
 with multiprocessing.get_context('fork').Manager() as m:

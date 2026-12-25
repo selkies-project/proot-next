@@ -288,6 +288,7 @@ fn translate_sockaddr(
     let path = &sa[2..end];
     let resolved = translate(fs, pid, libc::AT_FDCWD, path, deref_final)?;
     let mut host = resolved.host.clone();
+    let mut parent = None;
     // A bind makes the socket's file, which a read-only binding refuses as it does any other.
     if !deref_final
         && fs
@@ -304,11 +305,12 @@ fn translate_sockaddr(
         if short.len() >= SUN_PATH_LEN {
             return Err(libc::ENAMETOOLONG);
         }
-        ctx.hold(pid as i32, dir);
+        ctx.hold(pid as i32, dir.clone());
+        parent = Some(dir);
         host = short;
     }
     if !deref_final && let Some(inode) = names::unix_socket(pid, fd) {
-        ctx.names.bound(inode, path, &host);
+        ctx.names.bound(inode, path, &host, parent);
     }
     let mut new = vec![0u8; 2 + host.len() + 1];
     new[0..2].copy_from_slice(&(libc::AF_UNIX as u16).to_ne_bytes());

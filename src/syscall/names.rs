@@ -10,10 +10,8 @@ use crate::fs::Fs;
 use crate::fs::translate::{detranslate_path, read_link};
 use std::collections::HashMap;
 use std::ffi::CString;
-use std::sync::Mutex;
-
-/// Names kept before those of sockets that are gone are dropped.
-const NAMES_MAX: usize = 1024;
+use std::os::fd::OwnedFd;
+use std::sync::{Arc, Mutex};
 
 /// One bound socket.
 #[derive(Clone, Debug)]
@@ -22,6 +20,11 @@ struct Name {
     guest: Vec<u8>,
     /// `sun_path` as the kernel was given it.
     kernel: Vec<u8>,
+    /// The directory `kernel` names through its descriptor: held open, no other socket gets
+    /// the same path by a descriptor of the same number.
+    _parent: Option<Arc<OwnedFd>>,
+    /// Counts the binds, the latest of those by one path being the one that stands there.
+    bind: u64,
 }
 
 /// The names of the unix sockets guests bound by a path the kernel got another for.
@@ -31,16 +34,22 @@ pub struct SocketNames {
 }
 
 impl SocketNames {
-    /// Records that socket `inode` is bound to `guest`, by the path `kernel`.
-    pub fn bound(&self, inode: u64, guest: &[u8], kernel: &[u8]) {
+    /// Records that socket `inode` is bound to `guest`, by the path `kernel`, and forgets the
+    /// sockets that are gone.
+    ///
+    /// # Arguments
+    /// * `parent` - The directory `kernel` names by a descriptor, if it does.
+    pub fn bound(&self, inode: u64, guest: &[u8], kernel: &[u8], parent: Option<Arc<OwnedFd>>) {
         let mut names = self.by_inode.lock().unwrap();
-        if names.len() >= NAMES_MAX {
+        if !names.is_empty() {
             let live = paths();
             names.retain(|inode, _| live.contains_key(inode));
         }
         let name = Name {
             guest: guest.to_vec(),
             kernel: kernel.to_vec(),
+            _parent: parent,
+            bind: names.values().map(|n| n.bind + 1).max().unwrap_or(0),
         };
         names.insert(inode, name);
     }
@@ -59,10 +68,10 @@ impl SocketNames {
         // The table also says that the bind was made, and not refused.
         let kernel = paths().remove(&inode)?;
         let names = self.by_inode.lock().unwrap();
-        let name = names
-            .get(&inode)
-            .filter(|n| n.kernel == kernel)
-            .or_else(|| names.values().find(|n| n.kernel == kernel));
+        let name = names.get(&inode).filter(|n| n.kernel == kernel).or_else(|| {
+            let same = names.values().filter(|n| n.kernel == kernel);
+            same.max_by_key(|n| n.bind)
+        });
         Some(name.map_or_else(|| detranslate_path(fs, &kernel), |n| n.guest.clone()))
     }
 }
@@ -126,7 +135,7 @@ mod tests {
         let fs = Fs::new(&crate::config::Config::default());
         let names = SocketNames::default();
         assert_eq!(names.of(&fs, inode(listener.as_raw_fd())), Some(bytes.to_vec()));
-        names.bound(inode(listener.as_raw_fd()), b"/guest/s", bytes);
+        names.bound(inode(listener.as_raw_fd()), b"/guest/s", bytes, None);
         for s in [listener.as_raw_fd(), accepted.as_raw_fd()] {
             assert_eq!(names.of(&fs, inode(s)), Some(b"/guest/s".to_vec()));
         }
