@@ -29,6 +29,7 @@ use crate::fs::translate::{detranslate_path, translate_path};
 use crate::guest_stub::{self, layout};
 use crate::note;
 use crate::procs::{Cwd, ProcTable, TraceeInfo};
+use crate::scratch;
 use crate::seccomp::{filter, notify};
 use crate::signals;
 use crate::state::Ctx;
@@ -118,6 +119,22 @@ fn inherited_fds() -> Vec<i32> {
 /// # Errors
 /// A message describing why the command could not be started.
 pub fn run(config: Config) -> Result<i32, String> {
+    let made = config.cleanup_dirs.clone();
+    let ended = supervise(config);
+    crate::exec::remove_alias_dir();
+    if let Some(dir) = shim::path().and_then(|p| p.parent().map(|d| d.to_path_buf())) {
+        scratch::remove(&dir);
+    }
+    // PROOT_BWRAP_KEEP=1 leaves the materialized root behind for inspection.
+    let keep = std::env::var_os("PROOT_BWRAP_KEEP").is_some();
+    for dir in made.iter().filter(|_| !keep) {
+        scratch::remove(std::path::Path::new(std::ffi::OsStr::from_bytes_hack(dir)));
+    }
+    ended
+}
+
+/// [`run`], but for the directories made for the launch.
+fn supervise(config: Config) -> Result<i32, String> {
     if config.command.is_empty() {
         return Err("no command given".into());
     }
@@ -129,7 +146,7 @@ pub fn run(config: Config) -> Result<i32, String> {
         guest_stub_choice(),
     ) {
         Ok(a) => a,
-        Err(e) if config.bwrap_mode => exit_like_bwrap_without_namespaces(&e),
+        Err(e) if config.bwrap_mode => return Err(no_namespaces(&e)),
         Err(e) => return Err(e),
     };
     let no_ptrace = !access.ptrace;
@@ -316,12 +333,18 @@ pub fn run(config: Config) -> Result<i32, String> {
     .concat();
     let slash = CString::new("/").unwrap();
     let mailbox = ctx.mailbox;
+    let alias = shim::install();
+    if let Ok(dir) = &alias {
+        scratch::claim(dir);
+        if let Some(base) = dir.parent() {
+            scratch::sweep(base, is_alias_dir);
+        }
+    }
     let pinned_cwd: Option<CString> = if no_ptrace {
-        let dir = shim::install()?;
+        let dir = alias?;
         become_subreaper();
         Some(CString::new(dir.into_os_string().into_vec()).map_err(|_| "alias directory contains NUL")?)
     } else {
-        let _ = shim::install();
         None
     };
     let initial_cwd: Vec<u8> = if host_cwd_exists {
@@ -473,7 +496,7 @@ pub fn run(config: Config) -> Result<i32, String> {
             unsafe { libc::waitpid(pid, &mut st, libc::__WALL) };
             return Err(match libc::WEXITSTATUS(st) {
                 119 if ctx.config.bwrap_mode => {
-                    exit_like_bwrap_without_namespaces("proot-next cannot run under another supervisor")
+                    no_namespaces("proot-next cannot run under another supervisor")
                 }
                 118 => "cannot enter the user namespace the probe entered".into(),
                 119 => "the seccomp filter chain already has a listener (a supervisor other than proot-next)"
@@ -508,7 +531,7 @@ pub fn run(config: Config) -> Result<i32, String> {
             libc::waitpid(pid, &mut st, libc::__WALL);
         }
         if e == libc::EPERM && ctx.config.bwrap_mode {
-            exit_like_bwrap_without_namespaces("proot-next cannot run under another supervisor");
+            return Err(no_namespaces("proot-next cannot run under another supervisor"));
         }
         return Err(match e {
             libc::EPERM => "ptrace(PTRACE_SEIZE) refused: this process is already traced (a debugger, or a supervisor other than proot-next) or ptrace is disallowed here".into(),
@@ -573,18 +596,9 @@ pub fn run(config: Config) -> Result<i32, String> {
             &format!("{{ \"exit-code\": {code} }}\n"),
         );
     }
-    // PROOT_BWRAP_KEEP=1 leaves the materialized root behind for inspection.
-    let keep = std::env::var_os("PROOT_BWRAP_KEEP").is_some();
     ctx.root.remove_placeholders();
-    crate::exec::remove_alias_dir();
     if no_ptrace {
         direct::remove_staging();
-    }
-    if let Some(dir) = shim::path().and_then(|p| p.parent().map(|d| d.to_path_buf())) {
-        let _ = std::fs::remove_dir_all(dir);
-    }
-    for dir in ctx.config.cleanup_dirs.iter().filter(|_| !keep) {
-        let _ = std::fs::remove_dir_all(std::ffi::OsStr::from_bytes_hack(dir));
     }
     Ok(code)
 }
@@ -723,6 +737,12 @@ fn guest_stub_choice() -> Option<bool> {
     }
 }
 
+/// Whether `name` is that of a launch's alias directory.
+fn is_alias_dir(name: &str) -> bool {
+    name.strip_prefix("proot-next-")
+        .is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// Whether `PROOT_NO_PTRACE` forces the mode without a ptrace tier (any
 /// value but `0`).
 ///
@@ -732,7 +752,7 @@ fn no_ptrace_forced() -> bool {
     std::env::var_os("PROOT_NO_PTRACE").is_some_and(|v| v != "0")
 }
 
-/// Exits the way bubblewrap exits when it cannot create its namespaces.
+/// What bubblewrap says when it cannot create its namespaces.
 ///
 /// A supervisor cannot start under another tracer or another listener, nor
 /// on a host that refuses it access to its own child.  Inside proot-next
@@ -743,9 +763,8 @@ fn no_ptrace_forced() -> bool {
 ///
 /// # Arguments
 /// * `reason` - Why proot-next cannot start, appended to the message.
-fn exit_like_bwrap_without_namespaces(reason: &str) -> ! {
-    eprintln!("bwrap: No permissions to create a new namespace: {reason}");
-    std::process::exit(1);
+fn no_namespaces(reason: &str) -> String {
+    format!("No permissions to create a new namespace: {reason}")
 }
 
 /// Makes the supervisor the parent of every orphan among its descendants.

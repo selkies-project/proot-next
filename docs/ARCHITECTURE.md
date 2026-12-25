@@ -17,6 +17,16 @@ filter with `SECCOMP_FILTER_FLAG_NEW_LISTENER`, passes the listener fd back
 over a socketpair with `SCM_RIGHTS`, raises `SIGSTOP`, then `chdir`s and
 `execve`s.  Both of those last calls are already traced.
 
+## Directories of its own
+
+A launch makes an alias directory for the trampolines and program names and, in
+bwrap mode, one for the materialized root and what is mounted over it, both
+under `$XDG_RUNTIME_DIR` or a private directory of the temporary one.  Each
+holds a file named `lock` that its supervisor keeps locked, and each launch
+removes those of killed supervisors it finds unlocked beside its own
+(`scratch.rs`); a pid would not tell, as launches from several containers may
+share the directory.
+
 ## Signals
 
 The supervisor shares its caller's process group with the guest, so the
@@ -567,7 +577,8 @@ binding's host side, and removed when the view ends.  The walk never
 follows a symlink and never creates under a read-only binding.  Each
 placeholder carries the `user.proot-next.placeholder` attribute, so one
 left by a supervisor that was killed is adopted and removed by the next
-launch.  `PROOT_DONT_POLLUTE_ROOTFS` turns this off.  Emulating `getdents`
+launch.  Launches that share a rootfs each hold a shared `flock` on those they
+use, and the last of them removes one.  `PROOT_DONT_POLLUTE_ROOTFS` turns this off.  Emulating `getdents`
 instead would need the tracee's directory position, which only
 `pidfd_getfd` reaches and a default container profile refuses.
 

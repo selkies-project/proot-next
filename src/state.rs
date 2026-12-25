@@ -81,7 +81,7 @@ impl Drop for View {
         use std::os::unix::ffi::OsStrExt;
         self.remove_placeholders();
         for dir in &self.cleanup_dirs {
-            let _ = std::fs::remove_dir_all(std::ffi::OsStr::from_bytes(dir));
+            crate::scratch::remove(std::path::Path::new(std::ffi::OsStr::from_bytes(dir)));
         }
     }
 }

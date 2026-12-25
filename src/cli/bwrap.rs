@@ -707,7 +707,7 @@ impl<'a> Parser<'a> {
         self.config.cleanup_dirs = vec![dir.as_os_str().as_bytes().to_vec()];
         let applied = made.and_then(|()| self.apply(dir.clone()));
         if applied.is_err() {
-            let _ = fs::remove_dir_all(&dir);
+            crate::scratch::remove(&dir);
         }
         applied
     }
@@ -908,7 +908,7 @@ fn make_dir() -> Result<PathBuf, CliError> {
     let mut base = match std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from) {
         Some(d) if d.is_absolute() && crate::sys::is_private_dir(&d) => d,
         _ => {
-            let name = format!("proot-next-{}", unsafe { libc::getuid() });
+            let name = format!("proot-next-u{}", unsafe { libc::getuid() });
             let mut candidates = vec![std::env::temp_dir().join(&name)];
             if let Some(home) = std::env::var_os("HOME")
                 .map(PathBuf::from)
@@ -937,30 +937,13 @@ fn make_dir() -> Result<PathBuf, CliError> {
         .mode(0o700)
         .create(&base)
         .map_err(|e| CliError::Bwrap(format!("bwrap: cannot create {}: {e}", base.display())))?;
-    let mut seed = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0)
-        ^ (std::process::id() as u64).rotate_left(32);
-    for _ in 0..64 {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
-        let root = base.join(format!("{}-{:08x}", std::process::id(), seed as u32));
-        match fs::DirBuilder::new().mode(0o700).create(&root) {
-            Ok(()) => return Ok(root),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => {
-                return Err(CliError::Bwrap(format!(
-                    "bwrap: cannot create {}: {e}",
-                    root.display()
-                )));
-            }
-        }
-    }
-    Err(CliError::Bwrap(
-        "bwrap: cannot find a free root directory name".into(),
-    ))
+    crate::scratch::sweep(&base, crate::scratch::is_created);
+    crate::scratch::create(&base).map_err(|e| {
+        CliError::Bwrap(format!(
+            "bwrap: cannot create a directory in {}: {e}",
+            base.display()
+        ))
+    })
 }
 
 #[cfg(test)]

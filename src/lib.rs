@@ -27,6 +27,7 @@ pub mod fs;
 mod guest_stub;
 pub mod launch;
 mod procs;
+mod scratch;
 mod seccomp;
 mod signals;
 mod state;

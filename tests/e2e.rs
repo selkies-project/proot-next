@@ -945,6 +945,25 @@ fn launches_that_share_a_rootfs_share_its_mount_points() {
     assert!(!d.join("vk/nvidia.json").exists());
 }
 
+/// The directories of a launch that was killed go with the next one, and those of a launch
+/// that failed, or whose guest closed a directory to itself, with that launch.
+#[test]
+fn directories_left_behind_are_removed() {
+    let tmp = tmpdir("leftovers");
+    let d = tmp.path().canonicalize().unwrap();
+    let script = r#"
+export XDG_RUNTIME_DIR=$PWD/run; mkdir -m 700 run
+$B $S --bind . /d sh -c 'echo > /d/up; exec sleep 30' & while [ ! -e up ]; do sleep 0.05; done
+kill -9 $!; wait $! 2> /dev/null; ls run/bwrap | wc -l; ls run | wc -l
+$B $S --tmpfs /x sh -c 'mkdir -p /x/closed/in; chmod 0 /x/closed'; ls run/bwrap | wc -l
+$B $S --lock-file /nosuch true 2> /dev/null; $B $S --chdir /nosuch true 2> /dev/null; ls run/bwrap | wc -l
+$B $S sh -c 'sleep 3' & sleep 0.2; ls run/bwrap | wc -l; sleep 2.2; $B $S true; ls run/bwrap | wc -l; wait
+ls run run/bwrap
+"#;
+    let (out, err) = bwrap_script_in(&[], &d, script);
+    assert_eq!(out, "1\n2\n1\n1\n2\n1\nrun:\nbwrap\n\nrun/bwrap:", "{err}");
+}
+
 /// PRoot's options as PRoot reads them: a `!` after a guest path is no part of its name, a
 /// relative one starts at the working directory, a binding of what does not exist is warned
 /// about and does not hide the rootfs's own file, and `-i` gives the ids it names.
