@@ -1000,7 +1000,8 @@ fn directories_left_behind_are_removed() {
     let tmp = tmpdir("leftovers");
     let d = tmp.path().canonicalize().unwrap();
     let script = r#"
-export XDG_RUNTIME_DIR=$PWD/run; mkdir -m 700 run
+mkdir -m 700 run; ln -s run runlink; export XDG_RUNTIME_DIR=$PWD/run
+XDG_RUNTIME_DIR=$PWD/runlink/. $B $S --bind /usr /made/here --dir /made/dir ls /made
 $B $S --bind . /d sh -c 'echo > /d/up; exec sleep 30' & while [ ! -e up ]; do sleep 0.05; done
 kill -9 $!; wait $! 2> /dev/null; ls run/bwrap | wc -l; ls run | wc -l
 $B $S --tmpfs /x sh -c 'mkdir -p /x/closed/in; chmod 0 /x/closed'; ls run/bwrap | wc -l
@@ -1009,7 +1010,10 @@ $B $S sh -c 'sleep 3' & sleep 0.2; ls run/bwrap | wc -l; sleep 2.2; $B $S true; 
 ls run run/bwrap
 "#;
     let (out, err) = bwrap_script_in(&[], &d, script);
-    assert_eq!(out, "1\n2\n1\n1\n2\n1\nrun:\nbwrap\n\nrun/bwrap:", "{err}");
+    assert_eq!(
+        out, "dir\nhere\n1\n2\n1\n1\n2\n1\nrun:\nbwrap\n\nrun/bwrap:",
+        "{err}"
+    );
 }
 
 /// `--dev` gives the sandbox the harmless devices and a `/dev/shm` of its own, not the

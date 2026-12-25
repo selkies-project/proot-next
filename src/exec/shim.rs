@@ -82,7 +82,12 @@ pub fn install() -> std::result::Result<PathBuf, String> {
         candidates.push(PathBuf::from(home).join(".cache"));
     }
     let mut last = String::from("no candidate directory");
-    for base in candidates.iter().filter(|b| b.is_dir()) {
+    // By its real path: `running` compares it with what `/proc` names.
+    for base in candidates
+        .iter()
+        .filter_map(|b| b.canonicalize().ok())
+        .filter(|b| b.is_dir())
+    {
         let dir = base.join(format!("proot-next-{}", std::process::id()));
         match install_in(&dir) {
             Ok(()) => {

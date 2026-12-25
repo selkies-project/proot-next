@@ -941,6 +941,8 @@ fn make_dir() -> Result<PathBuf, CliError> {
         .mode(0o700)
         .create(&base)
         .map_err(|e| CliError::Bwrap(format!("bwrap: cannot create {}: {e}", base.display())))?;
+    // What lies in it is told from the caller's own directories by its real path.
+    let base = base.canonicalize().unwrap_or(base);
     crate::scratch::sweep(&base, crate::scratch::is_created);
     crate::scratch::create(&base).map_err(|e| {
         CliError::Bwrap(format!(
