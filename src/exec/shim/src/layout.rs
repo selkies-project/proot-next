@@ -231,6 +231,8 @@ pub enum Len {
     Fixed(usize),
     /// The value of argument `.0`, in bytes.
     Arg(usize),
+    /// The value of argument `.0`, an `int` that is `EINVAL` where it is not positive.
+    Int(usize),
     /// The value of argument `.0` times an element size `.1`.
     Elems(usize, usize),
 }
@@ -319,6 +321,17 @@ const fn ret_bytes(arg: usize) -> Stage {
     Stage::Out(Len::Arg(arg), Produced::Ret)
 }
 
+/// A symlink's target, sized by an argument the kernel takes as an `int`.
+///
+/// # Arguments
+/// * `arg` - The argument that holds the buffer's size.
+///
+/// # Returns
+/// The staging.
+const fn link_target(arg: usize) -> Stage {
+    Stage::Out(Len::Int(arg), Produced::Ret)
+}
+
 /// A socket address whose length is argument 2.
 const SOCKADDR: Stage = Stage::In {
     len: Len::Arg(2),
@@ -394,8 +407,8 @@ pub fn staging_x86_64(nr: i64) -> Option<&'static [(usize, Stage)]> {
     const FSTATAT: &[(usize, Stage)] = &[(1, Path), (2, output(144))];
     const STATX: &[(usize, Stage)] = &[(1, Path), (4, output(256))];
     const STATFS: &[(usize, Stage)] = &[(0, Path), (1, output(120))];
-    const READLINK: &[(usize, Stage)] = &[(0, Path), (1, ret_bytes(2))];
-    const READLINKAT: &[(usize, Stage)] = &[(1, Path), (2, ret_bytes(3))];
+    const READLINK: &[(usize, Stage)] = &[(0, Path), (1, link_target(2))];
+    const READLINKAT: &[(usize, Stage)] = &[(1, Path), (2, link_target(3))];
     const GETCWD: &[(usize, Stage)] = &[(0, ret_bytes(1))];
     const UNAME: &[(usize, Stage)] = &[(0, output(390))];
     const UTIME: &[(usize, Stage)] = &[(0, Path), (1, input(16))];
@@ -473,8 +486,8 @@ pub fn staging_i386(nr: i64) -> Option<&'static [(usize, Stage)]> {
     const STATX: &[(usize, Stage)] = &[(1, Path), (4, output(256))];
     const STATFS: &[(usize, Stage)] = &[(0, Path), (1, output(64))];
     const STATFS64: &[(usize, Stage)] = &[(0, Path), (2, output(84))];
-    const READLINK: &[(usize, Stage)] = &[(0, Path), (1, ret_bytes(2))];
-    const READLINKAT: &[(usize, Stage)] = &[(1, Path), (2, ret_bytes(3))];
+    const READLINK: &[(usize, Stage)] = &[(0, Path), (1, link_target(2))];
+    const READLINKAT: &[(usize, Stage)] = &[(1, Path), (2, link_target(3))];
     const GETCWD: &[(usize, Stage)] = &[(0, ret_bytes(1))];
     const UNAME: &[(usize, Stage)] = &[(0, output(390))];
     const UTIME: &[(usize, Stage)] = &[(0, Path), (1, input(8))];
@@ -562,7 +575,7 @@ pub fn staging_aarch64(nr: i64) -> Option<&'static [(usize, Stage)]> {
     const FSTATAT: &[(usize, Stage)] = &[(1, Path), (2, output(128))];
     const STATX: &[(usize, Stage)] = &[(1, Path), (4, output(256))];
     const STATFS: &[(usize, Stage)] = &[(0, Path), (1, output(120))];
-    const READLINKAT: &[(usize, Stage)] = &[(1, Path), (2, ret_bytes(3))];
+    const READLINKAT: &[(usize, Stage)] = &[(1, Path), (2, link_target(3))];
     const GETCWD: &[(usize, Stage)] = &[(0, ret_bytes(1))];
     const UNAME: &[(usize, Stage)] = &[(0, output(390))];
     const UTIMESAT: &[(usize, Stage)] = &[(1, Path), (2, input(32))];
@@ -634,8 +647,8 @@ pub fn staging_arm(nr: i64) -> Option<&'static [(usize, Stage)]> {
     const STATX: &[(usize, Stage)] = &[(1, Path), (4, output(256))];
     const STATFS: &[(usize, Stage)] = &[(0, Path), (1, output(64))];
     const STATFS64: &[(usize, Stage)] = &[(0, Path), (2, output(84))];
-    const READLINK: &[(usize, Stage)] = &[(0, Path), (1, ret_bytes(2))];
-    const READLINKAT: &[(usize, Stage)] = &[(1, Path), (2, ret_bytes(3))];
+    const READLINK: &[(usize, Stage)] = &[(0, Path), (1, link_target(2))];
+    const READLINKAT: &[(usize, Stage)] = &[(1, Path), (2, link_target(3))];
     const GETCWD: &[(usize, Stage)] = &[(0, ret_bytes(1))];
     const UNAME: &[(usize, Stage)] = &[(0, output(390))];
     const UTIMES: &[(usize, Stage)] = &[(0, Path), (1, input(16))];

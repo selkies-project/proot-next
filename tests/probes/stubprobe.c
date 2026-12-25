@@ -315,6 +315,34 @@ static void bad_pointers(void) {
     munmap(constant, page);
 }
 
+/* The size of a symlink's target is an int, refused unless positive. */
+static void link_sizes(void) {
+    char buf[8];
+    long got[] = {syscall(SYS_readlinkat, AT_FDCWD, "/proc/self/exe", buf, 0),
+                  syscall(SYS_readlinkat, AT_FDCWD, "/proc/self/exe", buf, -1L),
+                  syscall(SYS_readlinkat, AT_FDCWD, "/proc/self/exe", buf, 5)};
+    CHECK("link-sizes", got[0] == -1 && got[1] == -1 && got[2] == 5, "%ld %ld %ld", got[0], got[1], got[2]);
+}
+
+#if defined(__x86_64__)
+/* A call by the 32-bit ABI from 64-bit code is served as such or not at all: the kernel may have
+ * no such ABI, and the stub answers ENOSYS. */
+static void int80(void) {
+    char *low = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0);
+    int st = 0;
+    fflush(stdout);
+    pid_t p = fork();
+    if (p == 0) {
+        long rc = 12;
+        strcpy(low, "/etc");
+        __asm__ volatile("int $0x80" : "+a"(rc) : "b"(low) : "memory", "r8", "r9", "r10", "r11");
+        _exit((int)rc == 0 ? 0 : (int)rc == -ENOSYS ? 1 : 2);
+    }
+    waitpid(p, &st, 0);
+    CHECK("int80", (WIFEXITED(st) && WEXITSTATUS(st) < 2) || WIFSIGNALED(st), "status %x", st);
+}
+#endif
+
 static void threads(void) {
     pthread_t t[48];
     long bad = 0;
@@ -463,6 +491,10 @@ int main(int argc, char **argv) {
     long_paths();
     outputs();
     bad_pointers();
+    link_sizes();
+#if defined(__x86_64__)
+    int80();
+#endif
     threads();
     blocked();
     full_mask_handler();

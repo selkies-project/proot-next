@@ -69,6 +69,10 @@ mod arch {
     pub const RET_REG: usize = 13;
     /// Offset of the syscall number in a `SIGSYS` `siginfo_t`.
     pub const SI_SYSCALL: usize = 24;
+    /// Offset of the ABI the syscall was made by, after it.
+    pub const SI_ARCH: usize = 28;
+    /// The audit number of this build's ABI.
+    pub const AUDIT_ARCH: u32 = 0xc000_003e;
     /// `mmap`, whose offset is in bytes.
     pub const SYS_MMAP: isize = libc::SYS_mmap as isize;
 
@@ -904,6 +908,7 @@ fn length(len: Len, a: &[usize; 6]) -> usize {
     match len {
         Len::Fixed(n) => n,
         Len::Arg(i) => a[i],
+        Len::Int(i) => (a[i] as i32).max(0) as usize,
         Len::Elems(i, size) => a[i].saturating_mul(size),
     }
 }
@@ -924,6 +929,13 @@ unsafe extern "C" fn handler(sig: i32, si: *mut u8, uc: *mut u8) {
         }
         let nr = (si.add(arch::SI_SYSCALL) as *const i32).read() as isize;
         let g = uc.add(arch::UC_GREGS) as *mut usize;
+        #[cfg(target_arch = "x86_64")]
+        if (si.add(arch::SI_ARCH) as *const u32).read() != arch::AUDIT_ARCH {
+            // `int $0x80` from 64-bit code: another table of numbers, other argument registers,
+            // and memory staged for it would have to lie below 4 GiB.
+            g.add(arch::RET_REG).write(err(libc::ENOSYS) as usize);
+            return;
+        }
         let mut a = [0usize; 6];
         for (i, r) in arch::ARG_REGS.iter().enumerate() {
             a[i] = g.add(*r).read();
@@ -1001,6 +1013,10 @@ unsafe fn forward(nr: isize, mut a: [usize; 6], spec: &[(usize, Stage)]) -> isiz
             }
             Stage::Out(len, produced) => {
                 let want = length(len, &a);
+                if want == 0 && matches!(len, Len::Int(_)) {
+                    ret = err(libc::EINVAL);
+                    break;
+                }
                 let unit = match len {
                     Len::Elems(_, size) => size,
                     _ => 1,
@@ -1008,7 +1024,7 @@ unsafe fn forward(nr: isize, mut a: [usize; 6], spec: &[(usize, Stage)]) -> isiz
                 let n = want.min(room.room() / unit * unit);
                 if n < want {
                     match len {
-                        Len::Arg(k) => a[k] = n,
+                        Len::Arg(k) | Len::Int(k) => a[k] = n,
                         Len::Elems(k, size) => a[k] = n / size,
                         Len::Fixed(_) => {}
                     }

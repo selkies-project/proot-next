@@ -300,7 +300,7 @@ mod tests {
         );
         assert_eq!(
             staging_x86_64(267).unwrap()[1],
-            (2, Stage::Out(Len::Arg(3), Produced::Ret))
+            (2, Stage::Out(Len::Int(3), Produced::Ret))
         );
         assert_eq!(
             staging_x86_64(79).unwrap()[0],

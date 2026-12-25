@@ -431,6 +431,11 @@ mailbox descriptor it inherited.
   trampoline at the kernel level; the supervisor answers for `exe`.  The
   auxiliary vector the kernel keeps describes the trampoline but for
   `AT_EXECFN`.
+- A call made with `int $0x80` from 64-bit code that the stub would serve is
+  `ENOSYS`, as from x32.
+- `mlockall` counts the 16 MiB of the mailbox against `RLIMIT_MEMLOCK`, and
+  fails with `ENOMEM` under the usual limit of 8 MiB.
+- A `SIGSYS` sent to a program that blocks it is not held back.
 - A vfork child that changes the `SIGSYS` action changes it for its parent
   too, since the recorded action lives in shared memory.
 - A program that longjmps out of a signal handler that interrupted the
