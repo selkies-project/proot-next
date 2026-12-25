@@ -36,6 +36,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(target_arch = "x86_64")]
 const SHIM: &[u8] = include_bytes!("shim/bin/shim-x86_64");
@@ -316,15 +317,22 @@ pub fn write_record(tgid: i32, plan: &ExecPlan, trapped: Option<&Trapped>) -> Re
             rec.text(b'p', path);
         }
     }
-    std::fs::OpenOptions::new()
+    // In one step: of threads that exec at once, one may have its trampoline read the record while
+    // the call of another writes its own.
+    static WRITTEN: AtomicU64 = AtomicU64::new(0);
+    let n = WRITTEN.fetch_add(1, Ordering::Relaxed);
+    let whole = dir.join(format!("r{tgid}.{n}"));
+    let written = std::fs::OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(dir.join(format!("r{tgid}")))
+        .open(&whole)
         .and_then(|mut f| f.write_all(&rec.bytes))
-        .map_err(|e| e.raw_os_error().unwrap_or(libc::EIO))
+        .and_then(|()| std::fs::rename(&whole, dir.join(format!("r{tgid}"))));
+    written.map_err(|e| {
+        let _ = std::fs::remove_file(&whole);
+        e.raw_os_error().unwrap_or(libc::EIO)
+    })
 }
 
 /// What a record carries in the guest-stub restricted mode.
