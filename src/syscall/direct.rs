@@ -99,6 +99,7 @@ pub fn dispatch(r: &Req, nr: i64) -> Option<Result<Outcome>> {
         EXECVE => do_execve(r, false),
         EXECVEAT => do_execve(r, true),
         CHDIR => r.path(0).and_then(|p| set_cwd(r, libc::AT_FDCWD, &p)),
+        FCHDIR if (r.arg(0) as i32) < 0 => Err(libc::EBADF),
         FCHDIR => set_cwd(r, r.arg(0) as i32, b"."),
         CHROOT => do_chroot(r),
         CONNECT => do_sockaddr(r, r.arg(0) as i32, r.arg(1), r.arg(2) as usize, true),

@@ -365,6 +365,7 @@ static void refused_flags(void) {
     SAY(syscall(SYS_utimensat, AT_FDCWD, "f", NULL, 0x40000000));
     long mode_set = syscall(452 /* fchmodat2 */, AT_FDCWD, "f", 0600, 0x40000000);
     printf("fchmodat2: %d\n", mode_set == 0 || (errno != EINVAL && errno != ENOSYS));
+    SAY(fchdir(AT_FDCWD));
     SAY(chroot("none"));
     SAY(chroot("f"));
 }
