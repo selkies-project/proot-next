@@ -251,9 +251,16 @@ impl<'a> Req<'a> {
         }
     }
 
+    /// [`Req::check_writable`] for something about to be changed: where nothing is there the
+    /// answer is its lookup's, as it comes first.
+    fn check_changeable(&self, resolved: &Resolved) -> Result<()> {
+        self.check_writable(resolved)
+            .map_err(|e| resolved.mode_nofollow().err().unwrap_or(e))
+    }
+
     /// [`Req::check_writable`] for a name about to be made: where something has it already the
     /// answer is `EEXIST`, read-only or not.
-    fn check_creatable(&self, resolved: &Resolved) -> Result<()> {
+    pub(super) fn check_creatable(&self, resolved: &Resolved) -> Result<()> {
         self.check_writable(resolved).map_err(|e| {
             if resolved.mode_nofollow().is_ok() {
                 libc::EEXIST
@@ -602,7 +609,7 @@ fn timespecs_from_tracee(r: &Req, addr: u64) -> Result<Option<[u8; 32]>> {
 
 /// Runs `utimensat(2)` on a resolved path with an optional timespec pair.
 fn host_utimensat(r: &Req, resolved: &Resolved, times: Option<&[u8; 32]>, flags: i64) -> Result<i64> {
-    r.check_writable(resolved)?;
+    r.check_changeable(resolved)?;
     let (dfd, c, nofollow) = resolved.at(!follow(flags))?;
     let flags = other_flags(flags, libc::AT_SYMLINK_NOFOLLOW | libc::AT_EMPTY_PATH) | nofollow_flag(nofollow);
     let tp = times.map(|t| t.as_ptr()).unwrap_or(std::ptr::null());
@@ -663,7 +670,8 @@ enum Opening {
 /// * `deref` - Whether a final symlink is followed.
 ///
 /// # Errors
-/// `EROFS` for a write beneath a read-only binding, or the errno of reaching a FIFO.
+/// `EROFS` for a write beneath a read-only binding, or what the kernel says before that, and the
+/// errno of reaching a FIFO.
 fn prepare_open(
     r: &Req,
     resolved: &Resolved,
@@ -678,15 +686,15 @@ fn prepare_open(
     } else {
         resolved.mode_nofollow()
     };
-    let kind = looked.ok().map(|m| m & libc::S_IFMT);
+    let kind = looked.map(|m| m & libc::S_IFMT);
     match kind {
-        Some(libc::S_IFCHR | libc::S_IFBLK) => {
+        Ok(libc::S_IFCHR | libc::S_IFBLK) => {
             if path_addr.is_some() && resolved.host == path {
                 return Ok(Opening::Answered(Outcome::Continue));
             }
             return Ok(Opening::Here(flags));
         }
-        Some(libc::S_IFIFO) => {
+        Ok(libc::S_IFIFO) => {
             // It is not to be there: the kernel says so before it waits.
             if exclusive(flags) {
                 return Ok(Opening::Here(flags));
@@ -709,22 +717,24 @@ fn prepare_open(
         }
         _ => {}
     }
-    let refused = if writes(flags) || creates(flags) {
-        r.check_writable(resolved)
-    } else {
-        Ok(())
-    };
-    match refused {
-        // What exists may be opened for reading, whether or not it was to be made.
-        Err(_) if kind.is_some() && !writes(flags) => {
-            Ok(Opening::Here(if flags & libc::O_EXCL as i64 == 0 {
-                flags & !(libc::O_CREAT as i64)
-            } else {
-                flags
-            }))
-        }
-        refused => refused.map(|()| Opening::Here(flags)),
+    if !writes(flags) && !creates(flags) {
+        return Ok(Opening::Here(flags));
     }
+    let Err(refusal) = r.check_writable(resolved) else {
+        return Ok(Opening::Here(flags));
+    };
+    // The kernel sees the name, and what it names, before the mount.
+    Err(match kind {
+        Err(missing) if flags & libc::O_CREAT as i64 == 0 => missing,
+        Err(_) => refusal,
+        Ok(_) if exclusive(flags) => libc::EEXIST,
+        // What exists may be opened for reading, whether or not it was to be made.
+        Ok(_) if !writes(flags) => return Ok(Opening::Here(flags & !(libc::O_CREAT as i64))),
+        Ok(libc::S_IFLNK) => libc::ELOOP,
+        Ok(libc::S_IFDIR) if !temporary(flags) => libc::EISDIR,
+        Ok(kind) if kind != libc::S_IFDIR && flags & libc::O_DIRECTORY as i64 != 0 => libc::ENOTDIR,
+        Ok(_) => refusal,
+    })
 }
 
 /// Refuses with `EISDIR` an open that would make a file and has a slash after its name.
@@ -1759,8 +1769,15 @@ fn do_rename(r: &Req, olddirfd: i32, old: &[u8], newdirfd: i32, new: &[u8], flag
         (from, to) => (from?, to?),
     };
     r.valid()?;
-    r.check_writable(&from.resolved)?;
-    r.check_writable(&to.resolved)?;
+    // A read-only binding is a mount of its own, which nothing is renamed out of or into.
+    let [old_mount, new_mount] = [&from, &to].map(|entry| r.fs().binding_for_guest(&entry.resolved.guest));
+    if [old_mount, new_mount].iter().flatten().any(|b| b.read_only) {
+        let one = match (old_mount, new_mount) {
+            (Some(old), Some(new)) => std::ptr::eq(old, new),
+            _ => false,
+        };
+        return Err(if one { libc::EROFS } else { libc::EXDEV });
+    }
     if from.resolved.is_mount_point() || to.resolved.is_mount_point() {
         return Err(libc::EBUSY);
     }
@@ -1854,7 +1871,7 @@ fn do_chmod(r: &Req, dirfd: i32, path: &[u8], mode: i64, flags: i64) -> Result<O
             r.translate(dirfd, path, follow(flags))?
         };
         r.valid()?;
-        r.check_writable(&resolved)?;
+        r.check_changeable(&resolved)?;
         let (fd, st_mode) = resolved.object(follow(flags))?;
         if st_mode & libc::S_IFMT == libc::S_IFLNK {
             return Ok(Err(libc::EOPNOTSUPP));
@@ -1879,7 +1896,7 @@ fn do_chown(r: &Req, dirfd: i32, path: &[u8], uid: i64, gid: i64, flags: i64) ->
     }
     let resolved = flags_first(r.translate(dirfd, path, follow(flags)), flags, AT_FLAGS)?;
     r.valid()?;
-    r.check_writable(&resolved)?;
+    r.check_changeable(&resolved)?;
     let (dfd, c, nofollow) = resolved.at(!follow(flags))?;
     let rc = check(unsafe {
         libc::syscall(
@@ -1911,8 +1928,13 @@ fn do_truncate(r: &Req) -> Result<Outcome> {
     let rc = retrying(|| {
         let resolved = r.translate(libc::AT_FDCWD, &path, true)?;
         r.valid()?;
-        r.check_writable(&resolved)?;
-        let (fd, _) = resolved.object(true)?;
+        let (fd, mode) = resolved.object(true)?;
+        r.check_writable(&resolved)
+            .map_err(|e| match mode & libc::S_IFMT {
+                libc::S_IFREG => e,
+                libc::S_IFDIR => libc::EISDIR,
+                _ => libc::EINVAL,
+            })?;
         let c = fd_path(&fd);
         Ok(check(unsafe {
             libc::syscall(libc::SYS_truncate, c.as_ptr(), len)
@@ -2026,7 +2048,7 @@ fn do_setxattr(r: &Req, nofollow: bool) -> Result<Outcome> {
     let rc = retrying(|| {
         let resolved = r.translate(libc::AT_FDCWD, &path, !nofollow)?;
         r.valid()?;
-        r.check_writable(&resolved)?;
+        r.check_changeable(&resolved)?;
         let (c, _keep) = xattr_target(&resolved, nofollow)?;
         let nr = if nofollow && !resolved.is_mount_point() {
             libc::SYS_lsetxattr
@@ -2092,7 +2114,7 @@ fn do_removexattr(r: &Req, nofollow: bool) -> Result<Outcome> {
     let rc = retrying(|| {
         let resolved = r.translate(libc::AT_FDCWD, &path, !nofollow)?;
         r.valid()?;
-        r.check_writable(&resolved)?;
+        r.check_changeable(&resolved)?;
         let (c, _keep) = xattr_target(&resolved, nofollow)?;
         let nr = if nofollow && !resolved.is_mount_point() {
             libc::SYS_lremovexattr

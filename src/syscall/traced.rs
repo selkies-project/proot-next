@@ -3,7 +3,7 @@
 
 use crate::exec::{self, Answer, shim};
 use crate::fs::Fs;
-use crate::fs::translate::{detranslate_path, translate, translate_path};
+use crate::fs::translate::{translate, translate_path};
 use crate::note;
 use crate::state::Ctx;
 use crate::sys::Result;
@@ -290,12 +290,9 @@ fn translate_sockaddr(
     let mut host = resolved.host.clone();
     let mut parent = None;
     // A bind makes the socket's file, which a read-only binding refuses as it does any other.
-    if !deref_final
-        && fs
-            .binding_for_guest(&detranslate_path(fs, &host))
-            .is_some_and(|b| b.read_only)
-    {
-        return Err(libc::EROFS);
+    if !deref_final && fs.binding_for_guest(&resolved.guest).is_some_and(|b| b.read_only) {
+        let taken = resolved.mode_nofollow().is_ok();
+        return Err(if taken { libc::EADDRINUSE } else { libc::EROFS });
     }
     if host == path {
         return Ok(None);

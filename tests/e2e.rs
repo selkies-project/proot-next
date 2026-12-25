@@ -573,6 +573,68 @@ print(t(lambda: os.fchmod(m, 0o600)), t(lambda: os.close(os.open('/proc/self/fd/
     assert_eq!(std::fs::read(ro.join("f")).unwrap(), b"kept");
 }
 
+/// What a read-only binding answers is what a read-only bind mount does, in the kernel's order: a
+/// missing or taken name first, `EXDEV` for a rename across it, and `EROFS` for a change through a
+/// descriptor too, where `fchmod` and `fsetxattr` changed the file (`tests/probes/readonly.c`,
+/// whose expectations hold natively on such a mount).
+#[test]
+fn errors_beneath_a_read_only_binding_come_in_the_kernels_order() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tmpdir("ro-mount");
+    let d = tmp.path().to_path_buf();
+    let bin = compile_probe("readonly", &d);
+    let (ro, rw) = (d.join("ro"), d.join("rw"));
+    std::fs::create_dir_all(ro.join("d")).unwrap();
+    std::fs::create_dir(&rw).unwrap();
+    std::fs::write(ro.join("f"), "kept").unwrap();
+    std::fs::write(ro.join("d/f"), "kept").unwrap();
+    std::os::unix::fs::symlink("f", ro.join("lf")).unwrap();
+    assert!(
+        Command::new("mkfifo")
+            .arg(ro.join("p"))
+            .status()
+            .unwrap()
+            .success()
+    );
+    std::fs::set_permissions(ro.join("f"), std::fs::Permissions::from_mode(0o644)).unwrap();
+    let bwrap = d.join("bwrap");
+    std::os::unix::fs::symlink(proot(), &bwrap).unwrap();
+    for (key, value) in [
+        ("NO_MODE", ""),
+        ("PROOT_NO_PTRACE", "1"),
+        ("PROOT_GUEST_STUB", "force"),
+    ] {
+        let o = Command::new("timeout")
+            .args(["-s", "KILL", "20"])
+            .arg(&bwrap)
+            .env(key, value)
+            .args([
+                "--ro-bind",
+                "/",
+                "/",
+                "--dev",
+                "/dev",
+                "--proc",
+                "/proc",
+                "--ro-bind",
+            ])
+            .args([ro.as_os_str(), "/mnt".as_ref(), "--bind".as_ref()])
+            .args([&rw, &rw, &bin])
+            .args(["/mnt".as_ref(), rw.as_os_str()])
+            .output()
+            .unwrap();
+        assert_eq!(
+            stdout(&o),
+            "0 differ",
+            "{key}={value}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        let mode = std::fs::metadata(ro.join("f")).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o644, "{key}={value}");
+        std::fs::remove_file(rw.join("there")).unwrap();
+    }
+}
+
 /// A program writing to a pipe nobody reads dies of `SIGPIPE`, as it does natively: the
 /// runtime's own disposition, which ignores the signal, does not reach the guest, where `yes`
 /// printed "Broken pipe" and returned 1.  A caller that ignores it still passes that on, and
@@ -1806,6 +1868,7 @@ fn a_program_that_asks_for_an_executable_stack_gets_it() {
 /// `access`.
 #[test]
 fn a_read_only_binding_answers_as_a_read_only_mount() {
+    use std::os::unix::fs::PermissionsExt;
     let tmp = tmpdir("ro-answers");
     let d = tmp.path().to_path_buf();
     std::fs::create_dir_all(d.join("ro/dir")).unwrap();

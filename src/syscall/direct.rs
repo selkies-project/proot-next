@@ -636,7 +636,8 @@ fn do_sockaddr(r: &Req, sockfd: i32, addr: u64, len: usize, connect: bool) -> Re
     // A bind makes the socket's file: refused beneath a read-only binding, however the path
     // is reached, the host's own included.
     if !connect {
-        r.check_writable(&resolved)?;
+        r.check_creatable(&resolved)
+            .map_err(|e| if e == libc::EEXIST { libc::EADDRINUSE } else { e })?;
     }
     if resolved.host == path {
         return Ok(Outcome::Continue);
