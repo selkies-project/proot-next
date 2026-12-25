@@ -325,6 +325,28 @@ static void directories_that_change(const char *top) {
     SAY(openat(999, "x", O_RDONLY));
 }
 
+// A directory that may not be searched gives not even its two dots.
+static void dots_of_a_closed_directory(const char *top) {
+    mkdir("nox", 0755);
+    chmod("nox", 0600);
+    SAY(stat("nox", &st));
+    SAY(stat("nox/", &st));
+    SAY(stat("nox/.", &st));
+    SAY(stat("nox/..", &st));
+    SAY(stat("nox/../nox", &st));
+    SAY(open("nox/../made", O_CREAT | O_WRONLY, 0600));
+    chmod("nox", 0700);
+    if (chdir("nox"))
+        exit(3);
+    chmod(".", 0600);
+    SAY(stat(".", &st));
+    SAY(stat("..", &st));
+    SAY(stat("", &st));
+    if (chdir(top))
+        exit(3);
+    rmdir("nox");
+}
+
 // /proc marks the link of a removed directory with these words, which a name may hold too.
 static void a_name_that_ends_as_a_removed_ones_link(const char *top) {
     char buf[4096], link[64];
@@ -471,6 +493,7 @@ int main(int argc, char **argv) {
     openat2_limits();
     proc_self();
     directories_that_change(argv[1]);
+    dots_of_a_closed_directory(argv[1]);
     a_name_that_ends_as_a_removed_ones_link(argv[1]);
     a_fifo();
     refused_flags();

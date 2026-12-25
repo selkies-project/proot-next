@@ -33,6 +33,10 @@ pub const CREATES: u64 = 1 << 63;
 /// Stands in the walk for the slash after the last name of such a symlink.
 const SLASH: &[u8] = b"/";
 
+/// Stands in the walk for a slash after the last name of any other path: a directory is asked for,
+/// and unlike for a `.` nothing is looked up in it.
+const DIRECTORY: &[u8] = b"//";
+
 /// Walks started over, after a component changed under the walk, before
 /// giving up with `ELOOP`.
 const MAX_RESTARTS: u32 = 3;
@@ -435,8 +439,15 @@ fn walk(
     let mut hops = 0u32;
     while let Some(comp) = queue.pop_front() {
         let is_final = queue.is_empty();
+        // Any name is looked up in a directory that may be searched, these two as well.
+        if matches!(comp.as_slice(), b"." | b"..")
+            && seated
+            && let Some(dir) = &cur
+        {
+            fstatat_mode(dir, b".")?;
+        }
         match comp.as_slice() {
-            b"." | SLASH => continue,
+            b"." | DIRECTORY | SLASH => continue,
             b".." => {
                 if result == start.guest {
                     if start.held_to(libc::RESOLVE_BENEATH) {
@@ -889,7 +900,7 @@ fn proc_pid(path: &[u8]) -> Option<i32> {
 }
 
 /// The non-empty components of a path, in order.  A slash after the last one asks for a
-/// directory, as a `.` below it does.
+/// directory ([`DIRECTORY`]).
 fn components(path: &[u8]) -> VecDeque<Vec<u8>> {
     let mut out: VecDeque<Vec<u8>> = path
         .split(|&c| c == b'/')
@@ -897,7 +908,7 @@ fn components(path: &[u8]) -> VecDeque<Vec<u8>> {
         .map(<[u8]>::to_vec)
         .collect();
     if path.ends_with(b"/") && !out.is_empty() {
-        out.push_back(b".".to_vec());
+        out.push_back(DIRECTORY.to_vec());
     }
     out
 }
@@ -906,7 +917,7 @@ fn components(path: &[u8]) -> VecDeque<Vec<u8>> {
 fn append_rest(mut path: Vec<u8>, rest: &[Vec<u8>]) -> Vec<u8> {
     for comp in rest {
         match comp.as_slice() {
-            b"." => {}
+            b"." | DIRECTORY => {}
             b".." => pop_component(&mut path),
             c => path = join(&path, c),
         }
