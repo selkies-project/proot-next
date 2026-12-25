@@ -929,10 +929,10 @@ until('ready'); time.sleep(0.2); type('\x03'); print(ended(pid))
 editor = '''
 import os, signal, time
 def stop(*_):
-    time.sleep(0.3); os.listdir('/usr'); print('restored', flush=True)
+    time.sleep(0.3); os.listdir('/usr'); os.write(1, b'restored\\n')  # Not print: the signal may come inside one.
     signal.signal(signal.SIGTSTP, signal.SIG_DFL); os.kill(os.getpid(), signal.SIGTSTP)
 signal.signal(signal.SIGTSTP, stop)
-print('ready', flush=True); time.sleep(0.8); os.listdir('/usr'); print('back', flush=True)
+os.write(1, b'ready\\n'); time.sleep(0.8); os.listdir('/usr'); os.write(1, b'back\\n')
 '''
 pid = start(P, '-r', '/', '-b', '/etc:/pn-x', 'python3', '-c', editor)
 until('ready'); type('\x1a'); until('restored'); print(ended(pid))
@@ -1868,7 +1868,6 @@ fn a_program_that_asks_for_an_executable_stack_gets_it() {
 /// `access`.
 #[test]
 fn a_read_only_binding_answers_as_a_read_only_mount() {
-    use std::os::unix::fs::PermissionsExt;
     let tmp = tmpdir("ro-answers");
     let d = tmp.path().to_path_buf();
     std::fs::create_dir_all(d.join("ro/dir")).unwrap();
