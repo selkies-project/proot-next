@@ -4,8 +4,15 @@ use crate::sys::Result;
 
 /// Program header type of the dynamic loader path.
 const PT_INTERP: u32 = 3;
-/// Maximum number of program headers we are willing to walk.
-const MAX_PHNUM: usize = 512;
+/// `e_type` of a fixed-address executable.
+const ET_EXEC: u16 = 2;
+/// `e_type` of a position-independent executable or shared object.
+const ET_DYN: u16 = 3;
+/// Longest interpreter path the kernel takes, terminating NUL included.
+const INTERP_MAX: u64 = 4096;
+/// The start of a file the kernel tells its format by (`BINPRM_BUF_SIZE`), and the longest `#!`
+/// line.
+pub const HEAD_LEN: usize = 256;
 
 /// What an `execve` needs to know about an ELF file.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -23,119 +30,119 @@ pub enum FileKind {
     Elf64(ElfInfo),
     /// A 32-bit ELF file.
     Elf32(ElfInfo),
-    /// A `#!` script; the payload is the first line without the `#!`.
-    Shebang(Vec<u8>),
+    /// A `#!` script; the payload is what the kernel reads its first line from, for
+    /// [`parse`](super::shebang::parse).
+    Shebang(Box<[u8; HEAD_LEN]>),
     /// Anything else; the kernel will refuse it with `ENOEXEC`.
     Other,
 }
 
+/// Most bytes of program headers the kernel reads: a page, and no more than 64 KB.
+fn phdrs_max() -> usize {
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    usize::try_from(page).unwrap_or(4096).min(65536)
+}
+
+/// Where the fields of one ELF class are.
+struct Class {
+    /// Width of an address or offset.
+    width: usize,
+    /// Offset of `e_phoff`.
+    phoff: usize,
+    /// Offset of `e_phentsize`, which `e_phnum` follows.
+    phentsize: usize,
+    /// Size of a program header.
+    phdr: usize,
+    /// Offset of `p_offset` in one.
+    offset: usize,
+    /// Offset of `p_filesz` in one.
+    filesz: usize,
+}
+
+const CLASS32: Class = Class {
+    width: 4,
+    phoff: 28,
+    phentsize: 42,
+    phdr: 32,
+    offset: 4,
+    filesz: 16,
+};
+
+const CLASS64: Class = Class {
+    width: 8,
+    phoff: 32,
+    phentsize: 54,
+    phdr: 56,
+    offset: 8,
+    filesz: 32,
+};
+
+/// The little-endian number of `width` bytes at `at`, which the caller made sure `b` holds.
+fn number(b: &[u8], at: usize, width: usize) -> u64 {
+    b[at..at + width]
+        .iter()
+        .rev()
+        .fold(0, |n, &byte| n << 8 | u64::from(byte))
+}
+
 /// Classifies a file from its leading bytes and, for ELF, its program headers.
-///
-/// Both ELF classes are read: the 64-bit layout (`e_phoff` at 32, `Elf64_Phdr`
-/// of 56 bytes) and the 32-bit one (`e_phoff` at 28, `Elf32_Phdr` of 32 bytes).
 ///
 /// # Arguments
 /// * `head` - The first bytes of the file (at least 64 for ELF, up to a few KiB).
 /// * `read_at` - Reads `len` bytes at `offset` of the same file, for headers past `head`.
 ///
 /// # Returns
-/// The [`FileKind`].  An ELF whose program headers cannot be read is
-/// reported as `Other` so the kernel gives the final verdict.
+/// The [`FileKind`].  An ELF file the kernel would refuse for its headers is `Other`, so the
+/// kernel gives the final verdict: taken for a static program instead, it would be the kernel
+/// that opened its interpreter, on the host.
 pub fn classify(head: &[u8], read_at: &mut dyn FnMut(u64, usize) -> Result<Vec<u8>>) -> FileKind {
     if head.starts_with(b"#!") {
-        let line = &head[2..];
-        let end = line
-            .iter()
-            .position(|&b| b == b'\n')
-            .unwrap_or(line.len().min(255));
-        return FileKind::Shebang(line[..end.min(255)].to_vec());
+        let mut line = Box::new([0; HEAD_LEN]);
+        let n = head.len().min(HEAD_LEN);
+        line[..n].copy_from_slice(&head[..n]);
+        return FileKind::Shebang(line);
     }
-    if head.len() < 64 || &head[..4] != b"\x7fELF" {
+    // Little-endian alone: nothing else runs on the hosts there are.
+    if head.len() < 64 || &head[..4] != b"\x7fELF" || head[5] != 1 {
         return FileKind::Other;
     }
-    let is64 = match head[4] {
-        1 => false,
-        2 => true,
+    let (class, wrap): (Class, fn(ElfInfo) -> FileKind) = match head[4] {
+        1 => (CLASS32, FileKind::Elf32),
+        2 => (CLASS64, FileKind::Elf64),
         _ => return FileKind::Other,
     };
-    if head[5] != 1 {
-        // Big-endian ELF on x86_64 cannot run anyway.
+    let kind = number(head, 16, 2) as u16;
+    let machine = number(head, 18, 2) as u16;
+    let phnum = number(head, class.phentsize + 2, 2) as usize;
+    if !matches!(kind, ET_EXEC | ET_DYN)
+        || number(head, class.phentsize, 2) as usize != class.phdr
+        || !(1..=phdrs_max() / class.phdr).contains(&phnum)
+    {
         return FileKind::Other;
     }
-    let machine = u16::from_le_bytes(head[18..20].try_into().unwrap());
-    let wrap = |info: ElfInfo| {
-        if is64 {
-            FileKind::Elf64(info)
-        } else {
-            FileKind::Elf32(info)
-        }
-    };
-    // Header geometry per class: (phoff, phentsize, phnum, minimum phentsize,
-    // p_offset field, p_filesz field, field width).
-    let (phoff, phentsize, phnum, min_ent, off_field, sz_field, width) = if is64 {
-        (
-            u64::from_le_bytes(head[32..40].try_into().unwrap()),
-            u16::from_le_bytes(head[54..56].try_into().unwrap()) as usize,
-            u16::from_le_bytes(head[56..58].try_into().unwrap()) as usize,
-            56,
-            8,
-            32,
-            8,
-        )
-    } else {
-        (
-            u32::from_le_bytes(head[28..32].try_into().unwrap()) as u64,
-            u16::from_le_bytes(head[42..44].try_into().unwrap()) as usize,
-            u16::from_le_bytes(head[44..46].try_into().unwrap()) as usize,
-            32,
-            4,
-            16,
-            4,
-        )
-    };
-    if phentsize < min_ent || phnum == 0 || phnum > MAX_PHNUM {
-        return wrap(ElfInfo {
-            interp: None,
-            machine,
-        });
-    }
-    let table = match read_at(phoff, phentsize * phnum) {
-        Ok(t) if t.len() == phentsize * phnum => t,
+    let len = class.phdr * phnum;
+    let table = match read_at(number(head, class.phoff, class.width), len) {
+        Ok(t) if t.len() == len => t,
         _ => return FileKind::Other,
     };
-    let field = |ph: &[u8], at: usize| -> u64 {
-        if width == 8 {
-            u64::from_le_bytes(ph[at..at + 8].try_into().unwrap())
-        } else {
-            u32::from_le_bytes(ph[at..at + 4].try_into().unwrap()) as u64
-        }
-    };
-    for ph in table.chunks_exact(phentsize) {
-        let p_type = u32::from_le_bytes(ph[0..4].try_into().unwrap());
-        if p_type != PT_INTERP {
-            continue;
-        }
-        let offset = field(ph, off_field);
-        let filesz = field(ph, sz_field) as usize;
-        if filesz == 0 || filesz > 4096 {
+    let mut interp = None;
+    if let Some(ph) = table
+        .chunks_exact(class.phdr)
+        .find(|ph| number(ph, 0, 4) == u64::from(PT_INTERP))
+    {
+        let filesz = number(ph, class.filesz, class.width);
+        if !(2..=INTERP_MAX).contains(&filesz) {
             return FileKind::Other;
         }
-        let mut interp = match read_at(offset, filesz) {
-            Ok(i) => i,
-            Err(_) => return FileKind::Other,
-        };
-        while interp.last() == Some(&0) {
-            interp.pop();
+        match read_at(number(ph, class.offset, class.width), filesz as usize) {
+            // The kernel opens what comes before the first NUL.
+            Ok(path) if path.last() == Some(&0) => {
+                interp = path.split(|&b| b == 0).next().map(<[u8]>::to_vec);
+            }
+            _ => return FileKind::Other,
         }
-        return wrap(ElfInfo {
-            interp: Some(interp),
-            machine,
-        });
     }
-    wrap(ElfInfo {
-        interp: None,
-        machine,
-    })
+    wrap(ElfInfo { interp, machine })
 }
 
 /// Classifies the file at `host_path` by reading it.
@@ -193,6 +200,7 @@ mod tests {
         f[..4].copy_from_slice(b"\x7fELF");
         f[4] = 2;
         f[5] = 1;
+        f[16..18].copy_from_slice(&ET_DYN.to_le_bytes());
         f[18..20].copy_from_slice(&62u16.to_le_bytes());
         f[32..40].copy_from_slice(&64u64.to_le_bytes()); // phoff
         f[54..56].copy_from_slice(&56u16.to_le_bytes()); // phentsize
@@ -213,6 +221,7 @@ mod tests {
         f[..4].copy_from_slice(b"\x7fELF");
         f[4] = 1;
         f[5] = 1;
+        f[16..18].copy_from_slice(&ET_EXEC.to_le_bytes());
         f[28..32].copy_from_slice(&64u32.to_le_bytes()); // phoff
         f[42..44].copy_from_slice(&32u16.to_le_bytes()); // phentsize
         f[44..46].copy_from_slice(&1u16.to_le_bytes()); // phnum
@@ -253,26 +262,75 @@ mod tests {
         );
     }
 
+    /// Classifies a whole file held in memory.
+    fn classify_bytes(file: &[u8]) -> FileKind {
+        classify(&file[..file.len().min(4096)], &mut |off, len| {
+            let off = usize::try_from(off).map_err(|_| libc::EINVAL)?;
+            let end = off.checked_add(len).ok_or(libc::EINVAL)?;
+            file.get(off..end).map(<[u8]>::to_vec).ok_or(libc::EIO)
+        })
+    }
+
     #[test]
     fn classifies_others() {
-        let mut nop = |_: u64, _: usize| Err(libc::EIO);
+        assert!(matches!(
+            classify_bytes(b"#!/bin/sh -e\necho"),
+            FileKind::Shebang(line) if line.starts_with(b"#!/bin/sh -e\necho\0\0")
+        ));
+        assert_eq!(classify_bytes(b"MZ.."), FileKind::Other);
+        let whole = fake_elf(b"/ld");
+        assert!(matches!(classify_bytes(&whole), FileKind::Elf64(_)));
+        let with = |at: usize, bytes: &[u8]| {
+            let mut f = whole.clone();
+            f[at..at + bytes.len()].copy_from_slice(bytes);
+            classify_bytes(&f)
+        };
+        assert_eq!(with(16, &1u16.to_le_bytes()), FileKind::Other, "an object file");
         assert_eq!(
-            classify(b"#!/bin/sh -e\necho", &mut nop),
-            FileKind::Shebang(b"/bin/sh -e".to_vec())
+            with(56, &0u16.to_le_bytes()),
+            FileKind::Other,
+            "no program headers"
         );
-        assert_eq!(classify(b"MZ..", &mut nop), FileKind::Other);
-        let mut e32 = vec![0u8; 64];
-        e32[..4].copy_from_slice(b"\x7fELF");
-        e32[4] = 1;
-        e32[5] = 1;
-        // No program headers: a static 32-bit executable as far as we can tell.
+        assert_eq!(with(54, &64u16.to_le_bytes()), FileKind::Other, "longer headers");
+        assert_eq!(with(32, &u64::MAX.to_le_bytes()), FileKind::Other, "none to read");
         assert_eq!(
-            classify(&e32, &mut nop),
-            FileKind::Elf32(ElfInfo {
-                interp: None,
-                machine: 0
-            })
+            with(64 + 32, &1u64.to_le_bytes()),
+            FileKind::Other,
+            "an empty path"
         );
+        assert_eq!(
+            with(64 + 32, &u64::MAX.to_le_bytes()),
+            FileKind::Other,
+            "an endless path"
+        );
+        assert_eq!(with(120 + 3, b"x"), FileKind::Other, "a path without an end");
+        for len in 0..whole.len() {
+            assert_eq!(classify_bytes(&whole[..len]), FileKind::Other, "cut at {len}");
+        }
+    }
+
+    #[test]
+    fn finds_the_interpreter_after_as_many_headers_as_the_kernel_reads() {
+        let most = phdrs_max() / 56;
+        for (n, found) in [(65, true), (most, true), (most + 1, false)] {
+            let mut f = fake_elf(b"/guest/ld.so\0hidden");
+            let header = f[64..120].to_vec();
+            let at = f.len() as u64;
+            f[32..40].copy_from_slice(&at.to_le_bytes());
+            f[56..58].copy_from_slice(&(n as u16).to_le_bytes());
+            f.resize(f.len() + (n - 1) * 56, 0);
+            f.extend_from_slice(&header);
+            let info = ElfInfo {
+                interp: Some(b"/guest/ld.so".to_vec()),
+                machine: 62,
+            };
+            let want = if found {
+                FileKind::Elf64(info)
+            } else {
+                FileKind::Other
+            };
+            assert_eq!(classify_bytes(&f), want, "{n} headers");
+        }
     }
 
     #[test]

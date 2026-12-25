@@ -72,8 +72,8 @@ unsafe extern "C" {}
 
 /// Largest record accepted; an environment and a few BPF programs fit many times over.
 const RECORD_MAX: usize = 1 << 20;
-/// Largest argument vector forwarded, the kernel's own ceiling being far below this.
-const ARGV_MAX: usize = 1 << 17;
+/// Largest argument vector forwarded; the kernel takes 6 MB of one at most, pointers included.
+const ARGV_MAX: usize = 1 << 20;
 /// Largest environment forwarded.
 const ENV_MAX: usize = 1 << 15;
 /// Most seccomp programs a record may carry.

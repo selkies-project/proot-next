@@ -59,7 +59,7 @@ use std::path::Component;
 use std::sync::{Arc, Mutex};
 
 /// Upper bound on argv entries read from the tracee.
-const MAX_ARGV: usize = 1 << 18;
+const MAX_ARGV: usize = 1 << 20;
 /// `e_machine` of the host's programs, the ones the loader maps.
 #[cfg(target_arch = "x86_64")]
 const HOST_MACHINE: u16 = 62;
@@ -69,8 +69,8 @@ const HOST_MACHINE: u16 = 183;
 /// Number of entries the loader takes before the program's own argument vector: its alias, the
 /// program and the path to report as `AT_EXECFN`.
 pub const LOADER_ARGS: usize = 3;
-/// Maximum nesting of `#!` interpreters (the kernel allows 4).
-const MAX_SHEBANG_DEPTH: usize = 4;
+/// Most scripts in a row, each the interpreter of the one before, as the kernel has it.
+const MAX_SHEBANG_DEPTH: usize = 5;
 
 /// What the kernel should load in place of what the tracee asked for.
 #[derive(Clone, Debug)]
@@ -309,7 +309,7 @@ pub fn plan_in(
             return Err(libc::ELOOP);
         }
         depth += 1;
-        let sb = shebang::parse(line).ok_or(libc::ENOEXEC)?;
+        let sb = shebang::parse(line)?;
         // argv becomes: interp [arg] script argv[1..]
         let mut new_argv = vec![sb.interp.clone()];
         if let Some(a) = &sb.arg {

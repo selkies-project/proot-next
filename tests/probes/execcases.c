@@ -2,8 +2,10 @@
 // the errno of an exec that failed, or what the program it started was given.  The test runs it
 // natively for the answer and compares.  usage: execcases DIR CASE...
 #define _GNU_SOURCE
+#include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <link.h>
 #include <sched.h>
 #include <signal.h>
 #include <spawn.h>
@@ -103,6 +105,34 @@ static char *copy(const char *name, const char *from, const char *to, int mode) 
     if (from && (at = memmem(data, st.st_size, from, strlen(from))))
         memcpy(at, to, strlen(to));
     return file(name, data, st.st_size, mode);
+}
+
+// This probe with `n` program headers, its own and empty ones, moved to the end of the file in a
+// segment of their own.
+static char *headers(const char *name, int n) {
+    int fd = open(self, O_RDONLY);
+    struct stat st;
+    fstat(fd, &st);
+    size_t at = (st.st_size + 0xffff) & ~0xffffL, size = n * sizeof(ElfW(Phdr)), end = 0;
+    char *data = calloc(1, at + size);
+    if (read(fd, data, st.st_size) != st.st_size)
+        failed("read");
+    close(fd);
+    ElfW(Ehdr) *e = (void *)data;
+    ElfW(Phdr) *ph = (void *)(data + at);
+    memcpy(ph, data + e->e_phoff, e->e_phnum * sizeof *ph);
+    for (int i = 0; i < e->e_phnum; i++)
+        if (ph[i].p_type == PT_LOAD)
+            end = (ph[i].p_vaddr + ph[i].p_memsz + 0x1ffff) & ~0xffffL;
+    for (int i = 0; i < e->e_phnum; i++)
+        if (ph[i].p_type == PT_PHDR)
+            ph[i] = (ElfW(Phdr)){.p_type = PT_PHDR, .p_flags = PF_R, .p_offset = at, .p_vaddr = end,
+                                 .p_filesz = size, .p_memsz = size, .p_align = 8};
+    ph[n - 1] = (ElfW(Phdr)){.p_type = PT_LOAD, .p_flags = PF_R, .p_offset = at, .p_vaddr = end,
+                             .p_filesz = size, .p_memsz = size, .p_align = 0x10000};
+    e->e_phoff = at;
+    e->e_phnum = n;
+    return file(name, data, at + size, 0755);
 }
 
 // A memfd that holds the file at `path`.
@@ -220,6 +250,59 @@ static int one(const char *name) {
     CASE("plain-text") run(text("t", "echo ran\n", 0755), two);
     CASE("plain-text-644") run(text("t", "echo ran\n", 0644), two);
     CASE("empty") run(text("t", "", 0755), two);
+    CASE("headers-65") run(headers("p", 65), two);
+    CASE("headers-most") run(headers("p", getpagesize() / sizeof(ElfW(Phdr))), two);
+    CASE("headers-more") run(headers("p", getpagesize() / sizeof(ElfW(Phdr)) + 1), two);
+    CASE("not-an-executable") {
+        char *p = copy("p", NULL, NULL, 0755);
+        int fd = open(p, O_RDWR);
+        pwrite(fd, "\1", 1, 16);
+        close(fd);
+        run(p, two);
+    }
+    CASE("lines") {
+        static const char *const line[] = {
+            "#!%s\n", "#!%s", "#!%s one\n", "#!%s one", "#! \t%s \t one  two \t \n", "#!%s\r\n",
+            "#!%s one\r\n", "#!\n", "#!", "#! ", "#!  \t \nx", "#!/\n", "#!etc\n", "#!%s/\n", "# !%s\n",
+        };
+        for (unsigned i = 0; i < sizeof line / sizeof *line; i++) {
+            fflush(stdout);
+            if (fork() == 0)
+                run(text("s", line[i], 0755), two);
+            wait(NULL);
+        }
+    }
+    CASE("line-lengths") {
+        // Around the 255 bytes the kernel looks at, the argument's end and the interpreter's.
+        for (int end = 252; end < 260; end++)
+            for (int path = 0; path < 2; path++) {
+                char data[600], *arg = data + 2 + strlen(self) + 1;
+                memset(data, path ? '/' : 'a', sizeof data);
+                memcpy(data, "#!", 2);
+                if (path)
+                    memcpy(data + end - strlen(self), self, strlen(self));
+                else
+                    memcpy(data + 2, self, strlen(self)), arg[-1] = ' ';
+                data[end] = '\n';
+                fflush(stdout);
+                if (fork() == 0)
+                    run(file("s", data, sizeof data, 0755), two);
+                wait(NULL);
+            }
+    }
+    CASE("line-with-a-nul") run(file("s", "#!/bin/echo a\0b\n", 16, 0755), two);
+    CASE("scripts-in-a-row") {
+        char script[5000];
+        for (int depth = 1; depth < 8; depth++) {
+            char name[8] = {'0' + depth}, last[8] = {'0' + depth - 1};
+            snprintf(script, sizeof script, "#!%s %d\n", depth == 1 ? self : in(last), depth);
+            file(name, script, strlen(script), 0755);
+            fflush(stdout);
+            if (fork() == 0)
+                run(in(name), two);
+            wait(NULL);
+        }
+    }
     CASE("busy-program") {
         char *p = copy("p", NULL, NULL, 0755);
         if (open(p, O_WRONLY) < 0)

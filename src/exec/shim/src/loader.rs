@@ -35,8 +35,14 @@ use core::ffi::c_char;
 fn page() -> usize {
     (unsafe { libc::getauxval(libc::AT_PAGESZ) } as usize).max(4096)
 }
-/// Most program headers accepted.
-const PHNUM_MAX: usize = 64;
+/// Most bytes of program headers read on any page size; the kernel takes a page of them at most.
+const PHDRS_MAX: usize = 65536;
+/// Past the last address a segment may end at, before the load bias.
+#[cfg(target_pointer_width = "64")]
+const ADDRESS_MAX: usize = 1 << 48;
+/// Past the last address a segment may end at, before the load bias.
+#[cfg(target_pointer_width = "32")]
+const ADDRESS_MAX: usize = usize::MAX - 65535;
 /// Longest interpreter path, terminating NUL included.
 const INTERP_MAX: usize = 4096;
 /// Most auxiliary vector entries carried over.
@@ -196,6 +202,9 @@ struct Phdr {
     align: usize,
 }
 
+/// Room for the program headers of the program and of its interpreter, too large for a stack.
+static mut PHDRS: [[u8; PHDRS_MAX]; 2] = [[0; PHDRS_MAX]; 2];
+
 /// An ELF file's headers.
 struct Headers {
     /// `e_type`: [`ET_EXEC`] or [`ET_DYN`].
@@ -204,10 +213,37 @@ struct Headers {
     entry: usize,
     /// `e_phoff`: where the program headers start in the file.
     phoff: usize,
-    /// The program headers, the first `phnum` of them used.
-    ph: [Phdr; PHNUM_MAX],
-    /// Number of program headers.
-    phnum: usize,
+    /// The program headers as the file has them, `PHDR_SIZE` bytes each.
+    raw: &'static [u8],
+}
+
+impl Headers {
+    /// The program headers.
+    ///
+    /// # Returns
+    /// Them, in the file's order.
+    fn ph(&self) -> impl Iterator<Item = Phdr> {
+        self.raw.chunks_exact(PHDR_SIZE).map(|b| Phdr {
+            kind: u32_at(b, P_TYPE),
+            flags: u32_at(b, P_FLAGS),
+            offset: word_at(b, P_OFFSET),
+            vaddr: word_at(b, P_VADDR),
+            filesz: word_at(b, P_FILESZ),
+            memsz: word_at(b, P_MEMSZ),
+            align: word_at(b, P_ALIGN),
+        })
+    }
+
+    /// The first program header of a type.
+    ///
+    /// # Arguments
+    /// * `kind` - Its `p_type`.
+    ///
+    /// # Returns
+    /// The header, if there is one.
+    fn first(&self, kind: u32) -> Option<Phdr> {
+        self.ph().find(|p| p.kind == kind)
+    }
 }
 
 /// A mapped ELF image.
@@ -306,6 +342,7 @@ fn word_at(b: &[u8], at: usize) -> usize {
 ///
 /// # Arguments
 /// * `fd` - The file.
+/// * `slot` - Which of the two rooms in [`PHDRS`] to read the program headers to.
 ///
 /// # Returns
 /// Its headers.
@@ -314,7 +351,7 @@ fn word_at(b: &[u8], at: usize) -> usize {
 /// `ENOEXEC` for anything but a little-endian ELF executable or shared
 /// object of this build's class and machine, with a message naming the
 /// reason.
-fn headers(fd: i32) -> Result<Headers, Failure> {
+fn headers(fd: i32, slot: usize) -> Result<Headers, Failure> {
     let mut e = [0u8; EHDR_SIZE];
     pread(fd, &mut e, 0).map_err(|n| fail(n, b"cannot read the ELF header"))?;
     if e[..4] != *b"\x7fELF" {
@@ -333,40 +370,32 @@ fn headers(fd: i32) -> Result<Headers, Failure> {
     let phoff = word_at(&e, E_PHOFF);
     let phentsize = u16_at(&e, E_PHENTSIZE) as usize;
     let phnum = u16_at(&e, E_PHNUM) as usize;
-    if phentsize != PHDR_SIZE || phnum == 0 || phnum > PHNUM_MAX {
+    if phentsize != PHDR_SIZE || phnum == 0 || phnum > page().min(PHDRS_MAX) / PHDR_SIZE {
         return Err(fail(libc::ENOEXEC, b"unsupported program headers"));
     }
-    let mut raw = [0u8; PHDR_SIZE * PHNUM_MAX];
-    pread(fd, &mut raw[..phnum * PHDR_SIZE], phoff)
-        .map_err(|n| fail(n, b"cannot read the program headers"))?;
-    let mut ph = [Phdr::default(); PHNUM_MAX];
-    for (i, p) in ph.iter_mut().enumerate().take(phnum) {
-        let b = &raw[i * PHDR_SIZE..(i + 1) * PHDR_SIZE];
-        *p = Phdr {
-            kind: u32_at(b, P_TYPE),
-            flags: u32_at(b, P_FLAGS),
-            offset: word_at(b, P_OFFSET),
-            vaddr: word_at(b, P_VADDR),
-            filesz: word_at(b, P_FILESZ),
-            memsz: word_at(b, P_MEMSZ),
-            align: word_at(b, P_ALIGN),
-        };
-        // A segment is mapped over the reservation its memory size makes, so one that is larger in the file
-        // would map past it, over whatever lies beyond; the kernel refuses such an image as well.
-        if p.kind == PT_LOAD && p.filesz > p.memsz {
+    let raw = unsafe { &mut (&mut *core::ptr::addr_of_mut!(PHDRS))[slot][..phnum * PHDR_SIZE] };
+    pread(fd, raw, phoff).map_err(|n| fail(n, b"cannot read the program headers"))?;
+    let h = Headers {
+        kind,
+        entry: word_at(&e, E_ENTRY),
+        phoff,
+        raw,
+    };
+    // A segment is mapped over the reservation its memory size makes, so one that is larger in the
+    // file would map past it, over whatever lies beyond, and one that ends past the last address
+    // would make none; the kernel refuses such an image as well.
+    for p in h.ph().filter(|p| p.kind == PT_LOAD) {
+        if p.filesz > p.memsz {
             return Err(fail(
                 libc::ENOEXEC,
                 b"a segment larger in the file than in memory",
             ));
         }
+        if p.vaddr.checked_add(p.memsz).is_none_or(|end| end > ADDRESS_MAX) {
+            return Err(fail(libc::ENOEXEC, b"a segment past the last address"));
+        }
     }
-    Ok(Headers {
-        kind,
-        entry: word_at(&e, E_ENTRY),
-        phoff,
-        ph,
-        phnum,
-    })
+    Ok(h)
 }
 
 /// Opens a program or an interpreter to load: without blocking, and a regular file alone, as the kernel's
@@ -551,11 +580,7 @@ fn reserve_at(at: usize, span: usize) -> Option<usize> {
 /// The errno of a mapping that failed; `EEXIST` when a fixed-address program
 /// collides with something already mapped.
 fn map(fd: i32, h: &Headers, program: bool) -> Result<Image, Failure> {
-    let loads = || {
-        h.ph[..h.phnum]
-            .iter()
-            .filter(|p| p.kind == PT_LOAD && p.memsz > 0)
-    };
+    let loads = || h.ph().filter(|p| p.kind == PT_LOAD && p.memsz > 0);
     let lo = loads().map(|p| page_down(p.vaddr)).min();
     let hi = loads().map(|p| page_up(p.vaddr + p.memsz)).max();
     let (Some(lo), Some(hi)) = (lo, hi) else {
@@ -659,12 +684,11 @@ fn map(fd: i32, h: &Headers, program: bool) -> Result<Image, Failure> {
             .map_err(|e| fail(e, b"cannot map the bss"))?;
         }
     }
-    let ph = &h.ph[..h.phnum];
-    let phdr = match ph.iter().find(|p| p.kind == PT_PHDR) {
+    let phdr = match h.first(PT_PHDR) {
         Some(p) => base + p.vaddr,
-        None => ph
-            .iter()
-            .find(|p| p.kind == PT_LOAD && p.offset <= h.phoff && h.phoff < p.offset + p.filesz)
+        None => h
+            .ph()
+            .find(|p| p.kind == PT_LOAD && p.offset <= h.phoff && h.phoff - p.offset < p.filesz)
             .map(|p| base + p.vaddr + (h.phoff - p.offset))
             .unwrap_or(0),
     };
@@ -672,7 +696,7 @@ fn map(fd: i32, h: &Headers, program: bool) -> Result<Image, Failure> {
         base,
         entry: base + h.entry,
         phdr,
-        phnum: h.phnum,
+        phnum: h.raw.len() / PHDR_SIZE,
     })
 }
 
@@ -686,8 +710,8 @@ fn map(fd: i32, h: &Headers, program: bool) -> Result<Image, Failure> {
 /// * `execfn` - Address of the kernel's `AT_EXECFN` string, the last one below the end of the
 ///   stack but for a terminating word, or 0.
 fn set_up_stack(h: &Headers, execfn: usize) {
-    let header = h.ph[..h.phnum].iter().find(|p| p.kind == PT_GNU_STACK);
-    let executable = match header {
+    let header = h.first(PT_GNU_STACK);
+    let executable = match &header {
         Some(p) => p.flags & PF_X != 0,
         None => cfg!(target_pointer_width = "32"),
     };
@@ -740,8 +764,8 @@ pub unsafe fn run(
     kernel_envp: *const *const c_char,
     execfn: *const c_char,
 ) -> Failure {
-    let prog = headers(fd).and_then(|h| {
-        let interp_hdr = h.ph[..h.phnum].iter().find(|p| p.kind == PT_INTERP).copied();
+    let prog = headers(fd, 0).and_then(|h| {
+        let interp_hdr = h.first(PT_INTERP);
         set_up_stack(&h, unsafe { libc::getauxval(libc::AT_EXECFN) } as usize);
         map(fd, &h, interp_hdr.is_some()).map(|img| (img, interp_hdr))
     });
@@ -766,7 +790,7 @@ pub unsafe fn run(
         if ifd < 0 {
             return fail(-ifd, b"cannot open its interpreter");
         }
-        let loaded = headers(ifd).and_then(|ih| map(ifd, &ih, false));
+        let loaded = headers(ifd, 1).and_then(|ih| map(ifd, &ih, false));
         close(ifd);
         match loaded {
             Ok(i) => (i.entry, i.base),

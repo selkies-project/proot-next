@@ -720,19 +720,20 @@ fn exec_cases(cases: &[&str], native: &str) {
         dir
     };
     let mut cmd = Command::new(&bin);
-    let want = stdout(&cmd.arg(empty("native")).args(cases).output().unwrap());
+    let want = stdout(&cmd.arg(empty("0")).args(cases).output().unwrap());
     assert!(want.contains(native), "natively: {want}");
-    for (mode, run) in [
-        ("default", run as fn(&[&str]) -> Output),
-        ("no-ptrace", run_no_ptrace),
-        ("guest-stub", run_guest_stub),
+    for (dir, mode, run) in [
+        ("1", "default", run as fn(&[&str]) -> Output),
+        ("2", "no-ptrace", run_no_ptrace),
+        ("3", "guest-stub", run_guest_stub),
     ] {
-        let dir = empty(mode);
+        // Paths of one length, as the cases count bytes.
+        let dir = empty(dir);
         let mut args = vec!["-r", "/", "-b", "/etc:/pn-x", bin.to_str().unwrap()];
         args.push(dir.to_str().unwrap());
         args.extend_from_slice(cases);
         let o = run(&args);
-        let got = stdout(&o).replace(dir.to_str().unwrap(), d.join("native").to_str().unwrap());
+        let got = stdout(&o).replace(dir.to_str().unwrap(), d.join("0").to_str().unwrap());
         for (want, got) in want.lines().zip(got.lines()) {
             assert_eq!(got, want, "{mode}");
         }
@@ -750,6 +751,7 @@ fn an_exec_takes_arguments_of_any_length_and_changes_no_memory_of_the_programs()
         &[
             "args-1000",
             "args-100000",
+            "args-160000",
             "args-1.5M",
             "args-3M",
             "args-none",
@@ -853,6 +855,25 @@ fn execveat_finds_its_program_as_the_kernel_does() {
             "at-empty-without-flag",
         ],
         "at-link-nofollow: execveat: ELOOP",
+    );
+}
+
+/// The first line of a script and the headers of a program are read as the kernel reads them: up
+/// to 255 bytes of the one, five scripts in a row, and a page of the other.
+#[test]
+fn an_exec_reads_scripts_and_headers_as_the_kernel_does() {
+    exec_cases(
+        &[
+            "lines",
+            "line-lengths",
+            "line-with-a-nul",
+            "scripts-in-a-row",
+            "headers-65",
+            "headers-most",
+            "headers-more",
+            "not-an-executable",
+        ],
+        "headers-most: argc 2",
     );
 }
 
