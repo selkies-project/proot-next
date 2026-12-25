@@ -33,7 +33,7 @@ use crate::sys::{Errno, Result, SeccompNotif, check};
 use crate::syscall::nr::*;
 use crate::syscall::{direct, names};
 use std::cell::OnceCell;
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 use std::io::Read;
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
@@ -51,7 +51,12 @@ const XATTR_MAX: usize = 65536;
 
 /// Whether `open(2)` flags may make a file, whose mode argument then counts.
 fn creates(flags: i64) -> bool {
-    flags & libc::O_CREAT as i64 != 0 || flags & libc::O_TMPFILE as i64 == libc::O_TMPFILE as i64
+    flags & libc::O_CREAT as i64 != 0 || temporary(flags)
+}
+
+/// Whether `open(2)` flags make a file without a name.
+fn temporary(flags: i64) -> bool {
+    flags & libc::O_TMPFILE as i64 == libc::O_TMPFILE as i64
 }
 
 /// Whether `open(2)` flags ask for a file that was not there.
@@ -750,7 +755,7 @@ fn do_open(r: &Req, dirfd: i32, path: &[u8], path_addr: u64, flags: i64, mode: i
             | (libc::O_CLOEXEC | libc::O_NOCTTY) as i64
             | nofollow_open_flag(nofollow);
         let mode = if creates(flags) {
-            created_mode(r, dfd, mode)
+            created_mode(r, dfd, &c, flags, mode)
         } else {
             0
         };
@@ -1004,17 +1009,29 @@ fn readonly_memfd(name: &str, content: &[u8]) -> Result<i32> {
 ///
 /// # Arguments
 /// * `r` - The notification.
-/// * `parent` - Descriptor of the directory, or `AT_FDCWD`.
+/// * `parent` - Descriptor of the directory `name` is in, or `AT_FDCWD`.
+/// * `name` - What is made, or the directory a file of `O_TMPFILE` is made in.
+/// * `flags` - Those of an `open`, else 0.
 /// * `mode` - The mode argument.
-fn created_mode(r: &Req, parent: i32, mode: i64) -> i64 {
+fn created_mode(r: &Req, parent: i32, name: &CStr, flags: i64, mode: i64) -> i64 {
     let mask = r.ctx.procs.umask(r.pid as i32) as i64;
     if mode & mask & 0o777 == 0 {
         return mode;
     }
-    let dir = CString::new(format!("/proc/self/fd/{parent}")).unwrap();
+    let mut dir = format!("/proc/self/fd/{parent}").into_bytes();
+    if temporary(flags) {
+        dir.push(b'/');
+        dir.extend_from_slice(name.to_bytes());
+        // A mount point, or a path of the host's, is named from the root.
+        if parent < 0 {
+            dir = name.to_bytes().to_vec();
+        }
+    } else if parent < 0 {
+        return mode & !mask;
+    }
+    let dir = CString::new(dir).unwrap();
     let acl = c"system.posix_acl_default";
-    let has_acl =
-        parent >= 0 && unsafe { libc::getxattr(dir.as_ptr(), acl.as_ptr(), std::ptr::null_mut(), 0) } > 0;
+    let has_acl = unsafe { libc::getxattr(dir.as_ptr(), acl.as_ptr(), std::ptr::null_mut(), 0) } > 0;
     if has_acl { mode } else { mode & !mask }
 }
 
@@ -1090,7 +1107,7 @@ fn do_openat2(r: &Req) -> Result<Outcome> {
             | (libc::O_CLOEXEC | libc::O_NOCTTY) as i64
             | nofollow_open_flag(nofollow);
         let mode = if creates(flags) {
-            created_mode(r, dfd, mode as i64) as u64
+            created_mode(r, dfd, &c, flags, mode as i64) as u64
         } else if makes {
             // What is there already is opened without the flag, and the kernel takes no mode then.
             0
@@ -1656,7 +1673,7 @@ fn do_mkdir(r: &Req, dirfd: i32, path: &[u8], mode: i64) -> Result<Outcome> {
     r.valid()?;
     r.check_creatable(&entry.resolved)?;
     let (dfd, c) = entry.at()?;
-    let mode = created_mode(r, dfd, mode);
+    let mode = created_mode(r, dfd, &c, 0, mode);
     let rc = check(unsafe { libc::syscall(libc::SYS_mkdirat, dfd, c.as_ptr(), mode) });
     r.fs().flush_cache();
     Ok(Outcome::Value(rc))
@@ -1859,7 +1876,7 @@ fn do_mknod(r: &Req, dirfd: i32, path: &[u8], mode: i64, dev: i64) -> Result<Out
     r.valid()?;
     r.check_creatable(&entry.resolved)?;
     let (dfd, c) = entry.at()?;
-    let mode = created_mode(r, dfd, mode);
+    let mode = created_mode(r, dfd, &c, 0, mode);
     let rc = check(unsafe { libc::syscall(libc::SYS_mknodat, dfd, c.as_ptr(), mode, dev) });
     Ok(Outcome::Value(forgive_as_root(r, rc)))
 }

@@ -16,6 +16,7 @@
 #include <sys/syscall.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <sys/xattr.h>
 #include <termios.h>
 #include <unistd.h>
 
@@ -82,6 +83,22 @@ static void made_under(mode_t mask) {
         mode(names[i]);
         remove(names[i]);
     }
+    umask(022);
+}
+
+// A default access control list stands in for the umask, of the directory a file is made in.
+static void made_under_a_list(void) {
+    // Version 2; the owner, the group and the others, each rwx.
+    const unsigned char all[] = {2, 0, 0, 0, 1, 0, 7, 0, 255, 255, 255, 255, 4, 0, 7, 0,
+                                 255, 255, 255, 255, 32, 0, 7, 0, 255, 255, 255, 255};
+    umask(077);
+    mkdir("listed", 0700);
+    printf("under a list, if the filesystem has them\n");
+    setxattr("listed", "system.posix_acl_default", all, sizeof all, 0);
+    fstat(open("listed", O_TMPFILE | O_RDWR, 0666), &st);
+    printf("O_TMPFILE: mode %o\n", st.st_mode);
+    close(open("listed/file", O_CREAT | O_WRONLY, 0666));
+    mode("listed/file");
     umask(022);
 }
 
@@ -405,6 +422,7 @@ int main(int argc, char **argv) {
         return 2;
     made_under(077);
     made_under(0);
+    made_under_a_list();
     slashes_and_dots();
     openat2_limits();
     proc_self();
