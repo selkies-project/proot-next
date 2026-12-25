@@ -25,6 +25,13 @@ use std::sync::Arc;
 /// Symlink hops allowed before giving up with `ELOOP` (Linux's `MAXSYMLINKS`).
 const MAX_SYMLINKS: u32 = 40;
 
+/// Beside the `RESOLVE_*` limits of a lookup: it is for an open that makes the file it does not
+/// find, which fails with `EISDIR` where a symlink leads to a name with a slash after it.
+pub const CREATES: u64 = 1 << 63;
+
+/// Stands in the walk for the slash after the last name of such a symlink.
+const SLASH: &[u8] = b"/";
+
 /// Walks started over, after a component changed under the walk, before
 /// giving up with `ELOOP`.
 const MAX_RESTARTS: u32 = 3;
@@ -421,7 +428,7 @@ fn walk(
     while let Some(comp) = queue.pop_front() {
         let is_final = queue.is_empty();
         match comp.as_slice() {
-            b"." => continue,
+            b"." | SLASH => continue,
             b".." => {
                 if result == start.guest {
                     if start.held_to(libc::RESOLVE_BENEATH) {
@@ -438,6 +445,7 @@ fn walk(
                 seated = false;
                 continue;
             }
+            _ if queue.front().is_some_and(|next| next == SLASH) => return Err(libc::EISDIR),
             _ => {}
         }
         let candidate = join(&result, &comp);
@@ -640,11 +648,20 @@ fn follow(
     if start.held_to(libc::RESOLVE_NO_SYMLINKS) {
         return Err(libc::ELOOP);
     }
+    let slashed = target.ends_with(b"/");
     if target.first() == Some(&b'/') {
         *result = start.jump_root()?;
         *seated = false;
     }
-    for comp in components(&target).into_iter().rev() {
+    let mut target = components(&target);
+    if queue.is_empty()
+        && start.held_to(CREATES)
+        && slashed
+        && let Some(last) = target.back_mut()
+    {
+        *last = SLASH.to_vec();
+    }
+    for comp in target.into_iter().rev() {
         queue.push_front(comp);
     }
     Ok(())

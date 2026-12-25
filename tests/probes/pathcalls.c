@@ -103,6 +103,16 @@ static void slashes_and_dots(void) {
     SAY(open("ldir/", O_RDONLY | O_NOFOLLOW));
     SAY(open("new/", O_CREAT | O_WRONLY, 0644));
     SAY(open("dangling", O_CREAT | O_EXCL | O_WRONLY, 0644));
+    /* A link to a name with a slash after it makes no file, and that is said before a look. */
+    SAY(symlink("made/", "to_new"));
+    SAY(open("to_new", O_CREAT | O_WRONLY, 0644));
+    SAY(open("to_new", O_WRONLY));
+    SAY(symlink("round/", "round"));
+    SAY(open("round", O_CREAT | O_WRONLY, 0644));
+    SAY(symlink("file/", "to_file"));
+    SAY(open("to_file", O_CREAT | O_WRONLY, 0644));
+    SAY(symlink("none/made/", "to_none"));
+    SAY(open("to_none", O_CREAT | O_WRONLY, 0644));
     SAY(access("file/", F_OK));
     SAY(readlink("ldir/", buf, sizeof buf));
     SAY(readlink("ldir", buf, 0));

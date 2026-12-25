@@ -22,7 +22,9 @@
 
 use crate::abi::{Abi, Variant};
 use crate::fs::Fs;
-use crate::fs::canon::{At, Entry, RETRY, Resolved, fd_path, lexical_clean, own_proc_link, readlinkat};
+use crate::fs::canon::{
+    At, CREATES, Entry, RETRY, Resolved, fd_path, lexical_clean, own_proc_link, readlinkat,
+};
 use crate::fs::translate::{detranslate_path, guest_cwd, read_link, strip_deleted, translate_within};
 use crate::note;
 use crate::seccomp::notify::{reply, reply_continue, reply_fd, still_valid};
@@ -694,6 +696,15 @@ fn refuse_directory_name(r: &Req, dirfd: i32, path: &[u8], flags: i64) -> Result
     Err(libc::EISDIR)
 }
 
+/// What an open's flags add to the limits of its lookup.
+fn creating(flags: i64) -> u64 {
+    if flags & libc::O_CREAT as i64 != 0 {
+        CREATES
+    } else {
+        0
+    }
+}
+
 /// `open`/`creat`/`openat`: open in the supervisor and inject the descriptor.
 ///
 /// `path_addr` is where the path string lives in the tracee, for the
@@ -708,7 +719,7 @@ fn do_open(r: &Req, dirfd: i32, path: &[u8], path_addr: u64, flags: i64, mode: i
     let deref = flags & libc::O_NOFOLLOW as i64 == 0 && !o_excl_create;
     let cloexec = flags & libc::O_CLOEXEC as i64 != 0;
     retrying(|| {
-        let resolved = r.translate(dirfd, path, deref)?;
+        let resolved = r.translate_within(dirfd, path, deref, creating(flags))?;
         r.valid()?;
         let flags = match prepare_open(r, &resolved, path, Some(path_addr), flags, deref)? {
             Opening::Here(flags) => flags,
@@ -1044,7 +1055,7 @@ fn do_openat2(r: &Req) -> Result<Outcome> {
     // A lookup the caller restricted keeps its own path, which an alias would take outside it.
     let path_addr = (resolve == 0 && !stands_in).then(|| r.arg(1));
     retrying(|| {
-        let resolved = r.translate_within(r.dirfd(0), &path, deref, resolve)?;
+        let resolved = r.translate_within(r.dirfd(0), &path, deref, resolve | creating(flags))?;
         r.valid()?;
         let flags = match prepare_open(r, &resolved, &path, path_addr, flags, deref)? {
             Opening::Here(flags) => flags,
