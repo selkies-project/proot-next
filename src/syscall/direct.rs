@@ -409,7 +409,7 @@ fn commit_trapped(ctx: &Ctx, tgid: i32, plan: &ExecPlan, mailbox: i32, narrow: b
 /// Whether the program is 32-bit, to be loaded by the i386 trampoline.
 ///
 /// # Errors
-/// The kernel's errno, `ENOEXEC` for an unknown format, `EOPNOTSUPP` for a
+/// The kernel's errno, `ENOEXEC` for an unknown format or another machine, `EOPNOTSUPP` for a
 /// 32-bit program without the i386 trampoline.
 fn check_loadable(ctx: &Ctx, plan: &ExecPlan) -> Result<bool> {
     if plan.trampoline.is_some() {
@@ -421,6 +421,7 @@ fn check_loadable(ctx: &Ctx, plan: &ExecPlan) -> Result<bool> {
     }
     check_executable(plan)?;
     match exec::elf::classify_file(&plan.exec_path) {
+        Ok(kind) if !exec::runs_here(&kind) => Err(libc::ENOEXEC),
         Ok(exec::elf::FileKind::Elf64(_)) => Ok(false),
         Ok(exec::elf::FileKind::Elf32(_)) if shim::has_32bit() => Ok(true),
         Ok(exec::elf::FileKind::Elf32(_)) => {

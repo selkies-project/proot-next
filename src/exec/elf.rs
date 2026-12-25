@@ -8,6 +8,10 @@ const PT_INTERP: u32 = 3;
 const ET_EXEC: u16 = 2;
 /// `e_type` of a position-independent executable or shared object.
 const ET_DYN: u16 = 3;
+/// `e_machine` of a 32-bit x86 program.
+const EM_386: u16 = 3;
+/// `e_machine` of a 32-bit ARM program.
+const EM_ARM: u16 = 40;
 /// Longest interpreter path the kernel takes, terminating NUL included.
 const INTERP_MAX: u64 = 4096;
 /// The start of a file the kernel tells its format by (`BINPRM_BUF_SIZE`), and the longest `#!`
@@ -102,22 +106,24 @@ pub fn classify(head: &[u8], read_at: &mut dyn FnMut(u64, usize) -> Result<Vec<u
         line[..n].copy_from_slice(&head[..n]);
         return FileKind::Shebang(line);
     }
-    // Little-endian alone: nothing else runs on the hosts there are.
-    if head.len() < 64 || &head[..4] != b"\x7fELF" || head[5] != 1 {
+    if head.len() < 64 || &head[..4] != b"\x7fELF" {
         return FileKind::Other;
     }
-    let (class, wrap): (Class, fn(ElfInfo) -> FileKind) = match head[4] {
-        1 => (CLASS32, FileKind::Elf32),
-        2 => (CLASS64, FileKind::Elf64),
-        _ => return FileKind::Other,
-    };
     let kind = number(head, 16, 2) as u16;
     let machine = number(head, 18, 2) as u16;
+    // The kernel does not look at the class and byte order the file names, and nor do we: it
+    // would run a file with others, interpreter and all, from the host.
+    let sized = |class: &Class| number(head, class.phentsize, 2) as usize == class.phdr;
+    let (class, wrap): (Class, fn(ElfInfo) -> FileKind) =
+        if sized(&CLASS64) && !matches!(machine, EM_386 | EM_ARM) {
+            (CLASS64, FileKind::Elf64)
+        } else if sized(&CLASS32) {
+            (CLASS32, FileKind::Elf32)
+        } else {
+            return FileKind::Other;
+        };
     let phnum = number(head, class.phentsize + 2, 2) as usize;
-    if !matches!(kind, ET_EXEC | ET_DYN)
-        || number(head, class.phentsize, 2) as usize != class.phdr
-        || !(1..=phdrs_max() / class.phdr).contains(&phnum)
-    {
+    if !matches!(kind, ET_EXEC | ET_DYN) || !(1..=phdrs_max() / class.phdr).contains(&phnum) {
         return FileKind::Other;
     }
     let len = class.phdr * phnum;

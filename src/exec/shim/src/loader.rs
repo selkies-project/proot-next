@@ -54,8 +54,6 @@ const STACK_GAP: usize = 16 * 1024;
 const PT_LOAD: u32 = 1;
 /// Program header type naming the interpreter.
 const PT_INTERP: u32 = 3;
-/// Program header type locating the program headers themselves.
-const PT_PHDR: u32 = 6;
 /// Program header type whose flags say whether the stack is executable.
 const PT_GNU_STACK: u32 = 0x6474_e551;
 /// `personality` flag: readable mappings are executable too.
@@ -90,8 +88,6 @@ const AT_EXECFN: usize = 31;
 /// The ELF class this build loads.
 #[cfg(target_pointer_width = "64")]
 mod class {
-    /// `EI_CLASS` of the files this build loads.
-    pub const ELFCLASS: u8 = 2;
     /// `e_machine` of the files this build loads: `EM_X86_64` or `EM_AARCH64`.
     pub const MACHINE: u16 = if cfg!(target_arch = "aarch64") { 183 } else { 62 };
     /// Size of the ELF header.
@@ -120,15 +116,11 @@ mod class {
     pub const P_MEMSZ: usize = 40;
     /// Offset of `p_align`.
     pub const P_ALIGN: usize = 48;
-    /// What the loader says of a file of the other class.
-    pub const OTHER_CLASS: &[u8] = b"not a 64-bit program";
 }
 
 /// The ELF class this build loads.
 #[cfg(target_pointer_width = "32")]
 mod class {
-    /// `EI_CLASS` of the files this build loads.
-    pub const ELFCLASS: u8 = 1;
     /// `e_machine` of the files this build loads: `EM_386` or `EM_ARM`.
     pub const MACHINE: u16 = if cfg!(target_arch = "arm") { 40 } else { 3 };
     /// Size of the ELF header.
@@ -157,8 +149,6 @@ mod class {
     pub const P_MEMSZ: usize = 20;
     /// Offset of `p_align`.
     pub const P_ALIGN: usize = 28;
-    /// What the loader says of a file of the other class.
-    pub const OTHER_CLASS: &[u8] = b"not a 32-bit program";
 }
 
 use class::*;
@@ -252,7 +242,7 @@ struct Image {
     base: usize,
     /// Entry point in memory.
     entry: usize,
-    /// Program headers in memory, 0 when the file maps none.
+    /// Program headers in memory, the load bias when the file maps none.
     phdr: usize,
     /// Number of program headers.
     phnum: usize,
@@ -348,19 +338,15 @@ fn word_at(b: &[u8], at: usize) -> usize {
 /// Its headers.
 ///
 /// # Errors
-/// `ENOEXEC` for anything but a little-endian ELF executable or shared
-/// object of this build's class and machine, with a message naming the
-/// reason.
+/// `ENOEXEC` for anything but an ELF executable or shared object for this
+/// build's machine, with a message naming the reason.
 fn headers(fd: i32, slot: usize) -> Result<Headers, Failure> {
     let mut e = [0u8; EHDR_SIZE];
     pread(fd, &mut e, 0).map_err(|n| fail(n, b"cannot read the ELF header"))?;
     if e[..4] != *b"\x7fELF" {
         return Err(fail(libc::ENOEXEC, b"not an ELF file"));
     }
-    if e[4] != ELFCLASS {
-        return Err(fail(libc::ENOEXEC, OTHER_CLASS));
-    }
-    if e[5] != 1 || u16_at(&e, 18) != MACHINE {
+    if u16_at(&e, 18) != MACHINE {
         return Err(fail(libc::ENOEXEC, b"not a program for this machine"));
     }
     let kind = u16_at(&e, 16);
@@ -563,10 +549,10 @@ fn reserve_at(at: usize, span: usize) -> Option<usize> {
 /// file is aligned to its largest segment alignment, as the kernel does, and
 /// made where [`program_slot`] says for a program with an interpreter, where
 /// `mmap` finds room otherwise or when that slot is taken.  A
-/// segment with a bss has the rest of its last file page zeroed, to the end
-/// of the page and not only of the segment, as the kernel does too: glibc's
-/// dynamic loader allocates its first objects from that tail and takes them
-/// to be zero.
+/// writable segment with a bss has the rest of its last file page zeroed, to
+/// the end of the page and not only of the segment, as the kernel does too:
+/// glibc's dynamic loader allocates its first objects from that tail and takes
+/// them to be zero.  One that is not writable keeps what the file has there.
 ///
 /// # Arguments
 /// * `fd` - The file.
@@ -647,12 +633,13 @@ fn map(fd: i32, h: &Headers, program: bool) -> Result<Image, Failure> {
         let page = page_down(start);
         let file_end = start + p.filesz;
         let mem_end = start + p.memsz;
-        let partial = p.memsz > p.filesz && p.filesz > 0 && file_end != page_up(file_end);
+        let partial =
+            p.flags & PF_W != 0 && p.memsz > p.filesz && p.filesz > 0 && file_end != page_up(file_end);
         if p.filesz > 0 {
             mmap(
                 page,
                 page_up(file_end) - page,
-                prot | if partial { libc::PROT_WRITE } else { 0 },
+                prot,
                 libc::MAP_PRIVATE | libc::MAP_FIXED,
                 fd,
                 p.offset - (start - page),
@@ -662,12 +649,6 @@ fn map(fd: i32, h: &Headers, program: bool) -> Result<Image, Failure> {
         if partial {
             for a in file_end..page_up(file_end) {
                 unsafe { (a as *mut u8).write_volatile(0) };
-            }
-            if prot & libc::PROT_WRITE == 0 {
-                sys(
-                    libc::SYS_mprotect as isize,
-                    [page, page_up(file_end) - page, prot as usize, 0, 0, 0],
-                );
             }
         }
         let anon_start = if p.filesz > 0 { page_up(file_end) } else { page };
@@ -684,18 +665,16 @@ fn map(fd: i32, h: &Headers, program: bool) -> Result<Image, Failure> {
             .map_err(|e| fail(e, b"cannot map the bss"))?;
         }
     }
-    let phdr = match h.first(PT_PHDR) {
-        Some(p) => base + p.vaddr,
-        None => h
-            .ph()
-            .find(|p| p.kind == PT_LOAD && p.offset <= h.phoff && h.phoff - p.offset < p.filesz)
-            .map(|p| base + p.vaddr + (h.phoff - p.offset))
-            .unwrap_or(0),
-    };
+    // Where the last segment that holds the headers has them; the kernel goes by no `PT_PHDR`.
+    let phdr = h
+        .ph()
+        .filter(|p| p.kind == PT_LOAD && p.offset <= h.phoff && h.phoff - p.offset < p.filesz)
+        .last()
+        .map_or(0, |p| p.vaddr + (h.phoff - p.offset));
     Ok(Image {
         base,
-        entry: base + h.entry,
-        phdr,
+        entry: base.wrapping_add(h.entry),
+        phdr: base.wrapping_add(phdr),
         phnum: h.raw.len() / PHDR_SIZE,
     })
 }

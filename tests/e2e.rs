@@ -4599,3 +4599,52 @@ fn an_o_path_open_never_reaches_what_a_swapped_parent_leads_out_of_the_view_to()
     racer.join().unwrap();
     assert_eq!(stdout(&o), "outside 0", "{}", String::from_utf8_lossy(&o.stderr));
 }
+
+/// The kernel takes a program for what its machine and the size of its program headers say, and
+/// passes over the class and byte order in its first bytes.  Under ptrace one with others was
+/// left to the kernel, which looked for its interpreter on the host.
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn a_program_of_an_odd_class_gets_its_interpreter_from_the_guest() {
+    let tmp = tmpdir("odd-class");
+    let d = tmp.path();
+    let mut file = std::fs::read("/bin/cat").unwrap();
+    let at = file.windows(10).position(|w| w == b"/lib64/ld-").unwrap();
+    file[at..at + 6].copy_from_slice(b"/pn-ld");
+    file[4] = 0;
+    file[5] = 9;
+    write_program(&d.join("cat"), &file);
+    std::fs::write(d.join("text"), "read").unwrap();
+    let o = run(&[
+        "-r",
+        "/",
+        "-b",
+        "/lib64:/pn-ld",
+        d.join("cat").to_str().unwrap(),
+        d.join("text").to_str().unwrap(),
+    ]);
+    assert_eq!(stdout(&o), "read", "{}", String::from_utf8_lossy(&o.stderr));
+}
+
+/// A program for another machine is `ENOEXEC`, on which a shell or a build system decides what
+/// to do.  Without ptrace the exec went through and the trampoline ended the process.
+#[test]
+fn a_program_for_another_machine_is_enoexec() {
+    let tmp = tmpdir("machine");
+    let d = tmp.path();
+    let mut file = std::fs::read("/bin/true").unwrap();
+    file[18..20].copy_from_slice(&0x7777u16.to_le_bytes());
+    write_program(&d.join("foreign"), &file);
+    let script = format!(
+        "import os\ntry: os.execv('{0}/foreign', ['foreign'])\nexcept OSError as e: print(e.errno)",
+        d.display()
+    );
+    let o = run(&["-r", "/", "-b", "/etc:/pn-other", "python3", "-c", &script]);
+    assert_eq!(stdout(&o), "8", "{}", String::from_utf8_lossy(&o.stderr));
+}
+
+/// Writes an executable file.
+fn write_program(path: &Path, bytes: &[u8]) {
+    std::fs::write(path, bytes).unwrap();
+    std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+}

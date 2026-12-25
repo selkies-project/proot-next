@@ -66,9 +66,31 @@ const HOST_MACHINE: u16 = 62;
 /// `e_machine` of the host's programs, the ones the loader maps.
 #[cfg(target_arch = "aarch64")]
 const HOST_MACHINE: u16 = 183;
+/// `e_machine` of the 32-bit programs the host's processor may run as well.
+#[cfg(target_arch = "x86_64")]
+const NARROW_MACHINE: u16 = 3;
+/// `e_machine` of the 32-bit programs the host's processor may run as well.
+#[cfg(target_arch = "aarch64")]
+const NARROW_MACHINE: u16 = 40;
 /// Number of entries the loader takes before the program's own argument vector: its alias, the
 /// program and the path to report as `AT_EXECFN`.
 pub const LOADER_ARGS: usize = 3;
+
+/// Whether a file is a program for the host's processor.
+///
+/// # Arguments
+/// * `kind` - What the file is.
+///
+/// # Returns
+/// `false` for a script, a program for another machine, and anything else.
+pub fn runs_here(kind: &FileKind) -> bool {
+    match kind {
+        FileKind::Elf64(info) => info.machine == HOST_MACHINE,
+        FileKind::Elf32(info) => info.machine == NARROW_MACHINE,
+        _ => false,
+    }
+}
+
 /// Most scripts in a row, each the interpreter of the one before, as the kernel has it.
 const MAX_SHEBANG_DEPTH: usize = 5;
 
@@ -92,7 +114,8 @@ pub struct ExecPlan {
     /// Files the paths above lead to through the supervisor's own descriptors, held open for
     /// the program's life: a program without a path, or a script whose interpreter reads it.
     pub file: Option<Arc<OwnedFd>>,
-    /// Whether the program's format was recognized (ELF or `#!`).
+    /// Whether the program is of a format and for a machine that run here by themselves, see
+    /// [`runs_here`]; `binfmt_misc` may have a handler for others.
     pub understood: bool,
     /// Process setup the trampoline carries out before the exec (a nested
     /// launch); `None` for an ordinary exec, which only takes the trampoline
@@ -337,15 +360,14 @@ pub fn plan_in(
     } = prog;
 
     // 2. Decide what the kernel should load.
-    let understood = matches!(kind, FileKind::Elf64(_) | FileKind::Elf32(_));
-    if let Some(front) = nested::detect(
-        &host_prog,
-        &user_path,
-        &guest_prog,
-        &argv[0],
-        understood && depth == 0,
-    ) {
+    let elf = matches!(kind, FileKind::Elf64(_) | FileKind::Elf32(_));
+    let understood = runs_here(&kind);
+    if let Some(front) = nested::detect(&host_prog, &user_path, &guest_prog, &argv[0], elf && depth == 0) {
         return nested::plan(ctx, view, pid, front, args.all(ctx, pid)?, env);
+    }
+    // The kernel judges the machine before it looks for the interpreter.
+    if elf && !understood && !crate::syscall::direct::binfmt_misc_matches(&host_prog) {
+        return Err(libc::ENOEXEC);
     }
     let mut changed = depth > 0 || argv_was_null;
     let native = matches!(&kind, FileKind::Elf64(info) if info.machine == HOST_MACHINE);

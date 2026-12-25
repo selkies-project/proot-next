@@ -24,6 +24,7 @@ use crate::access;
 use crate::cli::bwrap;
 use crate::cli::layout::failed;
 use crate::config::Config;
+use crate::exec::elf::{self, FileKind};
 use crate::exec::shim;
 use crate::fs::translate::{detranslate_path, translate_path};
 use crate::guest_stub::{self, layout};
@@ -336,7 +337,12 @@ fn supervise(config: Config) -> Result<i32, String> {
         Some(v) => v.as_ptr(),
         None => unsafe { environ },
     };
-    // What execvp(3) does with a file the kernel does not know: `/bin/sh` reads it.
+    // What execvp(3) does with a file the kernel does not know: `/bin/sh` reads it.  Not a
+    // program for another machine, which it could only call a syntax error.
+    let command = ctx.config.command[0].as_bytes();
+    let elf = translate_path(&ctx.root.fs, std::process::id(), libc::AT_FDCWD, command, true)
+        .and_then(|host| elf::classify_file(&host))
+        .is_ok_and(|kind| matches!(kind, FileKind::Elf64(_) | FileKind::Elf32(_)));
     let shell = CString::new("/bin/sh").unwrap();
     let shell_argv: Vec<*const libc::c_char> = [shell.as_ptr(), program_path]
         .into_iter()
@@ -495,7 +501,7 @@ fn supervise(config: Config) -> Result<i32, String> {
                 );
             }
             libc::execve(program_path, argv.as_ptr(), envp);
-            if *libc::__errno_location() == libc::ENOEXEC {
+            if *libc::__errno_location() == libc::ENOEXEC && !elf {
                 libc::execve(shell.as_ptr(), shell_argv.as_ptr(), envp);
             }
             exec_failed(sv[1], &exec_failure, *libc::__errno_location(), bwrap_mode);
@@ -584,7 +590,7 @@ fn supervise(config: Config) -> Result<i32, String> {
     }
     let go = if trap_mode {
         match plan_first_trapped(&ctx, pid, env.as_deref(), false) {
-            Err(libc::ENOEXEC) => {
+            Err(libc::ENOEXEC) if !elf => {
                 plan_first_trapped(&ctx, pid, env.as_deref(), true).map_or_else(|e| e as u8, |()| GO_SHELL)
             }
             planned => planned.map_or_else(|e| e as u8, |()| GO),

@@ -469,24 +469,25 @@ pub fn plan(
         // bubblewrap exports the directory it entered.
         config.env = config.env.map(|env| cli::bwrap::with_pwd(&env, &pwd));
     }
+    let refused = |e: i32| {
+        let name = config
+            .command
+            .first()
+            .map(|c| c.as_bytes().to_vec())
+            .unwrap_or_default();
+        let reason = std::io::Error::from_raw_os_error(e);
+        let reason = reason.to_string();
+        let reason = reason.split(" (os error").next().unwrap_or(&reason).to_string();
+        let name = String::from_utf8_lossy(&name);
+        if config.bwrap_mode {
+            return message(1, format!("bwrap: execvp {name}: {reason}\n"), false);
+        }
+        let code = if e == libc::ENOENT { 127 } else { 126 };
+        message(code, format!("proot: cannot execute {name}: {reason}\n"), false)
+    };
     let command = match resolve_command(&nested, pid, &config, &tracee, &cwd) {
         Ok(c) => c,
-        Err(e) => {
-            let name = config
-                .command
-                .first()
-                .map(|c| c.as_bytes().to_vec())
-                .unwrap_or_default();
-            let reason = std::io::Error::from_raw_os_error(e);
-            let reason = reason.to_string();
-            let reason = reason.split(" (os error").next().unwrap_or(&reason).to_string();
-            let name = String::from_utf8_lossy(&name);
-            if config.bwrap_mode {
-                return message(1, format!("bwrap: execvp {name}: {reason}\n"), false);
-            }
-            let code = if e == libc::ENOENT { 127 } else { 126 };
-            return message(code, format!("proot: cannot execute {name}: {reason}\n"), false);
-        }
+        Err(e) => return refused(e),
     };
     let mut cmd_argv: Vec<Vec<u8>> = config.command.iter().map(|c| c.as_bytes().to_vec()).collect();
     if let Some(a0) = &config.argv0 {
@@ -514,14 +515,18 @@ pub fn plan(
             .collect(),
         None => tracee.env.clone(),
     };
-    let mut plan = super::plan_in(
+    let planned = super::plan_in(
         ctx,
         &nested,
         pid,
         Named::path(&command),
         ArgSource::Given(cmd_argv),
         EnvSource::Given(inner_env),
-    )?;
+    );
+    let mut plan = match planned {
+        Ok(plan) => plan,
+        Err(e) => return refused(e),
+    };
     let kept = match hold(&tracee, &nested, &config) {
         Ok(kept) => kept,
         Err(text) => return message(1, format!("bwrap: {text}\n"), false),
