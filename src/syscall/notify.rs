@@ -1815,9 +1815,12 @@ fn do_chmod(r: &Req, dirfd: i32, path: &[u8], mode: i64, flags: i64) -> Result<O
             return Ok(Err(libc::EOPNOTSUPP));
         }
         let c = fd_path(&fd);
-        Ok(check(unsafe {
-            libc::syscall(libc::SYS_fchmodat, libc::AT_FDCWD, c.as_ptr(), mode)
-        }))
+        let rc = check(unsafe { libc::syscall(libc::SYS_fchmodat, libc::AT_FDCWD, c.as_ptr(), mode) });
+        // What was reached through a directory now closed is to be looked up again.
+        if rc.is_ok() && st_mode & libc::S_IFMT == libc::S_IFDIR && st_mode as i64 & !mode & 0o111 != 0 {
+            r.fs().flush_cache();
+        }
+        Ok(rc)
     })?;
     Ok(Outcome::Value(rc))
 }

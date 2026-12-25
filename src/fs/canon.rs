@@ -16,6 +16,7 @@
 //! kept in [`Fs`]'s cache to skip the `openat` next time.
 
 use super::Fs;
+use super::binding::beside;
 use crate::sys::{Errno, PATH_MAX, Result, errno};
 use std::collections::VecDeque;
 use std::ffi::CString;
@@ -426,6 +427,8 @@ fn walk(
     };
     // Whether the walk stands in a removed directory, which its path no longer leads to.
     let mut gone = start.removed && cur.is_some();
+    // Whether it began at a descriptor of the caller's and has not left what is below it.
+    let mut aside = start.dir.is_some() && cur.is_some();
     let mut seated = cur.is_some() || fs.mount_pin(&result).is_some();
     let seen = fs.cache_generation();
     let mut queue: VecDeque<Vec<u8>> = components(path);
@@ -447,7 +450,7 @@ fn walk(
                     return Err(libc::EXDEV);
                 }
                 pop_component(&mut result);
-                (seated, gone) = (false, false);
+                (seated, gone, aside) = (false, false, false);
                 continue;
             }
             _ if queue.front().is_some_and(|next| next == SLASH) => return Err(libc::EISDIR),
@@ -547,7 +550,11 @@ fn walk(
         }
         if !is_final
             && !start.held_to(libc::RESOLVE_NO_XDEV)
-            && let Some(fd) = fs.cache_get(&candidate)
+            && let Some(fd) = fs.cache_get(&candidate).or_else(|| {
+                (aside && seated)
+                    .then(|| fs.cache_get(&beside(&candidate)))
+                    .flatten()
+            })
         {
             result = candidate;
             cur = Some(fd);
@@ -562,7 +569,7 @@ fn walk(
                 }
                 r => r?,
             };
-            seated = true;
+            (seated, aside) = (true, false);
         }
         let Some(dir) = cur.clone() else {
             // Textual: the mount point this lies under has no host side yet.
@@ -607,7 +614,11 @@ fn walk(
         match open_dir_component(&dir, &comp, start.limits & libc::RESOLVE_NO_XDEV) {
             Ok(fd) => {
                 let fd = Arc::new(fd);
-                fs.cache_put(&candidate, fd.clone(), seen);
+                if aside {
+                    fs.cache_put(&beside(&candidate), fd.clone(), seen);
+                } else {
+                    fs.cache_put(&candidate, fd.clone(), seen);
+                }
                 result = candidate;
                 cur = Some(fd);
             }

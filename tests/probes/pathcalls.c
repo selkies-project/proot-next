@@ -304,9 +304,18 @@ static void directories_that_change(const char *top) {
     dir = open("shut/in", O_RDONLY | O_DIRECTORY);
     if (chdir("shut/in"))
         exit(3);
+    char inside[4200];
+    snprintf(inside, sizeof inside, "%s/shut/in/x", top);
+    mkdir("sub", 0755);
+    put("sub/y", 'd');
+    HOLDS(open(inside, O_RDONLY));
     chmod("..", 0);
     HOLDS(openat(dir, "x", O_RDONLY));
     HOLDS(open("x", O_RDONLY));
+    HOLDS(open("sub/y", O_RDONLY));
+    HOLDS(open(inside, O_RDONLY));
+    snprintf(inside, sizeof inside, "%s/shut/in/sub/y", top);
+    HOLDS(open(inside, O_RDONLY));
     fchmodat(open(top, O_RDONLY), "shut", 0755, 0);
     if (chdir(top))
         exit(3);

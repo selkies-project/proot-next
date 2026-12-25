@@ -2,6 +2,7 @@
 //! into a host path, and back.
 
 use super::Fs;
+use super::binding::beside;
 use super::canon::{Resolved, Start, resolve_from};
 use crate::sys::{PATH_MAX, Result, check};
 use std::ffi::CString;
@@ -173,7 +174,8 @@ pub fn base_dir(fs: &Fs, pid: u32, dirfd: i32) -> Result<Base> {
     let guest = detranslate_path(fs, &host);
     // A path the view leads back to this directory names it in the cache too.
     let named = !removed && fs.substitute_guest_to_host(&guest) == host;
-    if named && let Some(dir) = fs.cache_get(&guest) {
+    let key = beside(&guest);
+    if named && let Some(dir) = fs.cache_get(&key).or_else(|| fs.cache_get(&guest)) {
         return Ok(Base {
             guest,
             dir: Some(dir),
@@ -185,7 +187,7 @@ pub fn base_dir(fs: &Fs, pid: u32, dirfd: i32) -> Result<Base> {
     let fd = check(unsafe { libc::open(c.as_ptr(), flags) } as i64)? as i32;
     let dir = Arc::new(unsafe { OwnedFd::from_raw_fd(fd) });
     if named {
-        fs.cache_put(&guest, dir.clone(), seen);
+        fs.cache_put(&key, dir.clone(), seen);
     }
     Ok(Base {
         guest,

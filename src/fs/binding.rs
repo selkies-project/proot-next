@@ -12,6 +12,16 @@ use std::sync::{Arc, OnceLock, RwLock};
 /// A cache entry's key: the view's id and the canonical guest directory.
 type CacheKey = (u64, Vec<u8>);
 
+/// The name the cache has a directory by that a tracee's own descriptor or working directory led
+/// to: whether its path may still be walked, past parents that were closed since, that does not
+/// say, so a lookup from the root does not take it from there.
+///
+/// # Arguments
+/// * `guest` - Canonical absolute guest path, which never ends in this.
+pub fn beside(guest: &[u8]) -> Vec<u8> {
+    [guest, b"/."].concat()
+}
+
 /// Directory descriptors kept in the cache before it is cleared wholesale.
 ///
 /// Each entry holds an open descriptor, so the cap bounds the supervisor's
