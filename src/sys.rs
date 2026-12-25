@@ -192,10 +192,14 @@ pub fn make_dirs(dir: &std::path::Path) -> std::io::Result<()> {
         .create(dir)
 }
 
-/// Logs to stderr when `verbose` is at least `level`.
+/// Logs to stderr when `verbose` is at least `level`; a stderr that is gone loses the line,
+/// where `eprintln!` would panic.
 macro_rules! note {
     ($ctx:expr, $level:expr, $($arg:tt)*) => {
-        if $ctx.config.verbose >= $level { eprintln!("proot: {}", format!($($arg)*)); }
+        if $ctx.config.verbose >= $level {
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stderr(), "proot: {}", format_args!($($arg)*));
+        }
     };
 }
 pub(crate) use note;

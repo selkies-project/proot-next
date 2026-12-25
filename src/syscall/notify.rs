@@ -265,7 +265,9 @@ pub fn handle(ctx: &Ctx, listener: i32, req: &SeccompNotif) {
         variant,
         view: OnceCell::new(),
     };
-    match dispatch(&r, nr) {
+    // A handler that panics answers too: the tracee would wait for good, and the worker be lost.
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| dispatch(&r, nr)));
+    match outcome.unwrap_or(Err(libc::EIO)) {
         Ok(Outcome::Value(v)) => reply(listener, req.id, v),
         Ok(Outcome::Fd { fd, cloexec }) => reply_fd(listener, req.id, fd, cloexec),
         Ok(Outcome::Continue) => reply_continue(listener, req.id),
