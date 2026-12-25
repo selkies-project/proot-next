@@ -3,7 +3,8 @@
 //! `process_vm_readv`/`process_vm_writev` are used when the container allows
 //! them; otherwise `/proc/<pid>/mem` is opened per access (the descriptor is
 //! not cached because it would silently read the old address space after an
-//! `execve`).
+//! `execve`).  That file is a debugger's: it reads and writes whatever the pages'
+//! protection, so there a call with a read-only page for its output succeeds.
 //!
 //! In the guest-stub restricted mode the supervisor cannot reach a guest's
 //! memory at all; the stub copies what a syscall uses into the mailbox (see
@@ -94,8 +95,9 @@ impl Mem {
             MODE_PROC_MEM => {
                 let fd = open_mem(pid)?;
                 let n = unsafe { libc::pread64(fd, buf.as_mut_ptr() as *mut _, buf.len(), addr as i64) };
+                let n = if n < 0 { Err(fault()) } else { Ok(n as usize) };
                 unsafe { libc::close(fd) };
-                if n < 0 { Err(errno()) } else { Ok(n as usize) }
+                n
             }
             _ => {
                 let local = libc::iovec {
@@ -109,8 +111,8 @@ impl Mem {
                 let n = unsafe { libc::process_vm_readv(pid as i32, &local, 1, &remote, 1, 0) };
                 if n < 0 {
                     let e = errno();
-                    if (e == libc::EPERM || e == libc::ENOSYS) && self.demote() {
-                        return self.read(pid, addr, buf);
+                    if e == libc::EPERM || e == libc::ENOSYS {
+                        return demoted(pid, || self.read(pid, addr, buf)).unwrap_or(Err(e));
                     }
                     Err(e)
                 } else {
@@ -133,9 +135,7 @@ impl Mem {
         let n = match self.mode() {
             MODE_PROC_MEM => {
                 let fd = open_mem(pid)?;
-                let n = unsafe { libc::pwrite64(fd, buf.as_ptr() as *const _, buf.len(), addr as i64) };
-                unsafe { libc::close(fd) };
-                n
+                return written(fd, addr, buf);
             }
             _ => {
                 let local = libc::iovec {
@@ -149,16 +149,15 @@ impl Mem {
                 let n = unsafe { libc::process_vm_writev(pid as i32, &local, 1, &remote, 1, 0) };
                 if n < 0 {
                     let e = errno();
-                    if (e == libc::EPERM || e == libc::ENOSYS) && self.demote() {
-                        return self.write(pid, addr, buf);
+                    if e == libc::EPERM || e == libc::ENOSYS {
+                        return demoted(pid, || self.write(pid, addr, buf)).unwrap_or(Err(e));
                     }
+                    return Err(e);
                 }
                 n
             }
         };
-        if n < 0 {
-            Err(errno())
-        } else if n as usize != buf.len() {
+        if n as usize != buf.len() {
             Err(libc::EFAULT)
         } else {
             Ok(())
@@ -180,16 +179,7 @@ impl Mem {
         if let Some(w) = in_window(addr, buf.len()) {
             return write_window(w, buf);
         }
-        let fd = open_mem(pid)?;
-        let n = unsafe { libc::pwrite64(fd, buf.as_ptr() as *const _, buf.len(), addr as i64) };
-        unsafe { libc::close(fd) };
-        if n < 0 {
-            Err(errno())
-        } else if n as usize != buf.len() {
-            Err(libc::EFAULT)
-        } else {
-            Ok(())
-        }
+        written(open_mem(pid)?, addr, buf)
     }
 
     /// Reads a NUL-terminated path of at most `PATH_MAX - 1` bytes.
@@ -293,10 +283,43 @@ impl Mem {
     fn mode(&self) -> u8 {
         MODE.load(Ordering::Relaxed)
     }
+}
 
-    /// Switches to `/proc/<pid>/mem` once; returns false if already there.
-    fn demote(&self) -> bool {
-        MODE.swap(MODE_PROC_MEM, Ordering::Relaxed) != MODE_PROC_MEM
+/// Goes over to `/proc/<pid>/mem` for good after `process_vm_readv` or `process_vm_writev` was
+/// refused, and makes the access again.  Where that file is refused as well it is this process
+/// that is closed to the supervisor, and the others are served as before.
+///
+/// # Arguments
+/// * `pid` - Tracee thread id.
+/// * `again` - The access.
+///
+/// # Returns
+/// `None` when nothing was changed.
+fn demoted<T>(pid: u32, again: impl FnOnce() -> Result<T>) -> Option<Result<T>> {
+    let fd = open_mem(pid).ok()?;
+    unsafe { libc::close(fd) };
+    MODE.store(MODE_PROC_MEM, Ordering::Relaxed);
+    Some(again())
+}
+
+/// The error of an access to `/proc/<pid>/mem`: an address with nothing behind it is `EIO` there,
+/// and one past the user's half of the address space `EINVAL`.
+fn fault() -> i32 {
+    match errno() {
+        libc::EIO | libc::EINVAL => libc::EFAULT,
+        e => e,
+    }
+}
+
+/// Writes `buf` at `addr` of the `/proc/<pid>/mem` open as `fd`, which is closed.
+fn written(fd: i32, addr: u64, buf: &[u8]) -> Result<()> {
+    let n = unsafe { libc::pwrite64(fd, buf.as_ptr() as *const _, buf.len(), addr as i64) };
+    let n = if n < 0 { Err(fault()) } else { Ok(n as usize) };
+    unsafe { libc::close(fd) };
+    if n? == buf.len() {
+        Ok(())
+    } else {
+        Err(libc::EFAULT)
     }
 }
 
@@ -322,4 +345,27 @@ fn open_mem(pid: u32) -> Result<i32> {
     let p = CString::new(format!("/proc/{pid}/mem")).unwrap();
     let fd = unsafe { libc::open(p.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
     if fd < 0 { Err(errno()) } else { Ok(fd) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Through `/proc/<pid>/mem` a bad address is a fault, as in the kernel's own copies.
+    #[test]
+    fn a_bad_address_is_a_fault_in_the_mem_file() {
+        let me = std::process::id();
+        let mut there = *b"old";
+        let at = std::hint::black_box(there.as_mut_ptr());
+        assert_eq!(written(open_mem(me).unwrap(), at as u64, b"new"), Ok(()));
+        assert_eq!(unsafe { at.cast::<[u8; 3]>().read_volatile() }, *b"new");
+        for addr in [8, 1 << 63, u64::MAX] {
+            assert_eq!(
+                written(open_mem(me).unwrap(), addr, b"x"),
+                Err(libc::EFAULT),
+                "{addr:#x}"
+            );
+        }
+        assert!(demoted(u32::MAX >> 1, || Ok(())).is_none(), "no such process");
+    }
 }
