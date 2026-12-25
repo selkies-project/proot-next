@@ -23,18 +23,22 @@ use crate::sys::{Result, errno};
 use crate::syscall::rewrites::{Place, Rewrites};
 use std::collections::{HashMap, VecDeque};
 use std::os::fd::OwnedFd;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 /// How long a cached thread-to-process mapping is trusted.
 const TID_TTL: Duration = Duration::from_secs(1);
 
-/// How long after a `umask` call the umasks read are not kept: the kernel does the call some
-/// time after its notification is answered.
-const UMASK_SETTLES: Duration = Duration::from_millis(50);
+/// Longest a `umask` call is taken to be under way: the kernel does it some time after its
+/// notification is answered, and a thread's next call says that it is done.
+const UMASK_LATEST: Duration = Duration::from_secs(5);
+/// Threads with a descriptor held for their call before those that are gone are looked for.
+const HELD_MANY: usize = 64;
 /// How long an orphaned fork snapshot stays claimable.
 const ORPHAN_TTL: Duration = Duration::from_secs(10);
+/// Times the snapshot of an orphan is looked for, 200 us apart.
+const ORPHAN_TRIES: u32 = 100;
 /// Longest parent chain walked when discovering a process.
 const MAX_ANCESTRY: usize = 64;
 
@@ -191,6 +195,31 @@ struct Reaper {
     pidfds: HashMap<i32, i32>,
 }
 
+/// A fork notified without ptrace, whose child is not known yet.
+#[derive(Clone, Debug)]
+struct Fork {
+    /// The thread that forks.
+    tid: i32,
+    /// The children it had before; `None` on a kernel that does not list them.  The list is in
+    /// the order they came, so the first one new to it is the fork's, and an orphan the process
+    /// adopts comes after.
+    siblings: Option<Vec<i32>>,
+    /// The process's state.
+    state: TraceeInfo,
+}
+
+impl Fork {
+    /// The child, of process `parent`.
+    ///
+    /// # Returns
+    /// `None` where the kernel does not tell, `Some(None)` where there is none any more.
+    fn child(&self, parent: i32) -> Option<Option<i32>> {
+        let now = children(parent, self.tid)?;
+        let before = self.siblings.as_ref()?;
+        Some(now.into_iter().find(|pid| !before.contains(pid)))
+    }
+}
+
 /// The process table.
 #[derive(Debug)]
 pub struct ProcTable {
@@ -203,12 +232,23 @@ pub struct ProcTable {
     /// The latest `umask` call of any tracee.  A thread, or a process made with `CLONE_FS`,
     /// changes the umask of all that share it, so the call ends what is known of every one.
     umask_called: RwLock<Option<Instant>>,
+    /// Threads whose `umask` call may not be done yet, since when, and their number.
+    umask_calls: Mutex<HashMap<i32, Instant>>,
+    umask_open: AtomicUsize,
+    /// Objects a thread's rewritten call names through `/proc/<supervisor>/fd`, held open
+    /// until the thread's next stop or notification, by when that call was made, or its end.
+    held: Mutex<HashMap<i32, Vec<Arc<OwnedFd>>>>,
+    /// Set once any process has a view of its own.
+    nested: AtomicBool,
+    /// Locked while a fork's snapshot is on its way to the child, so that no other thread finds
+    /// it in neither place.
+    attributing: Mutex<()>,
     /// State given to a process whose ancestry leads nowhere known.
     defaults: RwLock<TraceeInfo>,
     /// Snapshots taken at `clone`, waiting for the child, keyed by parent, each with the
     /// thread that forked.  A thread has one at most: its next call finds the child of the
     /// one before, or finds it gone.
-    forks: Mutex<HashMap<i32, VecDeque<(i32, TraceeInfo)>>>,
+    forks: Mutex<HashMap<i32, VecDeque<Fork>>>,
     /// Snapshots whose parent exited before the child was seen.
     orphans: Mutex<VecDeque<(Instant, TraceeInfo)>>,
     /// At least the number of processes with a pending exec, so the check
@@ -231,6 +271,11 @@ impl ProcTable {
             tids: RwLock::new(HashMap::new()),
             umasks: RwLock::new(HashMap::new()),
             umask_called: RwLock::new(None),
+            umask_calls: Mutex::new(HashMap::new()),
+            umask_open: AtomicUsize::new(0),
+            held: Mutex::new(HashMap::new()),
+            nested: AtomicBool::new(false),
+            attributing: Mutex::new(()),
             defaults: RwLock::new(TraceeInfo::default()),
             forks: Mutex::new(HashMap::new()),
             orphans: Mutex::new(VecDeque::new()),
@@ -274,10 +319,11 @@ impl ProcTable {
     /// # Arguments
     /// * `tid` - Thread id.
     pub fn umask(&self, tid: i32) -> u32 {
-        let settled = self.umask_called.read().unwrap().map(|at| at + UMASK_SETTLES);
-        if let Some((umask, at)) = self.umasks.read().unwrap().get(&tid)
+        let called = *self.umask_called.read().unwrap();
+        if !self.umask_changing()
+            && let Some((umask, at)) = self.umasks.read().unwrap().get(&tid)
             && at.elapsed() < TID_TTL
-            && settled.is_none_or(|settled| *at > settled)
+            && called.is_none_or(|called| *at > called)
         {
             return *umask;
         }
@@ -287,9 +333,106 @@ impl ProcTable {
         umask
     }
 
-    /// Notes that a tracee is about to change its umask.
-    pub fn umask_changes(&self) {
+    /// Notes that thread `tid` is about to change its umask.
+    pub fn umask_changes(&self, tid: i32) {
+        let mut calls = self.umask_calls.lock().unwrap();
+        calls.insert(tid, Instant::now());
+        self.umask_open.store(calls.len(), Ordering::SeqCst);
         *self.umask_called.write().unwrap() = Some(Instant::now());
+    }
+
+    /// Whether any thread's `umask` call may still be under way.
+    fn umask_changing(&self) -> bool {
+        if self.umask_open.load(Ordering::SeqCst) == 0 {
+            return false;
+        }
+        self.umasks_settle(|_, since| since.elapsed() > UMASK_LATEST);
+        self.umask_open.load(Ordering::SeqCst) != 0
+    }
+
+    /// Ends the `umask` calls `done` names: what was read before now does not count.
+    fn umasks_settle(&self, done: impl Fn(i32, Instant) -> bool) {
+        let mut calls = self.umask_calls.lock().unwrap();
+        let before = calls.len();
+        calls.retain(|&tid, &mut since| !done(tid, since));
+        if calls.len() != before {
+            *self.umask_called.write().unwrap() = Some(Instant::now());
+            self.umask_open.store(calls.len(), Ordering::SeqCst);
+        }
+    }
+
+    /// Holds `fd` open for the call thread `tid` is about to make.
+    pub fn hold(&self, tid: i32, fd: Arc<OwnedFd>) {
+        let mut held = self.held.lock().unwrap();
+        held.entry(tid).or_default().push(fd);
+        // A thread that ended after such a call says nothing any more.
+        if held.len() >= HELD_MANY && held.len().is_power_of_two() {
+            held.retain(|&t, _| t == tid || std::path::Path::new(&format!("/proc/{t}")).exists());
+        }
+    }
+
+    /// Notes that thread `tid` stopped or made another call: its previous one is made.
+    pub fn called_again(&self, tid: i32) {
+        if self.umask_open.load(Ordering::SeqCst) != 0 {
+            self.umasks_settle(|t, _| t == tid);
+        }
+        let mut held = self.held.lock().unwrap();
+        if !held.is_empty() {
+            held.remove(&tid);
+        }
+    }
+
+    /// Notes that a process is about to get a view of its own.
+    pub fn nest(&self) {
+        self.nested.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether any process has a view of its own.
+    pub fn is_nested(&self) -> bool {
+        self.nested.load(Ordering::Relaxed)
+    }
+
+    /// A copy of what is known about process `pid`, which a call names and did not make.
+    ///
+    /// # Returns
+    /// `None` for a process that is not the guest's: the pids of a guest are the host's, so it
+    /// can name any.
+    pub fn named(&self, pid: i32) -> Option<TraceeInfo> {
+        let tgid = self.tgid(pid);
+        let known = || self.procs.read().unwrap().get(&tgid).cloned();
+        known().or_else(|| (self.lazy && self.is_guest(tgid) && self.discover(tgid)).then(known)?)
+    }
+
+    /// Registers the process of thread `tid`, which makes a call, if it is not known.
+    ///
+    /// # Returns
+    /// `false` for one that is killed for it (see [`ProcTable::ensure`]): its call is not to be
+    /// served, as no view is its own.
+    pub fn admit(&self, tid: i32) -> bool {
+        if !self.lazy {
+            return true;
+        }
+        let tgid = self.tgid(tid);
+        self.ensure(tgid);
+        self.procs.read().unwrap().contains_key(&tgid)
+    }
+
+    /// Whether process `tgid`, not known yet, descends from the first tracee.
+    fn is_guest(&self, tgid: i32) -> bool {
+        let me = std::process::id() as i32;
+        let mut pid = tgid;
+        for _ in 0..MAX_ANCESTRY {
+            if self.procs.read().unwrap().contains_key(&pid) {
+                return true;
+            }
+            match read_status(pid) {
+                // The orphans are ours, and so may be children of the program that became us.
+                Some((_, ppid)) if ppid == me => return filters(pid) > filters(me),
+                Some((_, ppid)) if ppid > 1 => pid = ppid,
+                _ => return false,
+            }
+        }
+        false
     }
 
     /// A copy of what is known about the process of thread `tid`.
@@ -364,7 +507,11 @@ impl ProcTable {
             .unwrap()
             .entry(tgid)
             .or_default()
-            .push_back((tid, info));
+            .push_back(Fork {
+                tid,
+                siblings: children(tgid, tid),
+                state: info,
+            });
     }
 
     /// Forgets a process or thread that exited.
@@ -374,14 +521,22 @@ impl ProcTable {
     /// # Arguments
     /// * `pid` - Thread or process id.
     pub fn forget(&self, pid: i32) {
-        self.tids
-            .write()
-            .unwrap()
-            .retain(|t, (g, _)| *t != pid && *g != pid);
+        let mut threads = vec![pid];
+        self.tids.write().unwrap().retain(|&t, (g, _)| {
+            if *g == pid && t != pid {
+                threads.push(t);
+            }
+            t != pid && *g != pid
+        });
+        self.held.lock().unwrap().retain(|t, _| !threads.contains(t));
+        if self.umask_open.load(Ordering::SeqCst) != 0 {
+            self.umasks_settle(|t, _| threads.contains(&t));
+        }
         self.umasks
             .write()
             .unwrap()
             .retain(|t, (_, at)| *t != pid && at.elapsed() < TID_TTL);
+        let attributing = self.attributing.lock().unwrap();
         let Some(gone) = self.procs.write().unwrap().remove(&pid) else {
             return;
         };
@@ -392,11 +547,16 @@ impl ProcTable {
             }
         }
         self.rewrites.forget(pid);
-        if let Some(q) = self.forks.lock().unwrap().remove(&pid) {
-            let now = Instant::now();
-            let mut orphans = self.orphans.lock().unwrap();
-            orphans.extend(q.into_iter().map(|(_, s)| (now, s)));
+        let left = self.forks.lock().unwrap().remove(&pid);
+        for Fork { state, .. } in left.into_iter().flatten() {
+            // Its orphans are ours by now, or a guest's that adopts them.
+            let me = std::process::id() as i32;
+            match self.uncalled(me, me, state.forked_at)[..] {
+                [child] => self.adopt(child, state),
+                _ => self.orphans.lock().unwrap().push_back((Instant::now(), state)),
+            }
         }
+        drop(attributing);
         let mut r = self.reaper.lock().unwrap();
         if let Some(r) = r.as_mut()
             && let Some(fd) = r.pidfds.remove(&pid)
@@ -461,11 +621,6 @@ impl ProcTable {
         self.update(tid, |t| t.undumpable = !dumpable);
     }
 
-    /// The recorded guest program of thread `tid`, if any.
-    pub fn exe_of(&self, tid: i32) -> Option<Vec<u8>> {
-        self.info(tid).exe_guest
-    }
-
     /// The virtual working directory of the process of `tid` (no ptrace).
     pub fn cwd_of(&self, tid: i32) -> Option<Cwd> {
         self.info(tid).cwd
@@ -474,11 +629,6 @@ impl ProcTable {
     /// Replaces the virtual working directory of the process of `tid`.
     pub fn set_cwd(&self, tid: i32, cwd: Cwd) {
         self.update(tid, |t| t.cwd = Some(cwd));
-    }
-
-    /// The virtual identity of the process of `tid` (root until changed).
-    pub fn ids(&self, tid: i32) -> Option<Ids> {
-        self.info(tid).ids
     }
 
     /// Replaces the virtual identity of the process of `tid`.
@@ -499,9 +649,15 @@ impl ProcTable {
     /// Marks process `tgid` as about to run the exec shim for `pending`.
     pub fn shim_enter(&self, tgid: i32, pending: PendingExec) {
         self.shim.fetch_add(1, Ordering::Relaxed);
-        self.update(tgid, |t| {
-            t.pending = Some(pending);
-        });
+        let mut replaced = None;
+        self.update(tgid, |t| replaced = t.pending.replace(pending));
+        // Of two threads that exec at once the kernel lets one through.
+        if let Some(other) = replaced {
+            self.shim.fetch_sub(1, Ordering::Relaxed);
+            if let Some(place) = other.restore {
+                self.rewrites.release(place);
+            }
+        }
     }
 
     /// The pending exec of process `tgid`, if it is in the shim.
@@ -534,57 +690,128 @@ impl ProcTable {
         }
     }
 
-    /// Makes sure process `tgid` has an entry, discovering its ancestry if needed.
+    /// Makes sure process `tgid`, which made a call, has an entry, discovering its ancestry if
+    /// needed.
+    ///
+    /// One that cannot be told from children of processes in other views gets none of theirs,
+    /// as it could reach there what its own does not show: it is killed.
     fn ensure(&self, tgid: i32) {
         if !self.lazy || self.procs.read().unwrap().contains_key(&tgid) {
             return;
         }
-        self.discover(tgid, 0);
+        if !self.discover(tgid) && filters(tgid) > filters(std::process::id() as i32) {
+            unsafe { libc::kill(tgid, libc::SIGKILL) };
+        }
+    }
+
+    /// Registers `tgid`, a process of the guest's.
+    ///
+    /// # Returns
+    /// `false` where its state cannot be told.
+    fn discover(&self, tgid: i32) -> bool {
+        let _attributing = self.attributing.lock().unwrap();
+        self.register(tgid, 0)
     }
 
     /// Registers `tgid` with the state of its parent, walking up as needed.
+    fn register(&self, tgid: i32, depth: usize) -> bool {
+        if self.procs.read().unwrap().contains_key(&tgid) {
+            return true;
+        }
+        let Some(state) = self.state_at_fork(tgid, depth) else {
+            return false;
+        };
+        self.adopt(tgid, state);
+        true
+    }
+
+    /// The state `tgid` was forked with.
     ///
     /// A parent that is still known contributes the snapshot it took at the
     /// fork, or its current state.  A process whose parent is gone (reparented
-    /// to init or to the supervisor) takes the oldest orphaned snapshot, or
-    /// the defaults.
-    fn discover(&self, tgid: i32, depth: usize) {
+    /// to the supervisor, or to a guest that adopts orphans) takes the orphaned
+    /// snapshot of its start, and the defaults where there is only one view.
+    fn state_at_fork(&self, tgid: i32, depth: usize) -> Option<TraceeInfo> {
         let me = std::process::id() as i32;
-        let ppid = read_status(tgid).map(|(_, p)| p).unwrap_or(0);
-        let state = if ppid > 1 && ppid != me && depth < MAX_ANCESTRY {
-            if !self.procs.read().unwrap().contains_key(&ppid) {
-                self.discover(ppid, depth + 1);
+        let (_, ppid) = read_status(tgid)?;
+        let mut parent = ppid > 1 && ppid != me && depth < MAX_ANCESTRY;
+        if parent && !self.register(ppid, depth + 1) {
+            if !has_ended(ppid) {
+                return None;
             }
-            match self.take_fork(ppid, None, tgid) {
-                Some(s) => s,
-                None => {
-                    let mut s = self.procs.read().unwrap().get(&ppid).cloned().unwrap_or_default();
-                    s.vfork_parent = None;
-                    s
-                }
-            }
-        } else {
+            // It ended since its pid was read, and was forgotten.
+            parent = false;
+        }
+        if parent && let Some(state) = self.take_fork(ppid, tgid) {
+            return Some(state);
+        }
+        let start = start_ticks(tgid);
+        let forked_now = |orphans: &VecDeque<(Instant, TraceeInfo)>| {
+            start.is_some_and(|start| orphans.iter().any(|(_, s)| started_in(start, s.forked_at)))
+        };
+        // An orphan's parent has ended, but may not show it for a moment yet.
+        let mut tries = if parent { 1 } else { ORPHAN_TRIES };
+        let mut orphans = loop {
+            self.orphan_the_forks_of_the_dead();
             let mut orphans = self.orphans.lock().unwrap();
             while let Some((at, _)) = orphans.front()
                 && at.elapsed() > ORPHAN_TTL
             {
                 orphans.pop_front();
             }
-            match orphan_for(&orphans, start_ticks(tgid)) {
-                Attribution::Snapshot(i) => orphans.remove(i).map(|(_, s)| s).unwrap_or_default(),
-                Attribution::None => self.defaults.read().unwrap().clone(),
-                Attribution::Ambiguous => {
-                    // Forks of different views a child could be any of: it gets none of them,
-                    // as another branch's view would let it reach what its own does not.
-                    drop(orphans);
-                    unsafe { libc::kill(tgid, libc::SIGKILL) };
-                    return;
-                }
+            tries -= 1;
+            if tries == 0 || forked_now(&orphans) {
+                break orphans;
             }
+            drop(orphans);
+            std::thread::sleep(Duration::from_micros(200));
         };
+        if parent && !forked_now(&orphans) {
+            let mut state = self.procs.read().unwrap().get(&ppid).cloned()?;
+            state.vfork_parent = None;
+            return Some(state);
+        }
+        match orphan_for(&orphans, start) {
+            Attribution::Snapshot(i) => orphans.remove(i).map(|(_, s)| s),
+            Attribution::None if !self.is_nested() => Some(self.defaults.read().unwrap().clone()),
+            Attribution::None | Attribution::Ambiguous => None,
+        }
+    }
+
+    /// Moves the snapshots of parents that have ended to the orphans': a child is reparented
+    /// before the reaper hears of its parent's end.
+    fn orphan_the_forks_of_the_dead(&self) {
+        let parents: Vec<i32> = self.forks.lock().unwrap().keys().copied().collect();
+        for parent in parents.into_iter().filter(|&p| has_ended(p)) {
+            let left = self.forks.lock().unwrap().remove(&parent);
+            let mut orphans = self.orphans.lock().unwrap();
+            orphans.extend(left.into_iter().flatten().map(|f| (Instant::now(), f.state)));
+        }
+    }
+
+    /// The children thread `tid` of process `parent` has, its own and orphans it adopts, that
+    /// started as a fork at `forked_at` would and made no call yet, the nearest in time alone.
+    ///
+    /// One that ended needs no state, and may have had it.
+    fn uncalled(&self, parent: i32, tid: i32, forked_at: Option<u64>) -> Vec<i32> {
+        let known = |pid: i32| self.procs.read().unwrap().contains_key(&pid);
+        let listed = children(parent, tid).unwrap_or_else(|| children_by_parent(parent));
+        let found: Vec<(i32, u64)> = listed
+            .into_iter()
+            .filter(|&pid| !known(pid) && !has_ended(pid))
+            .filter_map(|pid| Some((pid, start_ticks(pid)?)))
+            .filter(|&(_, start)| started_in(start, forked_at))
+            .map(|(pid, start)| (pid, forked_at.map_or(0, |at| start.abs_diff(at))))
+            .collect();
+        let nearest = found.iter().map(|&(_, apart)| apart).min().unwrap_or(0);
+        let near = |&&(_, apart): &&(i32, u64)| apart <= nearest + FORK_SLACK_TICKS;
+        found.iter().filter(near).map(|&(pid, _)| pid).collect()
+    }
+
+    /// Registers process `tgid` with `state`, unless it is by now.
+    fn adopt(&self, tgid: i32, state: TraceeInfo) {
         let pending = state.pending.is_some();
-        let inserted = self.procs.write().unwrap().try_insert_entry(tgid, state);
-        if inserted {
+        if self.procs.write().unwrap().try_insert_entry(tgid, state) {
             if pending {
                 self.shim.fetch_add(1, Ordering::Relaxed);
             }
@@ -596,34 +823,19 @@ impl ProcTable {
     ///
     /// # Arguments
     /// * `parent` - The process that forked.
-    /// * `forker` - The thread of it that did, where that is known.
     /// * `child` - The new process.
-    fn take_fork(&self, parent: i32, forker: Option<i32>, child: i32) -> Option<TraceeInfo> {
-        // Threads that fork at once have a snapshot each: the child's is its own forker's.
-        let forker = forker.or_else(|| {
-            let forkers: Vec<i32> = {
-                let forks = self.forks.lock().unwrap();
-                forks.get(&parent)?.iter().map(|(tid, _)| *tid).collect()
-            };
-            if forkers.len() < 2 {
-                return None;
-            }
-            let forked = |tid: &i32| children(parent, *tid).is_some_and(|c| c.contains(&child));
-            forkers.into_iter().find(forked)
-        });
-        let mut forks = self.forks.lock().unwrap();
-        let queue = forks.get_mut(&parent).filter(|q| !q.is_empty())?;
+    fn take_fork(&self, parent: i32, child: i32) -> Option<TraceeInfo> {
+        let queued: Vec<Fork> = self.forks.lock().unwrap().get(&parent)?.iter().cloned().collect();
         let start = start_ticks(child);
-        let i = queue.iter().position(|(tid, s)| {
-            forker.is_none_or(|f| f == *tid)
-                && match (start, s.forked_at) {
-                    (Some(start), Some(at)) => {
-                        start + FORK_SLACK_TICKS >= at && start <= at + FORK_LATEST_TICKS
-                    }
-                    _ => true,
-                }
+        // Threads that fork at once have a snapshot each: the child's is its own forker's.
+        let made = queued.iter().find(|f| match f.child(parent) {
+            Some(made) => made == Some(child),
+            None => start.is_none_or(|start| started_in(start, f.state.forked_at)),
         })?;
-        queue.remove(i).map(|(_, s)| s)
+        let mut forks = self.forks.lock().unwrap();
+        let queue = forks.get_mut(&parent)?;
+        let i = queue.iter().position(|f| f.tid == made.tid)?;
+        queue.remove(i).map(|f| f.state)
     }
 
     /// Settles the snapshot thread `tid` of process `tgid` left at its last fork: that fork is
@@ -631,29 +843,24 @@ impl ProcTable {
     /// is one, and the snapshot is dropped otherwise, or it would go to a later child, which
     /// would start in the working directory and view of then.
     fn settle_forks(&self, tgid: i32, tid: i32) {
-        let left = |forks: &HashMap<i32, VecDeque<(i32, TraceeInfo)>>| {
-            forks
-                .get(&tgid)
-                .is_some_and(|q| q.iter().any(|(forker, _)| *forker == tid))
+        let left = || {
+            let forks = self.forks.lock().unwrap();
+            forks.get(&tgid)?.iter().find(|f| f.tid == tid).cloned()
         };
-        if !left(&self.forks.lock().unwrap()) {
+        if left().is_none() {
             return;
         }
-        // The latest child is the last fork's: one before it that ended may still be listed.
-        if let Some(pid) = latest_child(tgid, tid)
-            && !self.procs.read().unwrap().contains_key(&pid)
-            && let Some(state) = self.take_fork(tgid, Some(tid), pid)
-        {
-            let pending = state.pending.is_some();
-            if self.procs.write().unwrap().try_insert_entry(pid, state) {
-                if pending {
-                    self.shim.fetch_add(1, Ordering::Relaxed);
-                }
-                self.watch(pid);
-            }
-        }
+        let _attributing = self.attributing.lock().unwrap();
+        // The child may have made a call, and taken it, meanwhile.
+        let Some(fork) = left() else { return };
         if let Some(queue) = self.forks.lock().unwrap().get_mut(&tgid) {
-            queue.retain(|(forker, _)| *forker != tid);
+            queue.retain(|f| f.tid != tid);
+        }
+        let child = fork
+            .child(tgid)
+            .unwrap_or_else(|| self.uncalled(tgid, tid, fork.state.forked_at).first().copied());
+        if let Some(pid) = child {
+            self.adopt(pid, fork.state);
         }
     }
 
@@ -774,45 +981,58 @@ fn children(tgid: i32, tid: i32) -> Option<Vec<i32>> {
     Some(list.split_whitespace().filter_map(|p| p.parse().ok()).collect())
 }
 
-/// The latest process thread `tid` of process `tgid` forked, of those not reaped, or the
-/// process's latest child on a kernel without the thread's list.
-fn latest_child(tgid: i32, tid: i32) -> Option<i32> {
-    if let Some(children) = children(tgid, tid) {
-        return children.last().copied();
-    }
+/// The children of process `tgid`, for a kernel without the list of [`children`].
+fn children_by_parent(tgid: i32) -> Vec<i32> {
     std::fs::read_dir("/proc")
-        .ok()?
+        .into_iter()
+        .flatten()
         .flatten()
         .filter_map(|e| e.file_name().to_str()?.parse::<i32>().ok())
         .filter(|&pid| read_status(pid).is_some_and(|(_, parent)| parent == tgid))
-        .max_by_key(|&pid| start_ticks(pid))
+        .collect()
+}
+
+/// Whether a process that started at `start` can be the child of a fork notified at `at`.
+fn started_in(start: u64, at: Option<u64>) -> bool {
+    at.is_none_or(|at| start + FORK_SLACK_TICKS >= at && start <= at + FORK_LATEST_TICKS)
+}
+
+/// Whether process `pid` is gone, or a zombie, whose children have another parent.
+fn has_ended(pid: i32) -> bool {
+    let Ok(stat) = crate::sys::proc_text(format!("/proc/{pid}/stat")) else {
+        return true;
+    };
+    let state = stat.rfind(')').and_then(|end| stat.as_bytes().get(end + 2));
+    matches!(state, None | Some(b'Z' | b'X'))
+}
+
+/// The seccomp filters on process `pid`; a tracee has ours beside those of the supervisor.
+fn filters(pid: i32) -> u32 {
+    crate::sys::proc_text(format!("/proc/{pid}/status"))
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find_map(|l| l.strip_prefix("Seccomp_filters:")?.trim().parse().ok())
+        })
+        .unwrap_or(0)
 }
 
 /// Picks the orphan snapshot of the fork that made a process started at `start` (boot ticks):
-/// the snapshots of forks at that moment, the oldest of them where they all name one view.
-/// Without a start time to go by, the orphans are its candidates as a whole.
+/// that of the nearest fork, the oldest of several as near where they all name one view.
+/// Without a start time to go by, or a fork it could be, the orphans are its candidates as a whole.
 fn orphan_for(orphans: &VecDeque<(Instant, TraceeInfo)>, start: Option<u64>) -> Attribution {
-    let candidates: Vec<usize> = orphans
-        .iter()
-        .enumerate()
-        .filter(|(_, (_, s))| match (start, s.forked_at) {
-            (Some(start), Some(at)) => start.abs_diff(at) <= FORK_SLACK_TICKS,
-            _ => true,
-        })
-        .map(|(i, _)| i)
+    let far = |s: &TraceeInfo| match (start, s.forked_at) {
+        (Some(start), at) if !started_in(start, at) => u64::MAX,
+        (Some(start), Some(at)) => start.abs_diff(at),
+        _ => 0,
+    };
+    let nearest = orphans.iter().map(|(_, s)| far(s)).min().unwrap_or(0);
+    let within = nearest.saturating_add(FORK_SLACK_TICKS);
+    let candidates: Vec<usize> = (0..orphans.len())
+        .filter(|&i| far(&orphans[i].1) <= within)
         .collect();
     let Some(&first) = candidates.first() else {
-        return if orphans.is_empty()
-            || orphans
-                .iter()
-                .all(|(_, s)| same_view(&s.view, &orphans[0].1.view))
-        {
-            orphans
-                .front()
-                .map_or(Attribution::None, |_| Attribution::Snapshot(0))
-        } else {
-            Attribution::Ambiguous
-        };
+        return Attribution::None;
     };
     if candidates
         .iter()
@@ -879,9 +1099,12 @@ mod tests {
         let t = ProcTable::new(false);
         t.set_exe(me, b"/bin/x".to_vec(), b"/host/x".to_vec(), None);
         t.fork(me, 4_000_001);
-        assert_eq!(t.exe_of(4_000_001), Some(b"/bin/x".to_vec()));
+        assert_eq!(
+            t.named(4_000_001).and_then(|t| t.exe_guest),
+            Some(b"/bin/x".to_vec())
+        );
         t.forget(4_000_001);
-        assert_eq!(t.exe_of(4_000_001), None);
+        assert_eq!(t.named(4_000_001).and_then(|t| t.exe_guest), None);
         assert_eq!(t.tgid(me), me);
     }
 
@@ -917,9 +1140,11 @@ mod tests {
             t.umask(me) != real
         };
         assert!(stands(&t));
-        t.umask_changes();
-        assert!(!stands(&t));
-        std::thread::sleep(UMASK_SETTLES);
+        t.umask_changes(1);
+        assert!(!stands(&t), "the call may be done at any moment");
+        t.called_again(2);
+        assert!(!stands(&t), "another thread's call says nothing");
+        t.called_again(1);
         assert!(stands(&t));
         t.forget(me);
         assert_eq!(t.umask(me), real);
@@ -987,6 +1212,11 @@ mod tests {
             "the fork it started at"
         );
         assert_eq!(orphan_for(&q, Some(100)), Attribution::Snapshot(0));
+        assert_eq!(
+            orphan_for(&q, Some(150)),
+            Attribution::Snapshot(0),
+            "a fork a busy machine kept waiting"
+        );
         let q: VecDeque<_> = [snap(&a, 100), snap(&b, 101)].into();
         assert_eq!(
             orphan_for(&q, Some(100)),

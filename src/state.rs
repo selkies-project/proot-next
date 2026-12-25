@@ -7,7 +7,6 @@ use crate::fs::glue::{self, Placeholder};
 use crate::procs::{Cwd, Ids, ProcTable, TraceeInfo};
 use crate::syscall::names::SocketNames;
 use crate::tracee::mem::Mem;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// One guest: a filesystem view and the launch options that go with it.
@@ -105,14 +104,8 @@ pub struct Ctx {
     /// What the kernel answers a tracee that opens the supervisor's own
     /// `/proc/<pid>/mem` (see `access`).
     pub own_mem: Result<(), i32>,
-    /// Set once any process has a view of its own; until then every lookup
-    /// answers the root view without touching the process table.
-    nested: AtomicBool,
     /// What guests bound their unix sockets to.
     pub names: SocketNames,
-    /// Objects a thread's rewritten call names through `/proc/<supervisor>/fd`, held open
-    /// until the thread's next stop or notification, by when that call was made.
-    held: Mutex<std::collections::HashMap<i32, Vec<Arc<std::os::fd::OwnedFd>>>>,
 }
 
 impl Ctx {
@@ -134,23 +127,13 @@ impl Ctx {
             no_ptrace,
             mailbox: None,
             own_mem: Ok(()),
-            nested: AtomicBool::new(false),
             names: SocketNames::default(),
-            held: Mutex::new(std::collections::HashMap::new()),
         }
     }
 
     /// Holds `fd` open for the call thread `tid` is about to make.
     pub fn hold(&self, tid: i32, fd: Arc<std::os::fd::OwnedFd>) {
-        self.held.lock().unwrap().entry(tid).or_default().push(fd);
-    }
-
-    /// Lets go of what thread `tid`'s previous call held: it stopped again, so that call is made.
-    pub fn release(&self, tid: i32) {
-        let mut held = self.held.lock().unwrap();
-        if !held.is_empty() {
-            held.remove(&tid);
-        }
+        self.procs.hold(tid, fd);
     }
 
     /// Reads the string a program has at `addr`, of fewer than `max` bytes, whatever stands
@@ -178,7 +161,8 @@ impl Ctx {
     /// # Arguments
     /// * `tid` - Thread or process id.
     pub fn view(&self, tid: i32) -> Arc<View> {
-        if !self.nested.load(Ordering::Relaxed) {
+        // Until any process has a view of its own the process table is not touched.
+        if !self.procs.is_nested() {
             return self.root.clone();
         }
         self.procs.view_of(tid).unwrap_or_else(|| self.root.clone())
@@ -192,7 +176,7 @@ impl Ctx {
     /// * `view` - The view to enter.
     /// * `cwd` - Working directory as a guest path of `view`.
     pub fn enter_view(&self, tid: i32, view: Arc<View>, cwd: Vec<u8>) {
-        self.nested.store(true, Ordering::Relaxed);
+        self.procs.nest();
         self.procs.update(tid, |t| {
             if view.changes_ids {
                 (t.ids, t.groups) = (None, None);
@@ -207,15 +191,15 @@ impl Ctx {
         });
     }
 
-    /// Returns a copy of what is known about the process of thread `tid`.
-    pub fn tracee(&self, tid: i32) -> TraceeInfo {
-        self.procs.info(tid)
-    }
-
     /// The virtual identity of the process of thread `tid` (its view's until changed).
     pub fn ids(&self, tid: i32) -> Ids {
-        self.procs.ids(tid).unwrap_or_else(|| {
-            let (uid, gid) = self.view(tid).fake_ids;
+        self.ids_in(&self.procs.info(tid))
+    }
+
+    /// The virtual identity in what is known about a process.
+    pub fn ids_in(&self, info: &TraceeInfo) -> Ids {
+        info.ids.unwrap_or_else(|| {
+            let (uid, gid) = info.view.as_ref().unwrap_or(&self.root).fake_ids;
             Ids::of(uid, gid)
         })
     }
@@ -252,7 +236,6 @@ impl Ctx {
 
     /// Forgets a process or thread that exited.
     pub fn forget(&self, pid: i32) {
-        self.release(pid);
         self.procs.forget(pid);
     }
 

@@ -477,7 +477,7 @@ fn walk(
                 continue;
             }
             if candidate.ends_with(b"/cwd")
-                && let Some(cwd) = proc_pid(&candidate).and_then(|n| fs.virtual_cwd(n))
+                && let Some(cwd) = proc_pid(&candidate).and_then(|n| fs.named_cwd(n))
             {
                 result = cwd.now(fs).guest;
                 seated = false;

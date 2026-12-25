@@ -361,15 +361,21 @@ impl Fs {
         self.cache.flush();
     }
 
-    /// The recorded guest program of thread `tid`, if any.
+    /// The recorded guest program of process `tid`, which a path names, if any.
     ///
     /// # Arguments
     /// * `tid` - Thread or process id as it appears in a `/proc/<n>` path.
     pub fn exe_of(&self, tid: i32) -> Option<Vec<u8>> {
-        self.procs.exe_of(tid)
+        self.procs.named(tid)?.exe_guest
     }
 
-    /// The virtual working directory of thread `tid`, when cwd is virtual (no ptrace).
+    /// [`Fs::virtual_cwd`] of a process a path names, which need not be the guest's.
+    pub fn named_cwd(&self, pid: i32) -> Option<Cwd> {
+        self.procs.lazy.then(|| self.procs.named(pid)?.cwd)?
+    }
+
+    /// The virtual working directory of thread `tid`, which made the call, when cwd is virtual
+    /// (no ptrace).
     ///
     /// # Arguments
     /// * `tid` - Thread or process id.

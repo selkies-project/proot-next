@@ -286,7 +286,11 @@ impl<'a> Req<'a> {
 /// * `req` - The notification as received.
 pub fn handle(ctx: &Ctx, listener: i32, req: &SeccompNotif) {
     // A thread's notification comes after its previous call, which what it held was for.
-    ctx.release(req.pid as i32);
+    ctx.procs.called_again(req.pid as i32);
+    if !ctx.procs.admit(req.pid as i32) {
+        reply(listener, req.id, Err(libc::ESRCH));
+        return;
+    }
     let Some(abi) = Abi::from_audit(req.data.arch) else {
         reply(listener, req.id, Err(libc::ENOSYS));
         return;
@@ -451,7 +455,7 @@ fn dispatch(r: &Req, nr: i64) -> Result<Outcome> {
         PRCTL => do_prctl(r),
         GETSOCKNAME => do_getsockname(r),
         UMASK => {
-            r.ctx.procs.umask_changes();
+            r.ctx.procs.umask_changes(r.pid as i32);
             Ok(Outcome::Continue)
         }
         NAME_TO_HANDLE_AT => Ok(Outcome::Value(Err(libc::EOPNOTSUPP))),
@@ -910,7 +914,12 @@ fn fake_proc_cmdline(ctx: &Ctx, rest: &[u8], text: &[u8]) -> Result<Option<i32>>
             .ok()
             .and_then(|p| p.parse().ok())
             .unwrap_or(0);
-        let Some(prefix) = ctx.procs.info(pid).cmdline_prefix.filter(|_| !text.is_empty()) else {
+        let Some(prefix) = ctx
+            .procs
+            .named(pid)
+            .and_then(|t| t.cmdline_prefix)
+            .filter(|_| !text.is_empty())
+        else {
             return Ok(None);
         };
         let out: Vec<u8> = prefix
@@ -1283,13 +1292,13 @@ fn readlink_target(r: &Req, dirfd: i32, path: &[u8]) -> Result<Vec<u8>> {
         return Ok(target);
     }
     Ok(match proc_magic_link(&guest) {
-        Some((pid, true)) => match r.ctx.tracee(pid).exe_guest {
+        Some((pid, true)) => match r.fs().exe_of(pid) {
             // A program without a path goes by our descriptor, whose link names it.
             Some(exe) if crate::exec::program::is_held(&exe) => detranslate_path(r.fs(), &read_link(&exe)?),
             Some(exe) => exe,
             None => detranslate_path(r.fs(), &read()?),
         },
-        Some((pid, false)) => match r.fs().virtual_cwd(pid).filter(|_| guest.ends_with(b"/cwd")) {
+        Some((pid, false)) => match r.fs().named_cwd(pid).filter(|_| guest.ends_with(b"/cwd")) {
             Some(cwd) => cwd.now(r.fs()).guest,
             None => detranslate_path(r.fs(), &read()?),
         },
@@ -1620,7 +1629,7 @@ fn fake_ids_for_status(r: &Req, host: &[u8]) -> Option<crate::procs::Ids> {
         .split(|&c| c == b'/')
         .next()
         .and_then(|p| std::str::from_utf8(p).ok()?.parse().ok())?;
-    Some(r.ctx.ids(pid))
+    r.ctx.procs.named(pid).map(|t| r.ctx.ids_in(&t))
 }
 
 /// `mkdir`/`mkdirat`.
