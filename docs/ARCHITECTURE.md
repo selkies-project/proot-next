@@ -485,6 +485,9 @@ mailbox descriptor it inherited.
   without another end, hold every slot, and the calls of all guests wait for
   one of them.
 - On aarch64 `x17` is lost over a wait under a signal mask.
+- A trapped call takes some kilobytes of the stack it is made on.  A signal
+  handler on an alternate stack of the smallest size (`_SC_MINSIGSTKSZ`) that
+  makes one, `fork` included, runs out of it and crashes; 8 KiB are enough.
 - The main thread's trapped calls run on one alternate stack, so a program
   whose signal handlers switch between stacks (`swapcontext`) on that thread
   crashes, unless it has turned the alternate stack off.  Other threads do not.
