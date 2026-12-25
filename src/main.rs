@@ -6,6 +6,15 @@ use std::os::unix::ffi::OsStrExt;
 
 use proot_next::{cli, launch};
 
+/// Runs before Rust's runtime, which opens closed standard descriptors and ignores `SIGPIPE`.
+#[used]
+#[unsafe(link_section = ".init_array")]
+static NOTE_START: extern "C" fn() = note_start;
+
+extern "C" fn note_start() {
+    launch::note_start();
+}
+
 /// Program entry point.
 ///
 /// Dispatches on the basename of `argv[0]`: a name ending in `bwrap` selects

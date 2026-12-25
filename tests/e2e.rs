@@ -536,6 +536,43 @@ print(t(lambda: os.fchmod(m, 0o600)), t(lambda: os.close(os.open('/proc/self/fd/
     assert_eq!(std::fs::read(ro.join("f")).unwrap(), b"kept");
 }
 
+/// A program writing to a pipe nobody reads dies of `SIGPIPE`, as it does natively: the
+/// runtime's own disposition, which ignores the signal, does not reach the guest, where `yes`
+/// printed "Broken pipe" and returned 1.  A caller that ignores it still passes that on, and
+/// a standard descriptor the caller closed is closed in the guest too.
+#[test]
+fn the_guest_gets_sigpipe_and_closed_descriptors_as_the_caller_had_them() {
+    let shell = |script: &str| {
+        let o = Command::new("/bin/bash")
+            .args(["-c", script])
+            .env("P", proot())
+            .output()
+            .unwrap();
+        (stdout(&o), String::from_utf8_lossy(&o.stderr).trim().to_string())
+    };
+    let piped = "$P -r / sh -c 'yes; echo $? >&2' | head -1";
+    assert_eq!(shell(piped), ("y".into(), "141".into()));
+    let (_, err) = shell(&format!("trap '' PIPE; {piped}"));
+    assert!(err.ends_with("\n1"), "{err}");
+    let (out, _) = shell("$P -r / sh -c '[ -e /proc/self/fd/0 ] && echo open || echo closed' <&-");
+    assert_eq!(out, "closed");
+}
+
+/// The supervisor keeps no copy of a descriptor it was started with: a reader of a pipe the
+/// guest closed sees its end then, not at the end of the launch.
+#[test]
+fn a_descriptor_the_guest_closes_is_closed() {
+    let o = Command::new("/bin/bash")
+        .args([
+            "-c",
+            "$P -r / sh -c 'exec 7>&-; sleep 1; echo done' 7>&1 >&2 | { cat; echo eof >&2; }",
+        ])
+        .env("P", proot())
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&o.stderr), "eof\ndone\n");
+}
+
 #[test]
 fn bwrap_mode_builds_a_container() {
     let tmp = tmpdir("bwrap");

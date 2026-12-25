@@ -40,9 +40,68 @@ use crate::tracer;
 use std::ffi::CString;
 use std::os::unix::ffi::OsStringExt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 unsafe extern "C" {
     static environ: *const *const libc::c_char;
+}
+
+/// What the caller handed over that Rust's runtime replaces before `main`: bit N for a
+/// closed descriptor N of the standard three, which it opens on `/dev/null`, and
+/// [`SIGPIPE_IGNORED`] for the signal it ignores.
+static STARTED_WITH: AtomicU32 = AtomicU32::new(0);
+
+/// The bit of [`STARTED_WITH`] set where the caller ignored `SIGPIPE` itself.
+const SIGPIPE_IGNORED: u32 = 1 << 3;
+
+/// Records what the runtime is about to replace, for the guest to get as the caller had it.
+///
+/// Called from the program's `.init_array`, before the runtime starts.
+pub fn note_start() {
+    let mut bits = 0;
+    unsafe {
+        for fd in 0..=2 {
+            if libc::fcntl(fd, libc::F_GETFD) < 0 {
+                bits |= 1 << fd;
+            }
+        }
+        let mut old: libc::sigaction = std::mem::zeroed();
+        if libc::sigaction(libc::SIGPIPE, std::ptr::null(), &mut old) == 0
+            && old.sa_sigaction == libc::SIG_IGN
+        {
+            bits |= SIGPIPE_IGNORED;
+        }
+    }
+    STARTED_WITH.store(bits, Ordering::Relaxed);
+}
+
+/// Undoes in the first child what the runtime replaced (see [`note_start`]).  Allocation free.
+fn restore_start() {
+    let bits = STARTED_WITH.load(Ordering::Relaxed);
+    unsafe {
+        if bits & SIGPIPE_IGNORED == 0 {
+            libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+        }
+        for fd in 0..=2 {
+            if bits & (1 << fd) != 0 {
+                libc::close(fd);
+            }
+        }
+    }
+}
+
+/// The descriptors above the standard three that an exec passes on: the caller's, for the guest.
+fn inherited_fds() -> Vec<i32> {
+    let Ok(dir) = std::fs::read_dir("/proc/self/fd") else {
+        return Vec::new();
+    };
+    dir.flatten()
+        .filter_map(|e| e.file_name().to_str()?.parse::<i32>().ok())
+        .filter(|&fd| {
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+            fd > 2 && flags >= 0 && flags & libc::FD_CLOEXEC == 0
+        })
+        .collect()
 }
 
 /// Runs the configured command under supervision and returns its exit code.
@@ -60,6 +119,7 @@ pub fn run(config: Config) -> Result<i32, String> {
     if config.command.is_empty() {
         return Err("no command given".into());
     }
+    let inherited = inherited_fds();
     let mut config = config;
     resolve_command_in_path(&mut config);
     let access = match access::probe(
@@ -273,6 +333,8 @@ pub fn run(config: Config) -> Result<i32, String> {
         // Child: nothing here may allocate.
         unsafe {
             libc::close(sv[0]);
+            // Before the filter, which may trap the signal calls.
+            restore_start();
             if let Some(dir) = &pinned_cwd {
                 if libc::chdir(dir.as_ptr()) < 0 {
                     libc::_exit(121);
@@ -331,6 +393,13 @@ pub fn run(config: Config) -> Result<i32, String> {
         }
     }
     crate::sys::clear_umask();
+    // The guest has its own copies.  One kept here would hold a pipe open that the guest
+    // closed, and its reader would wait for the end of the launch.
+    for fd in inherited {
+        if !ctx.config.json_status_fds.contains(&fd) && !ctx.config.info_fds.contains(&fd) {
+            unsafe { libc::close(fd) };
+        }
+    }
     unsafe { libc::close(sv[1]) };
     let listener = match recv_fd(sv[0]) {
         Some(fd) => fd,
