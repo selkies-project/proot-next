@@ -7,16 +7,22 @@
 //! the working directory and environment are the tracee's, and descriptors
 //! named on the command line are open in the tracee.
 
+use crate::config::Config;
+use crate::sys::Result;
 use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
 
 /// The process a command line is interpreted for.
 pub trait Host {
-    /// Whether `path`, as this process names it, exists.
-    fn exists(&self, path: &[u8]) -> bool;
-
     /// Whether `path`, as this process names it, is a directory (symlinks followed).
-    fn is_dir(&self, path: &[u8]) -> bool;
+    ///
+    /// # Errors
+    /// Why nothing is found there.
+    fn is_dir(&self, path: &[u8]) -> Result<bool>;
+
+    /// Whether `path`, as this process names it, exists.
+    fn exists(&self, path: &[u8]) -> bool {
+        self.is_dir(path).is_ok()
+    }
 
     /// The absolute host path behind `path` as this process names it.
     ///
@@ -38,18 +44,31 @@ pub trait Host {
 
     /// The host path descriptor `fd` of this process is open on.
     fn fd_path(&self, fd: i32) -> std::io::Result<Vec<u8>>;
+
+    /// Whether this process sees `path` read-only, so that a launch it asks for may not write
+    /// there either: never, for a process that sees the host as it is.
+    fn read_only(&self, _path: &[u8]) -> bool {
+        false
+    }
+
+    /// [`Self::read_only`] for the object at a host path, whatever names this process has for it.
+    fn read_only_host(&self, _host: &[u8]) -> bool {
+        false
+    }
+
+    /// Adds to a launch's bindings what lies beneath their sources in this process's own view:
+    /// nothing, for a process that sees the host as it is.
+    fn carry(&self, _config: &mut Config) {}
 }
 
 /// The supervisor's own process.
 pub struct Local;
 
 impl Host for Local {
-    fn exists(&self, path: &[u8]) -> bool {
-        Path::new(std::ffi::OsStr::from_bytes(path)).exists()
-    }
-
-    fn is_dir(&self, path: &[u8]) -> bool {
-        Path::new(std::ffi::OsStr::from_bytes(path)).is_dir()
+    fn is_dir(&self, path: &[u8]) -> Result<bool> {
+        std::fs::metadata(std::ffi::OsStr::from_bytes(path))
+            .map(|m| m.is_dir())
+            .map_err(|e| e.raw_os_error().unwrap_or(libc::EIO))
     }
 
     fn host_path(&self, path: &[u8]) -> Vec<u8> {

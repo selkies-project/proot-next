@@ -354,12 +354,8 @@ struct Desktop {
 }
 
 impl Host for Desktop {
-    fn exists(&self, _path: &[u8]) -> bool {
-        true
-    }
-
-    fn is_dir(&self, _path: &[u8]) -> bool {
-        true
+    fn is_dir(&self, _path: &[u8]) -> Result<bool, i32> {
+        Ok(true)
     }
 
     fn host_path(&self, path: &[u8]) -> Vec<u8> {

@@ -2,6 +2,7 @@
 //! launch.  The program itself is the `proot_next` library.
 
 use std::ffi::OsString;
+use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
 
 use proot_next::{cli, launch};
@@ -22,7 +23,11 @@ extern "C" fn note_start() {
 /// Exits with the traced command's exit status, or 1 on internal error.
 fn main() {
     let mut args: Vec<OsString> = std::env::args_os().collect();
-    let argv0 = args.remove(0);
+    let argv0 = if args.is_empty() {
+        OsString::new()
+    } else {
+        args.remove(0)
+    };
     let base = std::path::Path::new(&argv0)
         .file_name()
         .map(|f| f.as_bytes().to_vec())
@@ -35,18 +40,24 @@ fn main() {
     let config = match parsed {
         Ok(c) => c,
         Err(cli::CliError::Exit { code, text }) => {
-            print!("{text}");
+            // A reader that closed the pipe has what it wanted.
+            let _ = std::io::stdout().write_all(text.as_bytes());
             std::process::exit(code)
         }
         Err(cli::CliError::Usage(msg)) => {
             eprintln!("proot: {msg}");
             std::process::exit(125);
         }
+        Err(cli::CliError::Bwrap(text)) => {
+            eprintln!("{text}");
+            std::process::exit(1);
+        }
     };
+    let name = if config.bwrap_mode { "bwrap" } else { "proot" };
     match launch::run(config) {
         Ok(code) => std::process::exit(code),
         Err(e) => {
-            eprintln!("proot: {e}");
+            eprintln!("{name}: {e}");
             std::process::exit(1);
         }
     }

@@ -489,7 +489,7 @@ fn binfmt_head(host: &[u8]) -> std::io::Result<Vec<u8>> {
 ///
 /// # Arguments
 /// * `host` - Host path of the file.
-fn binfmt_misc_matches(host: &[u8]) -> bool {
+pub(crate) fn binfmt_misc_matches(host: &[u8]) -> bool {
     let Ok(entries) = std::fs::read_dir("/proc/sys/fs/binfmt_misc") else {
         return false;
     };

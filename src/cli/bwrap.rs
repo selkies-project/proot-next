@@ -2,116 +2,160 @@
 //!
 //! bubblewrap describes a container as an ordered list of operations: bind
 //! mounts, directories, symlinks, generated files, environment edits, and
-//! namespace or capability changes.  Without namespaces the description is
-//! materialized instead: a fresh private root directory receives every
-//! `--dir`, `--symlink`, `--tmpfs` and data-file entry, each bind becomes a
-//! [`Binding`] (read-only ones flagged), and the options that only make sense
-//! with namespaces are accepted and ignored.  The result is an ordinary
-//! [`Config`] that the launcher runs like any PRoot invocation.
+//! namespace or capability changes.  Without namespaces the filesystem part
+//! is materialized instead (see [`super::layout`]): a private root directory,
+//! and a [`crate::config::Binding`] for each mount.  The result is an
+//! ordinary [`Config`] that the launcher runs like any PRoot invocation.
 //!
-//! Known no-ops: every `--unshare-*`, `--share-net`, `--disable-userns`,
-//! `--assert-userns-disabled`, `--userns*`, `--pidns`, `--uid`, `--gid`,
-//! `--cap-add`, `--cap-drop`, `--as-pid-1`, `--lock-file`, `--sync-fd`,
-//! `--block-fd`, `--userns-block-fd`, `--exec-label`, `--file-label`,
-//! `--mqueue` (created as a plain directory), `--size`, `--level-prefix`,
-//! `--not-a-security-boundary`.  `--hostname` is recorded for a future
-//! `uname` handler.  Overlay options are refused.
+//! The command line is read, and refused, as bubblewrap 0.13 does it, with
+//! its messages and its exit status of 1: programs that start it know them.
+//! What only a namespace can give is checked and then has no effect: every
+//! `--unshare-*`, `--share-net`, `--disable-userns`,
+//! `--assert-userns-disabled`, `--userns`, `--userns2`, `--pidns`, `--uid`,
+//! `--gid`, `--cap-add`, `--cap-drop`, `--as-pid-1`, `--exec-label`,
+//! `--file-label`, `--size`, `--not-a-security-boundary`.  Overlay options
+//! are refused.
 
 use super::CliError;
 use super::host::Host;
-use crate::config::{Binding, Config, trim_slashes};
+use super::layout::{Layout, failed, show};
+use crate::config::Config;
 use std::collections::BTreeMap;
 use std::ffi::{CString, OsString};
 use std::fs;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::os::unix::fs::DirBuilderExt;
+use std::path::PathBuf;
 
 /// Version string pressure-vessel and flatpak parse from `bwrap --version`.
 pub const BWRAP_VERSION: &str = "bubblewrap 0.9.0 (proot-next)";
 
-const FLAGS: &[&str] = &[
-    "--unshare-all",
-    "--share-net",
-    "--unshare-user",
-    "--unshare-user-try",
-    "--unshare-ipc",
-    "--unshare-pid",
-    "--unshare-net",
-    "--unshare-uts",
-    "--unshare-cgroup",
-    "--unshare-cgroup-try",
-    "--disable-userns",
-    "--assert-userns-disabled",
-    "--clearenv",
-    "--new-session",
-    "--die-with-parent",
-    "--as-pid-1",
-    "--level-prefix",
-    "--not-a-security-boundary",
-    "--help",
-    "--version",
-];
-const ONE_ARG: &[&str] = &[
-    "--args",
-    "--argv0",
-    "--userns",
-    "--userns2",
-    "--pidns",
-    "--uid",
-    "--gid",
-    "--hostname",
-    "--chdir",
-    "--unsetenv",
-    "--lock-file",
-    "--sync-fd",
-    "--remount-ro",
-    "--exec-label",
-    "--file-label",
-    "--proc",
-    "--dev",
-    "--tmpfs",
-    "--mqueue",
-    "--dir",
-    "--seccomp",
-    "--add-seccomp-fd",
-    "--block-fd",
-    "--userns-block-fd",
-    "--info-fd",
-    "--json-status-fd",
-    "--cap-add",
-    "--cap-drop",
-    "--perms",
-    "--size",
-    "--tmp-overlay",
-    "--ro-overlay",
-    "--overlay-src",
-];
-const TWO_ARGS: &[&str] = &[
-    "--setenv",
-    "--bind",
-    "--bind-try",
-    "--dev-bind",
-    "--dev-bind-try",
-    "--ro-bind",
-    "--ro-bind-try",
-    "--bind-fd",
-    "--ro-bind-fd",
-    "--file",
-    "--bind-data",
-    "--ro-bind-data",
-    "--symlink",
-    "--chmod",
-];
-const THREE_ARGS: &[&str] = &["--overlay"];
+const HELP: &str = "\
+usage: bwrap [OPTIONS...] [--] COMMAND [ARGS...]
 
-/// One parsed operation: the option, its arguments, and the `--perms` mode
-/// that applied to it (only for options that create an entry).
+bubblewrap-compatible front end of proot-next: binds and generated entries are
+materialized in a private root and the command runs under ptrace/seccomp
+translation instead of namespaces.
+";
+
+/// The most arguments a command line takes, `--args` included, as bubblewrap's `MAX_ARGS`.
+const MAX_ARGS: usize = 9000;
+
+/// The largest `--size`, half of what a `size_t` holds.
+const MAX_TMPFS_BYTES: u64 = u64::MAX >> 1;
+
+/// The names `--cap-add` and `--cap-drop` take, besides `ALL`.
+const CAPABILITIES: &[&str] = &[
+    "cap_chown",
+    "cap_dac_override",
+    "cap_dac_read_search",
+    "cap_fowner",
+    "cap_fsetid",
+    "cap_kill",
+    "cap_setgid",
+    "cap_setuid",
+    "cap_setpcap",
+    "cap_linux_immutable",
+    "cap_net_bind_service",
+    "cap_net_broadcast",
+    "cap_net_admin",
+    "cap_net_raw",
+    "cap_ipc_lock",
+    "cap_ipc_owner",
+    "cap_sys_module",
+    "cap_sys_rawio",
+    "cap_sys_chroot",
+    "cap_sys_ptrace",
+    "cap_sys_pacct",
+    "cap_sys_admin",
+    "cap_sys_boot",
+    "cap_sys_nice",
+    "cap_sys_resource",
+    "cap_sys_time",
+    "cap_sys_tty_config",
+    "cap_mknod",
+    "cap_lease",
+    "cap_audit_write",
+    "cap_audit_control",
+    "cap_setfcap",
+    "cap_mac_override",
+    "cap_mac_admin",
+    "cap_syslog",
+    "cap_wake_alarm",
+    "cap_block_suspend",
+    "cap_audit_read",
+    "cap_perfmon",
+    "cap_bpf",
+    "cap_checkpoint_restore",
+];
+
+/// Where a bind takes its source from.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Op {
-    pub option: String,
-    pub args: Vec<Vec<u8>>,
-    pub perms: Option<u32>,
+enum Source {
+    Path(Vec<u8>),
+    Fd(i32),
+}
+
+/// One operation on the filesystem, in the order of the command line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Op {
+    Bind {
+        source: Source,
+        dest: Vec<u8>,
+        read_only: bool,
+        /// Passed over where the source does not exist (the `-try` options).
+        optional: bool,
+    },
+    RemountRo(Vec<u8>),
+    Proc(Vec<u8>),
+    Dev(Vec<u8>),
+    Tmpfs {
+        dest: Vec<u8>,
+        mode: u32,
+    },
+    Dir {
+        dest: Vec<u8>,
+        mode: u32,
+    },
+    File {
+        fd: i32,
+        dest: Vec<u8>,
+        perms: Option<u32>,
+    },
+    Data {
+        fd: i32,
+        dest: Vec<u8>,
+        mode: u32,
+        read_only: bool,
+    },
+    Symlink {
+        target: Vec<u8>,
+        dest: Vec<u8>,
+    },
+    Chmod {
+        dest: Vec<u8>,
+        mode: u32,
+    },
+}
+
+/// A command line as read so far.
+struct Parser<'a> {
+    host: &'a dyn Host,
+    config: Config,
+    env: BTreeMap<Vec<u8>, Vec<u8>>,
+    ops: Vec<Op>,
+    /// `--perms` and `--size` for the option that follows, and the sources of `--overlay`.
+    perms: Option<u32>,
+    size: Option<u64>,
+    overlay_sources: usize,
+    chdir: Option<Vec<u8>>,
+    seccomp_fd: Option<i32>,
+    seccomp_fds: Vec<i32>,
+    /// Every value option given, for those that must not, or need not, come twice.
+    given: std::collections::BTreeSet<&'static str>,
+    level_prefix: bool,
+    /// Arguments taken in all, those of `--args` included.
+    count: usize,
 }
 
 /// Parses bubblewrap-style arguments (without `argv[0]`) into a launchable config.
@@ -125,18 +169,124 @@ pub struct Op {
 /// A [`Config`] whose root is a freshly materialized directory.
 ///
 /// # Errors
-/// [`CliError::Exit`] after `--help`/`--version`, [`CliError::Usage`] for
-/// unknown options, missing arguments, unreadable descriptors or overlays.
+/// [`CliError::Exit`] after `--help`/`--version`, [`CliError::Bwrap`] with
+/// bubblewrap's message for everything it refuses.
 pub fn parse(args: Vec<OsString>, host: &dyn Host) -> Result<Config, CliError> {
-    let (ops, command) = parse_ops(args.into_iter().map(|a| a.into_vec()).collect(), host)?;
-    for op in &ops {
-        match op.option.as_str() {
+    let args: Vec<Vec<u8>> = args.into_iter().map(|a| a.into_vec()).collect();
+    let mut parser = Parser::new(args.len(), host);
+    let parsed = parser.read(args).and_then(|command| parser.finish(command));
+    match parsed {
+        Err(CliError::Bwrap(text)) if parser.level_prefix => Err(CliError::Bwrap(format!("<3>{text}"))),
+        Err(e) => Err(e),
+        Ok(()) => Ok(parser.config),
+    }
+}
+
+/// A failure with bubblewrap's prefix.
+fn die<T>(text: impl std::fmt::Display) -> Result<T, CliError> {
+    Err(CliError::Bwrap(format!("bwrap: {text}")))
+}
+
+impl<'a> Parser<'a> {
+    fn new(count: usize, host: &'a dyn Host) -> Parser<'a> {
+        Parser {
+            host,
+            config: Config::default(),
+            env: host.vars().into_iter().collect(),
+            ops: Vec::new(),
+            perms: None,
+            size: None,
+            overlay_sources: 0,
+            chdir: None,
+            seccomp_fd: None,
+            seccomp_fds: Vec::new(),
+            given: Default::default(),
+            level_prefix: false,
+            count,
+        }
+    }
+
+    /// Reads a whole command line and returns the command.
+    fn read(&mut self, args: Vec<Vec<u8>>) -> Result<Vec<Vec<u8>>, CliError> {
+        if self.count > MAX_ARGS {
+            return die(format_args!("Exceeded maximum number of arguments {MAX_ARGS}"));
+        }
+        let used = self.options(&args, false)?;
+        if self.overlay_sources > 0 {
+            return self.stray_overlay_source();
+        }
+        Ok(args[used..].to_vec())
+    }
+
+    /// Reads options up to the command, or to the end of an `--args` file, whose own command,
+    /// if it has one, is not used.
+    ///
+    /// # Returns
+    /// The number of arguments taken.
+    fn options(&mut self, args: &[Vec<u8>], in_file: bool) -> Result<usize, CliError> {
+        let mut i = 0;
+        while let Some(option) = args.get(i) {
+            let rest = &args[i + 1..];
+            match &option[..] {
+                b"--" => return Ok(i + 1),
+                o if o.first() != Some(&b'-') => return Ok(i),
+                _ => {}
+            }
+            i += 1 + self.option(option, rest, in_file)?;
+            if option != b"--perms" && option != b"--size" {
+                if self.perms.is_some() {
+                    return die("--perms must be followed by an option that creates a file");
+                }
+                if self.size.is_some() {
+                    return die("--size must be followed by --tmpfs");
+                }
+            }
+            if option != b"--overlay-src" && self.overlay_sources > 0 {
+                return self.stray_overlay_source();
+            }
+        }
+        Ok(i)
+    }
+
+    fn stray_overlay_source<T>(&self) -> Result<T, CliError> {
+        die(
+            "--overlay-src must be followed by another --overlay-src or one of --overlay, --tmp-overlay, or --ro-overlay",
+        )
+    }
+
+    /// Reads one option.
+    ///
+    /// # Returns
+    /// The number of its values.
+    fn option(&mut self, option: &[u8], rest: &[Vec<u8>], in_file: bool) -> Result<usize, CliError> {
+        let name = String::from_utf8_lossy(option);
+        let name = &*name;
+        // How bubblewrap words a missing value depends on the option.
+        let value = || match rest.first() {
+            Some(v) => Ok(v),
+            None if matches!(name, "--argv0" | "--chdir" | "--remount-ro") => {
+                die(format_args!("{name} takes one argument"))
+            }
+            None => die(format_args!("{name} takes an argument")),
+        };
+        let two = || match rest {
+            [a, b, ..] => Ok((a, b)),
+            _ => die(format_args!(
+                "{} takes two arguments",
+                name.replace("--ro-bind-fd", "--bind-fd")
+            )),
+        };
+        let path = |v: &Vec<u8>| {
+            if v.is_empty() {
+                return die(format_args!("{name} does not take an empty path argument"));
+            }
+            Ok(v.clone())
+        };
+        match name {
             "--help" => {
                 return Err(CliError::Exit {
                     code: 0,
-                    text: format!(
-                        "{BWRAP_VERSION}\n\nusage: bwrap [OPTIONS...] [--] COMMAND [ARGS...]\n\nbubblewrap-compatible front end of proot-next: binds and generated entries are\nmaterialized in a private root and the command runs under ptrace/seccomp\ntranslation instead of namespaces.\n"
-                    ),
+                    text: format!("{BWRAP_VERSION}\n\n{HELP}"),
                 });
             }
             "--version" => {
@@ -145,48 +295,547 @@ pub fn parse(args: Vec<OsString>, host: &dyn Host) -> Result<Config, CliError> {
                     text: format!("{BWRAP_VERSION}\n"),
                 });
             }
-            _ => {}
+            "--level-prefix" => self.level_prefix = true,
+            "--unshare-all" => {
+                self.given
+                    .extend(["--unshare-user", "--unshare-pid", "--unshare-uts"]);
+            }
+            "--unshare-user" => _ = self.given.insert("--unshare-user"),
+            "--unshare-user-try" => {
+                self.given.extend(["--unshare-user", "--unshare-user-try"]);
+            }
+            "--unshare-pid" => _ = self.given.insert("--unshare-pid"),
+            "--unshare-uts" => _ = self.given.insert("--unshare-uts"),
+            "--disable-userns" => _ = self.given.insert("--disable-userns"),
+            "--as-pid-1" => _ = self.given.insert("--as-pid-1"),
+            "--share-net"
+            | "--unshare-ipc"
+            | "--unshare-net"
+            | "--unshare-cgroup"
+            | "--unshare-cgroup-try"
+            | "--assert-userns-disabled"
+            | "--not-a-security-boundary" => {}
+            "--clearenv" => self.env.clear(),
+            "--new-session" => self.config.new_session = true,
+            "--die-with-parent" => self.config.kill_on_exit = true,
+            "--args" => {
+                if in_file {
+                    return die("--args not supported in arguments file");
+                }
+                let data = self.take(fd(value()?)?).map_err(|e| {
+                    CliError::Bwrap(format!("bwrap: {}", failed("Can't read --args", b"data", e)))
+                })?;
+                let mut list: Vec<Vec<u8>> = data.split(|&b| b == 0).map(<[u8]>::to_vec).collect();
+                // What a NUL ends is an argument; so is a last one without.
+                if list.last().is_some_and(Vec::is_empty) {
+                    list.pop();
+                }
+                self.count += list.len();
+                if self.count > MAX_ARGS {
+                    return die(format_args!("Exceeded maximum number of arguments {MAX_ARGS}"));
+                }
+                self.options(&list, true)?;
+                return Ok(1);
+            }
+            "--argv0" => {
+                let v = value()?;
+                if self.config.argv0.is_some() {
+                    return die("--argv0 used multiple times");
+                }
+                self.config.argv0 = Some(CString::new(v.clone()).unwrap_or_default());
+                return Ok(1);
+            }
+            "--chdir" => {
+                let v = value()?;
+                self.only_last("--chdir");
+                self.chdir = Some(path(v)?);
+                return Ok(1);
+            }
+            "--umask" => {
+                let v = value()?;
+                let mask = v
+                    .first()
+                    .is_some_and(u8::is_ascii_digit)
+                    .then(|| octal(v))
+                    .flatten();
+                let Some(mask) = mask.filter(|&m| m <= 0o777) else {
+                    return die("--umask takes an octal argument <= 0777");
+                };
+                self.only_last("--umask");
+                self.config.umask = Some(mask);
+                return Ok(1);
+            }
+            "--setenv" => {
+                let (key, v) = two()?;
+                if key.is_empty() || key.contains(&b'=') {
+                    return die("setenv failed");
+                }
+                self.env.insert(key.clone(), v.clone());
+                return Ok(2);
+            }
+            "--unsetenv" => {
+                let v = value()?;
+                if v.is_empty() || v.contains(&b'=') {
+                    return die("unsetenv failed");
+                }
+                self.env.remove(v);
+                return Ok(1);
+            }
+            "--hostname" => {
+                let v = value()?.clone();
+                self.only_last("--hostname");
+                self.config.hostname = Some(v);
+                return Ok(1);
+            }
+            "--uid" | "--gid" => {
+                let v = value()?;
+                if name == "--uid" {
+                    self.only_last("--uid");
+                } else {
+                    self.only_last("--gid");
+                }
+                if !decimal(v).is_some_and(|n| (0..=i32::MAX.into()).contains(&n)) {
+                    return die(format_args!("Invalid {}: {}", &name[2..], show(v)));
+                }
+                return Ok(1);
+            }
+            "--cap-add" | "--cap-drop" => {
+                let v = value()?;
+                let known = show(v).to_ascii_lowercase();
+                if known != "all" && !CAPABILITIES.contains(&&*known) {
+                    return die(format_args!("unknown cap: {}", show(v)));
+                }
+                return Ok(1);
+            }
+            "--exec-label" | "--file-label" => {
+                value()?;
+                return Ok(1);
+            }
+            "--lock-file" => {
+                let v = path(value()?)?;
+                self.config.lock_files.push(v);
+                return Ok(1);
+            }
+            "--sync-fd" => {
+                let fd = fd(value()?)?;
+                self.config.sync_fds.push(fd);
+                return Ok(1);
+            }
+            "--block-fd" => {
+                let fd = fd(value()?)?;
+                self.only_last("--block-fd");
+                self.config.block_fd = Some(fd);
+                return Ok(1);
+            }
+            "--userns-block-fd" => {
+                let fd = fd(value()?)?;
+                self.only_last("--userns-block-fd");
+                self.config.userns_block_fd = Some(fd);
+                return Ok(1);
+            }
+            "--info-fd" => {
+                let fd = fd(value()?)?;
+                self.only_last("--info-fd");
+                self.config.info_fds = vec![fd];
+                return Ok(1);
+            }
+            "--json-status-fd" => {
+                let fd = fd(value()?)?;
+                self.only_last("--json-status-fd");
+                self.config.json_status_fds = vec![fd];
+                return Ok(1);
+            }
+            "--userns" | "--userns2" | "--pidns" => {
+                let fd = fd(value()?)?;
+                self.config.consumed_fds.push(fd);
+                match name {
+                    "--userns" => self.only_last("--userns"),
+                    "--userns2" => self.only_last("--userns2"),
+                    _ => self.only_last("--pidns"),
+                }
+                return Ok(1);
+            }
+            "--seccomp" => {
+                let v = value()?;
+                if !self.seccomp_fds.is_empty() {
+                    return die("--seccomp cannot be combined with --add-seccomp-fd");
+                }
+                self.only_last("--seccomp");
+                self.seccomp_fd = Some(fd(v)?);
+                return Ok(1);
+            }
+            "--add-seccomp-fd" => {
+                let v = value()?;
+                if self.seccomp_fd.is_some() {
+                    return die("--add-seccomp-fd cannot be combined with --seccomp");
+                }
+                self.seccomp_fds.push(fd(v)?);
+                return Ok(1);
+            }
+            "--perms" => {
+                let v = value()?;
+                if self.perms.is_some() {
+                    return die("--perms given twice for the same action");
+                }
+                let Some(mode) = octal(v).filter(|&m| m <= 0o7777) else {
+                    return die("--perms takes an octal argument <= 07777");
+                };
+                self.perms = Some(mode);
+                return Ok(1);
+            }
+            "--size" => {
+                let v = value()?;
+                if self.size.is_some() {
+                    return die("--size given twice for the same action");
+                }
+                let Some(size) = size(v).filter(|&n| n > 0) else {
+                    return die("--size takes a non-zero number of bytes");
+                };
+                if size > MAX_TMPFS_BYTES {
+                    return die(format_args!("--size (for tmpfs) is limited to {MAX_TMPFS_BYTES}"));
+                }
+                self.size = Some(size);
+                return Ok(1);
+            }
+            "--bind" | "--bind-try" | "--dev-bind" | "--dev-bind-try" | "--ro-bind" | "--ro-bind-try" => {
+                let (source, dest) = two()?;
+                self.ops.push(Op::Bind {
+                    source: Source::Path(path(source)?),
+                    dest: path(dest)?,
+                    read_only: name.starts_with("--ro-bind"),
+                    optional: name.ends_with("-try"),
+                });
+                return Ok(2);
+            }
+            "--bind-fd" | "--ro-bind-fd" => {
+                let (source, dest) = two()?;
+                self.ops.push(Op::Bind {
+                    source: Source::Fd(fd(source)?),
+                    dest: path(dest)?,
+                    read_only: name == "--ro-bind-fd",
+                    optional: false,
+                });
+                return Ok(2);
+            }
+            "--remount-ro" => {
+                let dest = path(value()?)?;
+                self.ops.push(Op::RemountRo(dest));
+                return Ok(1);
+            }
+            "--proc" => {
+                let dest = path(value()?)?;
+                self.ops.push(Op::Proc(dest));
+                return Ok(1);
+            }
+            "--dev" => {
+                let dest = path(value()?)?;
+                self.ops.push(Op::Dev(dest));
+                return Ok(1);
+            }
+            "--tmpfs" | "--mqueue" => {
+                let dest = path(value()?)?;
+                let mode = if name == "--mqueue" {
+                    0o1777
+                } else {
+                    self.size = None;
+                    self.perms.take().unwrap_or(0o755)
+                };
+                self.ops.push(Op::Tmpfs { dest, mode });
+                return Ok(1);
+            }
+            "--dir" => {
+                let dest = path(value()?)?;
+                let mode = self.perms.take().unwrap_or(0o755);
+                self.ops.push(Op::Dir { dest, mode });
+                return Ok(1);
+            }
+            "--file" | "--bind-data" | "--ro-bind-data" => {
+                let (v, dest) = two()?;
+                let (fd, dest) = (fd(v)?, path(dest)?);
+                let perms = self.perms.take();
+                self.ops.push(if name == "--file" {
+                    Op::File { fd, dest, perms }
+                } else {
+                    Op::Data {
+                        fd,
+                        dest,
+                        mode: perms.unwrap_or(0o600),
+                        read_only: name == "--ro-bind-data",
+                    }
+                });
+                return Ok(2);
+            }
+            "--symlink" => {
+                let (target, dest) = two()?;
+                self.ops.push(Op::Symlink {
+                    target: path(target)?,
+                    dest: path(dest)?,
+                });
+                return Ok(2);
+            }
+            "--chmod" => {
+                let (v, dest) = two()?;
+                let Some(mode) = octal(v).filter(|&m| m <= 0o7777) else {
+                    return die("--chmod takes an octal argument <= 07777");
+                };
+                self.ops.push(Op::Chmod {
+                    dest: path(dest)?,
+                    mode,
+                });
+                return Ok(2);
+            }
+            "--overlay-src" => {
+                value()?;
+                self.overlay_sources += 1;
+                return Ok(1);
+            }
+            "--overlay" | "--tmp-overlay" | "--ro-overlay" => {
+                if name == "--overlay" && rest.len() < 3 {
+                    return die("--overlay takes three arguments");
+                }
+                value()?;
+                if name == "--ro-overlay" && self.overlay_sources < 2 {
+                    return die("--ro-overlay requires at least two --overlay-src");
+                }
+                if self.overlay_sources < 1 {
+                    return die(format_args!("{name} requires at least one --overlay-src"));
+                }
+                return die(format_args!("{name} is not supported without namespaces"));
+            }
+            _ => return die(format_args!("Unknown option {name}")),
+        }
+        Ok(0)
+    }
+
+    /// Notes a value option, and that an earlier one of its name has no effect.
+    fn only_last(&mut self, name: &'static str) {
+        if !self.given.insert(name) {
+            let level = if self.level_prefix { "<4>" } else { "" };
+            self.config.warnings.push(format!(
+                "{level}bwrap: Only the last {name} option will take effect"
+            ));
         }
     }
-    if command.is_empty() {
-        return Err(CliError::Usage("bwrap: COMMAND is required".into()));
+
+    /// Reads a descriptor to its end; the command does not get it.
+    fn take(&mut self, fd: i32) -> crate::sys::Result<Vec<u8>> {
+        let data = self
+            .host
+            .read_fd(fd)
+            .map_err(|e| e.raw_os_error().unwrap_or(libc::EIO))?;
+        self.config.consumed_fds.push(fd);
+        Ok(data)
     }
-    let root = make_root()?;
-    let root_bytes = root.as_os_str().as_bytes().to_vec();
-    let mut cfg = Config {
-        root: root_bytes.clone(),
-        cleanup_dirs: vec![root_bytes],
-        cwd: b"/".to_vec(),
-        ..Config::default()
+
+    /// The checks of a complete command line, then its operations.
+    fn finish(&mut self, command: Vec<Vec<u8>>) -> Result<(), CliError> {
+        let given = |name: &str| self.given.contains(name);
+        if self.config.userns_block_fd.is_some() && !given("--unshare-user") {
+            return die("--userns-block-fd requires --unshare-user");
+        }
+        if self.config.userns_block_fd.is_some() && self.config.info_fds.is_empty() {
+            return die("--userns-block-fd requires --info-fd");
+        }
+        if given("--userns") && given("--unshare-user") {
+            let option = if given("--unshare-user-try") {
+                "--unshare-user-try"
+            } else {
+                "--unshare-user"
+            };
+            return die(format_args!("--userns is not compatible with {option}"));
+        }
+        if given("--disable-userns") && !given("--unshare-user") {
+            return die("--disable-userns requires --unshare-user");
+        }
+        if given("--disable-userns") && self.config.userns_block_fd.is_some() {
+            return die("--disable-userns is not compatible with --userns-block-fd");
+        }
+        if command.is_empty() {
+            return Err(CliError::Bwrap(HELP.trim_end().into()));
+        }
+        // Anyone but root gets a user namespace without asking.
+        let userns = given("--unshare-user") || given("--userns") || unsafe { libc::getuid() } != 0;
+        for id in ["--uid", "--gid"] {
+            if given(id) && !userns {
+                return die(format_args!(
+                    "Specifying {id} requires --unshare-user or --userns"
+                ));
+            }
+        }
+        if given("--hostname") && !given("--unshare-uts") {
+            return die("Specifying --hostname requires --unshare-uts");
+        }
+        if given("--as-pid-1") && !given("--unshare-pid") {
+            return die("Specifying --as-pid-1 requires --unshare-pid");
+        }
+        if given("--as-pid-1") && !self.config.lock_files.is_empty() {
+            return die("Specifying --as-pid-1 and --lock-file is not permitted");
+        }
+        self.command(command);
+        for fd in self.seccomp_fd.into_iter().chain(self.seccomp_fds.clone()) {
+            let program = self.take(fd).map_err(|e| {
+                CliError::Bwrap(format!("bwrap: {}", failed("Can't read seccomp", b"data", e)))
+            })?;
+            if !program.len().is_multiple_of(8) {
+                return die("Invalid seccomp data, must be multiple of 8");
+            }
+            self.config.seccomp_programs.push(program);
+        }
+        let dir = make_dir()?;
+        let root = dir.join("root");
+        let made = fs::DirBuilder::new()
+            .mode(0o755)
+            .create(&root)
+            .map_err(|e| CliError::Bwrap(format!("bwrap: Creating newroot failed: {e}")));
+        self.config.root = root.as_os_str().as_bytes().to_vec();
+        self.config.cleanup_dirs = vec![dir.as_os_str().as_bytes().to_vec()];
+        let applied = made.and_then(|()| self.apply(dir.clone()));
+        if applied.is_err() {
+            let _ = fs::remove_dir_all(&dir);
+        }
+        applied
+    }
+
+    /// Fills in the command, its environment and the directory it starts in.
+    fn command(&mut self, command: Vec<Vec<u8>>) {
+        let cstring = |bytes: Vec<u8>| CString::new(bytes).unwrap_or_default();
+        self.config.command = command.into_iter().map(cstring).collect();
+        let env = std::mem::take(&mut self.env).into_iter();
+        self.config.env = Some(env.map(|(k, v)| cstring([&k[..], b"=", &v].concat())).collect());
+        self.config.bwrap_mode = true;
+        match self.chdir.take() {
+            Some(dir) if dir.starts_with(b"/") => self.config.cwd = dir,
+            Some(dir) => self.config.cwd = [b"/", &dir[..]].concat(),
+            None => {
+                // bubblewrap stays in the caller's working directory where the
+                // sandbox has it (see [`start_dir`]).
+                self.config.cwd = self.host.cwd();
+                self.config.cwd_default = true;
+            }
+        }
+    }
+
+    /// Carries the operations out, once every source is found and every descriptor read.
+    fn apply(&mut self, dir: PathBuf) -> Result<(), CliError> {
+        let bwrap = |text: String| CliError::Bwrap(format!("bwrap: {text}"));
+        let mut steps = Vec::new();
+        for mut op in std::mem::take(&mut self.ops) {
+            let mount = match &mut op {
+                Op::Bind {
+                    source,
+                    optional,
+                    read_only,
+                    ..
+                } => match self.source(source) {
+                    Ok(found) => {
+                        *read_only |= match source {
+                            Source::Path(path) => self.host.read_only(path),
+                            Source::Fd(_) => self.host.read_only_host(&found.0),
+                        };
+                        Some(found)
+                    }
+                    Err((_, libc::ENOENT)) if *optional => continue,
+                    Err((path, e)) => return Err(bwrap(failed("Can't find source path", &path, e))),
+                },
+                _ => None,
+            };
+            let data = match &op {
+                Op::File { fd, dest, .. } | Op::Data { fd, dest, .. } => self
+                    .take(*fd)
+                    .map_err(|e| bwrap(failed("Can't write data to file", dest, e)))?,
+                _ => Vec::new(),
+            };
+            steps.push((op, mount, data));
+        }
+        let mut layout = Layout::new(&mut self.config, self.host, dir);
+        for (op, mount, data) in steps {
+            match &op {
+                Op::Bind { dest, read_only, .. } => {
+                    let (path, is_dir) = mount.unwrap_or_default();
+                    layout.mount(path, dest, is_dir, *read_only)
+                }
+                Op::RemountRo(dest) => layout.remount_read_only(dest),
+                Op::Proc(dest) => layout.mount(self.host.host_path(b"/proc"), dest, true, false),
+                Op::Dev(dest) => layout.mount(self.host.host_path(b"/dev"), dest, true, false),
+                Op::Tmpfs { dest, mode } => layout.tmpfs(dest, *mode),
+                Op::Dir { dest, mode } => layout.dir(dest, *mode),
+                Op::File { dest, perms, .. } => layout.file(dest, &data, *perms),
+                Op::Data {
+                    dest,
+                    mode,
+                    read_only,
+                    ..
+                } => layout.data(dest, &data, *mode, *read_only),
+                Op::Symlink { target, dest } => layout.symlink(target, dest),
+                Op::Chmod { dest, mode } => layout.chmod(dest, *mode),
+            }
+            .map_err(bwrap)?;
+        }
+        Ok(())
+    }
+
+    /// The host path of a bind's source and whether it is a directory, or the source as a
+    /// message names it and why it is not there.
+    fn source(&mut self, source: &Source) -> Result<(Vec<u8>, bool), (Vec<u8>, i32)> {
+        match source {
+            Source::Path(path) => match self.host.is_dir(path) {
+                Ok(is_dir) => Ok((self.host.host_path(path), is_dir)),
+                Err(e) => Err((path.clone(), e)),
+            },
+            Source::Fd(fd) => {
+                let named = |e: std::io::Error| {
+                    let errno = e.raw_os_error().unwrap_or(libc::EIO);
+                    (format!("/proc/self/fd/{fd}").into_bytes(), errno)
+                };
+                let path = self.host.fd_path(*fd).map_err(named)?;
+                let is_dir = fs::metadata(std::ffi::OsStr::from_bytes(&path))
+                    .map_err(named)?
+                    .is_dir();
+                self.config.consumed_fds.push(*fd);
+                Ok((path, is_dir))
+            }
+        }
+    }
+}
+
+/// A number as C's `strtol` takes it in base 10, with nothing after it.
+fn decimal(v: &[u8]) -> Option<i64> {
+    let text = std::str::from_utf8(v).ok()?;
+    text.trim_start_matches([' ', '\t', '\n', '\x0b', '\x0c', '\r'])
+        .parse()
+        .ok()
+}
+
+/// A mode as C's `strtoul` takes it in base 8, with nothing after it.
+fn octal(v: &[u8]) -> Option<u32> {
+    let text = std::str::from_utf8(v).ok()?;
+    u32::from_str_radix(
+        text.trim_start_matches([' ', '\t', '\n', '\x0b', '\x0c', '\r']),
+        8,
+    )
+    .ok()
+}
+
+/// A size as C's `strtoull` takes it in base 0, starting with a digit.
+fn size(v: &[u8]) -> Option<u64> {
+    let text = std::str::from_utf8(v).ok()?;
+    if !text.starts_with(|c: char| c.is_ascii_digit()) {
+        return None;
+    }
+    let (digits, radix) = match text.as_bytes() {
+        [b'0', b'x' | b'X', ..] => (&text[2..], 16),
+        [b'0', _, ..] => (&text[1..], 8),
+        _ => (text, 10),
     };
-    let mut env: BTreeMap<Vec<u8>, Vec<u8>> = host.vars().into_iter().collect();
-    let mut argv0: Option<Vec<u8>> = None;
-    if let Err(e) = apply_ops(&ops, &root, &mut cfg, &mut env, &mut argv0, host) {
-        let _ = fs::remove_dir_all(&root);
-        return Err(e);
+    u64::from_str_radix(digits, radix).ok()
+}
+
+/// A descriptor number.
+fn fd(v: &[u8]) -> Result<i32, CliError> {
+    match decimal(v).and_then(|n| i32::try_from(n).ok()) {
+        Some(n) if n >= 0 => Ok(n),
+        _ => die(format_args!("Invalid fd: {}", show(v))),
     }
-    if !ops.iter().any(|op| op.option == "--chdir") {
-        // bubblewrap stays in the caller's working directory where the
-        // sandbox has it (see [`start_dir`]).
-        cfg.cwd = host.cwd();
-        cfg.cwd_default = true;
-    }
-    cfg.env = Some(
-        env.into_iter()
-            .map(|(mut k, v)| {
-                k.push(b'=');
-                k.extend_from_slice(&v);
-                CString::new(k).unwrap_or_default()
-            })
-            .collect(),
-    );
-    cfg.command = command
-        .into_iter()
-        .map(|a| CString::new(a).unwrap_or_default())
-        .collect();
-    cfg.argv0 = argv0.map(|a| CString::new(a).unwrap_or_default());
-    cfg.bwrap_mode = true;
-    Ok(cfg)
 }
 
 /// The directory a launch starts the command in, given which guest paths
@@ -230,282 +879,7 @@ fn var(env: &[CString], name: &[u8]) -> Option<Vec<u8>> {
     })
 }
 
-/// The most arguments a command line takes, `--args` included, as bubblewrap's `MAX_ARGS`.
-const MAX_ARGS: usize = 9000;
-
-/// Splits the command line into operations and the command.
-///
-/// `--args FD` is spliced in place as bubblewrap does, and `--perms` is
-/// attached to the next entry-creating option.
-///
-/// # Arguments
-/// * `args` - Raw argument bytes, `argv[0]` excluded.
-/// * `host` - The process whose descriptor `--args` names.
-///
-/// # Returns
-/// The operations in order and the command (possibly empty).
-///
-/// # Errors
-/// [`CliError::Usage`] on an unknown option or a missing argument.
-pub fn parse_ops(mut args: Vec<Vec<u8>>, host: &dyn Host) -> Result<(Vec<Op>, Vec<Vec<u8>>), CliError> {
-    let mut ops = Vec::new();
-    let mut perms: Option<u32> = None;
-    let mut i = 0;
-    // Arguments taken in all, spliced ones included, held to bubblewrap's own bound, which
-    // also ends an `--args` whose arguments name its own descriptor again.
-    let mut parsed = args.len();
-    while i < args.len() {
-        let arg = args[i].clone();
-        if arg == b"--" {
-            i += 1;
-            break;
-        }
-        if !arg.starts_with(b"--") {
-            break;
-        }
-        let name = String::from_utf8_lossy(&arg).into_owned();
-        if name == "--args" {
-            let fd = parse_fd(args.get(i + 1).map(|v| v.as_slice()), "--args")?;
-            let data = host
-                .read_fd(fd)
-                .map_err(|e| CliError::Usage(format!("--args: cannot read fd {fd}: {e}")))?;
-            let spliced: Vec<Vec<u8>> = data
-                .split(|&b| b == 0)
-                .filter(|s| !s.is_empty())
-                .map(|s| s.to_vec())
-                .collect();
-            parsed += spliced.len();
-            if parsed > MAX_ARGS {
-                return Err(CliError::Usage(format!(
-                    "bwrap: Exceeded maximum number of arguments {MAX_ARGS}"
-                )));
-            }
-            args.splice(i..i + 2, spliced);
-            continue;
-        }
-        let count = if FLAGS.contains(&name.as_str()) {
-            0
-        } else if ONE_ARG.contains(&name.as_str()) {
-            1
-        } else if TWO_ARGS.contains(&name.as_str()) {
-            2
-        } else if THREE_ARGS.contains(&name.as_str()) {
-            3
-        } else {
-            return Err(CliError::Usage(format!("bwrap: Unknown option {name}")));
-        };
-        if i + count >= args.len() {
-            return Err(CliError::Usage(format!(
-                "bwrap: {name} takes {count} argument(s)"
-            )));
-        }
-        let values: Vec<Vec<u8>> = args[i + 1..i + 1 + count].to_vec();
-        i += 1 + count;
-        if name == "--perms" {
-            let s = String::from_utf8_lossy(&values[0]).into_owned();
-            perms = Some(
-                u32::from_str_radix(&s, 8).map_err(|_| CliError::Usage(format!("bwrap: bad --perms {s}")))?,
-            );
-            continue;
-        }
-        let creates = matches!(
-            name.as_str(),
-            "--dir" | "--tmpfs" | "--symlink" | "--file" | "--bind-data" | "--ro-bind-data" | "--mqueue"
-        );
-        ops.push(Op {
-            option: name,
-            args: values,
-            perms: if creates { perms.take() } else { None },
-        });
-    }
-    Ok((ops, args[i..].to_vec()))
-}
-
-/// Applies the operations: creates entries under `root`, fills bindings and
-/// environment.  Pure mapping lives in [`map_op`]; this does the filesystem work.
-fn apply_ops(
-    ops: &[Op],
-    root: &Path,
-    cfg: &mut Config,
-    env: &mut BTreeMap<Vec<u8>, Vec<u8>>,
-    argv0: &mut Option<Vec<u8>>,
-    host: &dyn Host,
-) -> Result<(), CliError> {
-    for op in ops {
-        let a = |n: usize| -> &[u8] { &op.args[n] };
-        match op.option.as_str() {
-            "--bind" | "--dev-bind" | "--ro-bind" | "--bind-try" | "--dev-bind-try" | "--ro-bind-try" => {
-                let src = a(0);
-                let dest = a(1);
-                if !host.exists(src) {
-                    if op.option.ends_with("-try") {
-                        continue;
-                    }
-                    return Err(CliError::Usage(format!(
-                        "bwrap: Can't find source path {}: No such file or directory",
-                        String::from_utf8_lossy(src)
-                    )));
-                }
-                ensure_mount_point(root, dest, host.is_dir(src));
-                cfg.bindings.push(bind(
-                    &host.host_path(src),
-                    dest,
-                    op.option.starts_with("--ro-bind"),
-                ));
-            }
-            "--bind-fd" | "--ro-bind-fd" => {
-                let fd = parse_fd(Some(a(0)), &op.option)?;
-                let src = host
-                    .fd_path(fd)
-                    .map_err(|e| CliError::Usage(format!("bwrap: {}: fd {fd}: {e}", op.option)))?;
-                ensure_mount_point(root, a(1), Path::new(os(&src)).is_dir());
-                cfg.bindings.push(bind(&src, a(1), op.option == "--ro-bind-fd"));
-            }
-            "--remount-ro" => {
-                let dest = trim_slashes(a(0).to_vec());
-                match cfg.bindings.iter_mut().rev().find(|b| b.guest == dest) {
-                    Some(b) => b.read_only = true,
-                    None => {
-                        let host = under_root(root, &dest);
-                        cfg.bindings.push(Binding {
-                            host,
-                            guest: dest,
-                            read_only: true,
-                        });
-                    }
-                }
-            }
-            "--proc" => {
-                ensure_mount_point(root, a(0), true);
-                cfg.bindings.push(bind(&host.host_path(b"/proc"), a(0), false));
-            }
-            "--dev" => {
-                ensure_mount_point(root, a(0), true);
-                cfg.bindings.push(bind(&host.host_path(b"/dev"), a(0), false));
-            }
-            "--dir" | "--tmpfs" | "--mqueue" => {
-                let p = under_root_path(root, a(0));
-                crate::sys::make_dirs(&p).map_err(|e| usage(&op.option, a(0), e))?;
-                set_mode(&p, op.perms.unwrap_or(0o755));
-            }
-            "--symlink" => {
-                let link = entry_under_root(root, a(1));
-                if let Some(parent) = link.parent() {
-                    let _ = crate::sys::make_dirs(parent);
-                }
-                match fs::symlink_metadata(&link) {
-                    Ok(m)
-                        if m.file_type().is_symlink()
-                            && fs::read_link(&link).ok().as_deref() == Some(Path::new(os(a(0)))) => {}
-                    Ok(_) => {
-                        return Err(CliError::Usage(format!(
-                            "bwrap: Can't make symlink at {}: File exists",
-                            String::from_utf8_lossy(a(1))
-                        )));
-                    }
-                    Err(_) => std::os::unix::fs::symlink(os(a(0)), &link)
-                        .map_err(|e| usage("--symlink", a(1), e))?,
-                }
-            }
-            "--file" | "--bind-data" | "--ro-bind-data" => {
-                let fd = parse_fd(Some(a(0)), &op.option)?;
-                let data = host
-                    .read_fd(fd)
-                    .map_err(|e| CliError::Usage(format!("bwrap: {}: fd {fd}: {e}", op.option)))?;
-                let p = under_root_path(root, a(1));
-                if let Some(parent) = p.parent() {
-                    let _ = crate::sys::make_dirs(parent);
-                }
-                let mode = op.perms.unwrap_or(0o666 & !crate::sys::launch_umask());
-                fs::OpenOptions::new()
-                    .write(true)
-                    .create(true)
-                    .truncate(true)
-                    .mode(mode)
-                    .open(&p)
-                    .and_then(|mut f| std::io::Write::write_all(&mut f, &data))
-                    .map_err(|e| usage(&op.option, a(1), e))?;
-                set_mode(&p, mode);
-                if op.option == "--ro-bind-data" {
-                    let dest = trim_slashes(a(1).to_vec());
-                    cfg.bindings.push(Binding {
-                        host: p.as_os_str().as_bytes().to_vec(),
-                        guest: dest,
-                        read_only: true,
-                    });
-                }
-            }
-            "--chmod" => {
-                let s = String::from_utf8_lossy(a(0)).into_owned();
-                let mode = u32::from_str_radix(&s, 8)
-                    .map_err(|_| CliError::Usage(format!("bwrap: bad --chmod {s}")))?;
-                set_mode(&under_root_path(root, a(1)), mode);
-            }
-            _ => map_op(op, cfg, env, argv0, host)?,
-        }
-    }
-    Ok(())
-}
-
-/// Applies an operation that touches only the configuration (no filesystem work).
-///
-/// # Arguments
-/// * `op` - Parsed operation.
-/// * `cfg` - Configuration being built.
-/// * `env` - Environment being built for the command.
-/// * `argv0` - Receives `--argv0`.
-/// * `host` - The process whose descriptors `--seccomp` and `--add-seccomp-fd` name.
-///
-/// # Errors
-/// [`CliError::Usage`] for unreadable descriptors and unsupported overlays.
-pub fn map_op(
-    op: &Op,
-    cfg: &mut Config,
-    env: &mut BTreeMap<Vec<u8>, Vec<u8>>,
-    argv0: &mut Option<Vec<u8>>,
-    host: &dyn Host,
-) -> Result<(), CliError> {
-    let a = |n: usize| -> &[u8] { &op.args[n] };
-    match op.option.as_str() {
-        "--chdir" => cfg.cwd = a(0).to_vec(),
-        "--setenv" => {
-            env.insert(a(0).to_vec(), a(1).to_vec());
-        }
-        "--unsetenv" => {
-            env.remove(a(0));
-        }
-        "--clearenv" => env.clear(),
-        "--argv0" => *argv0 = Some(a(0).to_vec()),
-        "--die-with-parent" => cfg.kill_on_exit = true,
-        "--new-session" => cfg.new_session = true,
-        "--hostname" => cfg.hostname = Some(a(0).to_vec()),
-        "--seccomp" | "--add-seccomp-fd" => {
-            let fd = parse_fd(Some(a(0)), &op.option)?;
-            let data = host
-                .read_fd(fd)
-                .map_err(|e| CliError::Usage(format!("bwrap: {}: fd {fd}: {e}", op.option)))?;
-            if op.option == "--seccomp" {
-                cfg.seccomp_programs.clear();
-            }
-            cfg.seccomp_programs.push(data);
-        }
-        "--info-fd" => cfg.info_fds.push(parse_fd(Some(a(0)), "--info-fd")?),
-        "--json-status-fd" => cfg
-            .json_status_fds
-            .push(parse_fd(Some(a(0)), "--json-status-fd")?),
-        "--overlay" | "--tmp-overlay" | "--ro-overlay" | "--overlay-src" => {
-            return Err(CliError::Usage(format!(
-                "bwrap: {} is not supported without namespaces",
-                op.option
-            )));
-        }
-        // Namespaces, capabilities, ids, labels and synchronisation: nothing to do here.
-        _ => {}
-    }
-    Ok(())
-}
-
-/// Creates the private root for this launch.
+/// Creates the private directory of this launch, which holds its root.
 ///
 /// Lives under `$XDG_RUNTIME_DIR` when it is this user's alone, else under
 /// a `0700` per-user directory in the temporary directory or, where that
@@ -514,7 +888,7 @@ pub fn map_op(
 ///
 /// # Errors
 /// [`CliError::Usage`] when no suitable directory can be created.
-fn make_root() -> Result<PathBuf, CliError> {
+fn make_dir() -> Result<PathBuf, CliError> {
     let mut base = match std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from) {
         Some(d) if d.is_absolute() && crate::sys::is_private_dir(&d) => d,
         _ => {
@@ -537,7 +911,7 @@ fn make_root() -> Result<PathBuf, CliError> {
                     }
                 });
             found.ok_or_else(|| {
-                CliError::Usage(format!("bwrap: {}; set XDG_RUNTIME_DIR", refused.join("; ")))
+                CliError::Bwrap(format!("bwrap: {}; set XDG_RUNTIME_DIR", refused.join("; ")))
             })?
         }
     };
@@ -546,7 +920,7 @@ fn make_root() -> Result<PathBuf, CliError> {
         .recursive(true)
         .mode(0o700)
         .create(&base)
-        .map_err(|e| CliError::Usage(format!("bwrap: cannot create {}: {e}", base.display())))?;
+        .map_err(|e| CliError::Bwrap(format!("bwrap: cannot create {}: {e}", base.display())))?;
     let mut seed = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos() as u64)
@@ -561,123 +935,16 @@ fn make_root() -> Result<PathBuf, CliError> {
             Ok(()) => return Ok(root),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => {
-                return Err(CliError::Usage(format!(
+                return Err(CliError::Bwrap(format!(
                     "bwrap: cannot create {}: {e}",
                     root.display()
                 )));
             }
         }
     }
-    Err(CliError::Usage(
+    Err(CliError::Bwrap(
         "bwrap: cannot find a free root directory name".into(),
     ))
-}
-
-/// Creates the mount point for `dest` inside the fresh root, so listings of
-/// the parent show it and lexical path walks find a directory there.
-fn ensure_mount_point(root: &Path, dest: &[u8], is_dir: bool) {
-    let p = under_root_path(root, dest);
-    if p == root {
-        return;
-    }
-    if is_dir {
-        let _ = crate::sys::make_dirs(&p);
-    } else {
-        if let Some(parent) = p.parent() {
-            let _ = crate::sys::make_dirs(parent);
-        }
-        let _ = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o666 & !crate::sys::launch_umask())
-            .open(&p);
-    }
-}
-
-/// Where the guest path `guest` lies in the fresh root. A `..` goes no higher than the root,
-/// as in a root of its own, a path without a leading slash starts there too, and a symlink
-/// made there is followed within it, as the guest follows it: the host's kernel would take
-/// an absolute one out of the root.
-fn under_root_path(root: &Path, guest: &[u8]) -> PathBuf {
-    /// As many links as the kernel follows in a lookup.
-    const MAX_LINKS: usize = 40;
-    let parts = |path: &Path| -> Vec<std::ffi::OsString> {
-        let named = path.components().filter_map(|part| match part {
-            std::path::Component::Normal(_) | std::path::Component::ParentDir => {
-                Some(part.as_os_str().to_os_string())
-            }
-            _ => None,
-        });
-        named.rev().collect()
-    };
-    let mut ahead = parts(Path::new(os(guest)));
-    let mut inside = PathBuf::new();
-    let mut links = 0;
-    while let Some(part) = ahead.pop() {
-        if part == ".." {
-            inside.pop();
-            continue;
-        }
-        let at = inside.join(part);
-        match fs::read_link(root.join(&at)) {
-            Ok(target) if links < MAX_LINKS => {
-                links += 1;
-                if target.is_absolute() {
-                    inside = PathBuf::new();
-                }
-                ahead.extend(parts(&target));
-            }
-            _ => inside = at,
-        }
-    }
-    if inside.as_os_str().is_empty() {
-        return root.to_path_buf();
-    }
-    root.join(inside)
-}
-
-/// [`under_root_path`] of the entry `guest` itself, which is not followed where it is a symlink.
-fn entry_under_root(root: &Path, guest: &[u8]) -> PathBuf {
-    let path = Path::new(os(guest));
-    match (path.parent(), path.file_name()) {
-        (Some(parent), Some(name)) => under_root_path(root, parent.as_os_str().as_bytes()).join(name),
-        _ => under_root_path(root, guest),
-    }
-}
-
-fn under_root(root: &Path, guest: &[u8]) -> Vec<u8> {
-    under_root_path(root, guest).as_os_str().as_bytes().to_vec()
-}
-
-fn bind(host: &[u8], guest: &[u8], read_only: bool) -> Binding {
-    Binding {
-        host: trim_slashes(host.to_vec()),
-        guest: trim_slashes(guest.to_vec()),
-        read_only,
-    }
-}
-
-fn os(b: &[u8]) -> &std::ffi::OsStr {
-    std::ffi::OsStr::from_bytes(b)
-}
-
-fn set_mode(p: &Path, mode: u32) {
-    let _ = fs::set_permissions(p, fs::Permissions::from_mode(mode));
-}
-
-fn usage(option: &str, path: &[u8], e: std::io::Error) -> CliError {
-    CliError::Usage(format!("bwrap: {option} {}: {e}", String::from_utf8_lossy(path)))
-}
-
-fn parse_fd(v: Option<&[u8]>, option: &str) -> Result<i32, CliError> {
-    let v = v.ok_or_else(|| CliError::Usage(format!("bwrap: {option} takes an argument")))?;
-    String::from_utf8_lossy(v).parse::<i32>().map_err(|_| {
-        CliError::Usage(format!(
-            "bwrap: {option}: not a descriptor: {}",
-            String::from_utf8_lossy(v)
-        ))
-    })
 }
 
 #[cfg(test)]
@@ -689,205 +956,145 @@ mod tests {
         s.iter().map(|x| x.as_bytes().to_vec()).collect()
     }
 
-    /// An `--args` whose arguments name its own descriptor again ends at bubblewrap's bound,
-    /// rather than being read without end.
-    #[test]
-    fn args_that_name_their_own_descriptor_end() {
-        use std::io::Write;
-        use std::os::fd::AsRawFd;
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("args");
-        let mut f = std::fs::File::create(&path).unwrap();
-        let fd = f.as_raw_fd();
-        write!(f, "--args\0{fd}\0").unwrap();
-        let fd = fd.to_string();
-        // Reads a descriptor from its start each time, as a nested launch's tracee does
-        // through `/proc/<pid>/fd`.
-        struct Reopens;
-        impl crate::cli::host::Host for Reopens {
-            fn exists(&self, path: &[u8]) -> bool {
-                Local.exists(path)
-            }
-            fn is_dir(&self, path: &[u8]) -> bool {
-                Local.is_dir(path)
-            }
-            fn host_path(&self, path: &[u8]) -> Vec<u8> {
-                Local.host_path(path)
-            }
-            fn cwd(&self) -> Vec<u8> {
-                Local.cwd()
-            }
-            fn var(&self, name: &[u8]) -> Option<Vec<u8>> {
-                Local.var(name)
-            }
-            fn vars(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
-                Local.vars()
-            }
-            fn read_fd(&self, fd: i32) -> std::io::Result<Vec<u8>> {
-                std::fs::read(format!("/proc/self/fd/{fd}"))
-            }
-            fn fd_path(&self, fd: i32) -> std::io::Result<Vec<u8>> {
-                Local.fd_path(fd)
-            }
+    /// Reads a command line, without carrying it out.
+    fn read(args: &[&str]) -> Result<(Parser<'static>, Vec<Vec<u8>>), String> {
+        let mut parser = Parser::new(args.len(), &Local);
+        match parser.read(v(args)) {
+            Ok(command) => Ok((parser, command)),
+            Err(CliError::Bwrap(text)) => Err(text),
+            Err(e) => panic!("{e:?}"),
         }
-        let parsed = parse_ops(v(&["--args", &fd, "--", "/bin/true"]), &Reopens);
-        drop(f);
-        assert!(matches!(parsed, Err(CliError::Usage(m)) if m.contains("maximum number of arguments")));
     }
 
     #[test]
-    fn splits_ops_and_command_with_perms() {
-        let (ops, cmd) = parse_ops(
-            v(&[
-                "--perms",
-                "0700",
-                "--dir",
-                "/x",
-                "--ro-bind",
-                "/usr",
-                "/usr",
-                "--",
-                "/bin/sh",
-                "-c",
-                "--die-with-parent",
-            ]),
-            &Local,
-        )
-        .unwrap();
-        assert_eq!(ops.len(), 2);
+    fn splits_operations_and_command() {
+        let line = "--perms 0700 --dir /x --tmpfs /y -- /bin/sh -c --die-with-parent";
+        let (parser, command) = read(&line.split(' ').collect::<Vec<_>>()).unwrap();
+        let dir = |mode, dest: &str| (mode, dest.as_bytes().to_vec());
+        let (x, y) = (dir(0o700, "/x"), dir(0o755, "/y"));
         assert_eq!(
-            ops[0],
-            Op {
-                option: "--dir".into(),
-                args: v(&["/x"]),
-                perms: Some(0o700)
-            }
+            parser.ops,
+            [
+                Op::Dir { mode: x.0, dest: x.1 },
+                Op::Tmpfs { mode: y.0, dest: y.1 }
+            ]
         );
-        assert_eq!(ops[1].perms, None);
-        assert_eq!(cmd, v(&["/bin/sh", "-c", "--die-with-parent"]));
+        assert_eq!(command, v(&["/bin/sh", "-c", "--die-with-parent"]));
+        assert!(!parser.config.kill_on_exit);
     }
 
     #[test]
-    fn maps_config_only_options() {
-        let mut cfg = Config::default();
-        let mut env = BTreeMap::new();
-        let mut argv0 = None;
-        for op in [
-            Op {
-                option: "--die-with-parent".into(),
-                args: vec![],
-                perms: None,
-            },
-            Op {
-                option: "--new-session".into(),
-                args: vec![],
-                perms: None,
-            },
-            Op {
-                option: "--chdir".into(),
-                args: v(&["/app"]),
-                perms: None,
-            },
-            Op {
-                option: "--setenv".into(),
-                args: v(&["FOO", "bar"]),
-                perms: None,
-            },
-            Op {
-                option: "--unshare-all".into(),
-                args: vec![],
-                perms: None,
-            },
-            Op {
-                option: "--hostname".into(),
-                args: v(&["box"]),
-                perms: None,
-            },
+    fn refuses_what_bubblewrap_refuses() {
+        for (line, message) in [
+            ("--bogus x", "Unknown option --bogus"),
+            ("-x", "Unknown option -x"),
+            ("--dir", "--dir takes an argument"),
+            ("--chdir", "--chdir takes one argument"),
+            ("--bind /a", "--bind takes two arguments"),
+            ("--ro-bind-fd 1", "--bind-fd takes two arguments"),
+            ("--info-fd x", "Invalid fd: x"),
+            ("--sync-fd -1", "Invalid fd: -1"),
+            ("--uid -1 x", "Invalid uid: -1"),
+            ("--cap-add CAP_X x", "unknown cap: CAP_X"),
+            (
+                "--perms 0700 --bind / / x",
+                "--perms must be followed by an option that creates a file",
+            ),
+            ("--perms 8 --dir /x x", "--perms takes an octal argument <= 07777"),
+            ("--size 0 --tmpfs /x x", "--size takes a non-zero number of bytes"),
+            ("--size 9 --dir /x x", "--size must be followed by --tmpfs"),
+            ("--umask 1000 x", "--umask takes an octal argument <= 0777"),
+            ("--umask +1 x", "--umask takes an octal argument <= 0777"),
+            ("--setenv A=B c x", "setenv failed"),
+            ("--argv0 a --argv0 b x", "--argv0 used multiple times"),
+            (
+                "--seccomp 1 --add-seccomp-fd 2 x",
+                "--add-seccomp-fd cannot be combined with --seccomp",
+            ),
+            ("--overlay a b c", "--overlay requires at least one --overlay-src"),
         ] {
-            map_op(&op, &mut cfg, &mut env, &mut argv0, &Local).unwrap();
+            let args: Vec<&str> = line.split(' ').collect();
+            assert_eq!(read(&args).err(), Some(format!("bwrap: {message}")), "{line}");
         }
-        assert!(cfg.kill_on_exit && cfg.new_session);
-        assert_eq!(cfg.cwd, b"/app".to_vec());
-        assert_eq!(env.get(b"FOO".as_slice()), Some(&b"bar".to_vec()));
-        assert_eq!(cfg.hostname, Some(b"box".to_vec()));
+        let empty = read(&["--bind-try", "", "/x", "true"]);
+        assert!(
+            empty
+                .err()
+                .unwrap()
+                .contains("does not take an empty path argument")
+        );
     }
 
     #[test]
-    fn ro_bind_is_read_only_and_root_is_private() {
-        let cfg = parse(
-            vec![
-                "--ro-bind".into(),
-                "/usr".into(),
-                "/usr".into(),
-                "--symlink".into(),
-                "usr/lib".into(),
-                "/lib".into(),
-                "--".into(),
-                "/bin/true".into(),
-            ],
-            &Local,
-        )
-        .unwrap();
-        let b = cfg.bindings.iter().find(|b| b.guest == b"/usr").unwrap();
-        assert!(b.read_only && b.host == b"/usr");
-        let root = Path::new(os(&cfg.root));
+    fn numbers_are_read_as_c_reads_them() {
+        assert_eq!(
+            (decimal(b" 9"), decimal(b"+9"), decimal(b"9 ")),
+            (Some(9), Some(9), None)
+        );
+        assert_eq!(
+            (octal(b"0755"), octal(b""), octal(b"9")),
+            (Some(0o755), None, None)
+        );
+        assert_eq!(
+            (size(b"0x10"), size(b"010"), size(b"0")),
+            (Some(16), Some(8), Some(0))
+        );
+        assert_eq!((size(b" 1"), size(b"18446744073709551616")), (None, None));
+    }
+
+    /// The arguments of a file end with the file: a `--` or a command in it does not reach the
+    /// command line's own, and an empty one is an argument.
+    #[test]
+    fn an_arguments_file_holds_options_alone() {
+        use std::io::{Seek, Write};
+        use std::os::fd::AsRawFd;
+        let mut f = tempfile::tempfile().unwrap();
+        write!(f, "--setenv\0E\0\0--dir\0/x\0--\0ls\0-l").unwrap();
+        f.rewind().unwrap();
+        let fd = f.as_raw_fd().to_string();
+        let (parser, command) = read(&["--args", &fd, "--dir", "/y", "true"]).unwrap();
+        assert_eq!(parser.ops.len(), 2);
+        assert_eq!(parser.env.get(&b"E"[..]), Some(&Vec::new()));
+        assert_eq!(command, v(&["true"]));
+        assert_eq!(parser.config.consumed_fds, [f.as_raw_fd()]);
+        f.set_len(0).unwrap();
+        f.rewind().unwrap();
+        write!(f, "--args\0{fd}\0").unwrap();
+        f.rewind().unwrap();
+        let nested = read(&["--args", &fd, "true"]).err().unwrap();
+        assert!(nested.ends_with("--args not supported in arguments file"));
+        assert!(
+            read(&vec!["--clearenv"; MAX_ARGS + 1])
+                .err()
+                .unwrap()
+                .contains("maximum number")
+        );
+    }
+
+    #[test]
+    fn maps_options_to_the_configuration() {
+        let line =
+            "--die-with-parent --new-session --chdir app --setenv FOO bar --unshare-all --hostname box true";
+        let config = parse(line.split(' ').map(OsString::from).collect(), &Local).unwrap();
+        fs::remove_dir_all(std::ffi::OsStr::from_bytes(&config.cleanup_dirs[0])).unwrap();
+        assert!(config.kill_on_exit && config.new_session && config.bwrap_mode);
+        assert_eq!(config.cwd, b"/app");
+        assert_eq!(config.hostname.as_deref(), Some(&b"box"[..]));
+        assert!(config.env.unwrap().contains(&CString::new("FOO=bar").unwrap()));
+    }
+
+    #[test]
+    fn the_root_is_private() {
+        use std::path::Path;
+        let line = "--ro-bind /usr /usr --symlink usr/lib /lib -- /bin/true";
+        let config = parse(line.split(' ').map(OsString::from).collect(), &Local).unwrap();
+        let bind = config.bindings.iter().find(|b| b.guest == b"/usr").unwrap();
+        assert!(bind.read_only && bind.host == b"/usr");
+        let root = Path::new(std::ffi::OsStr::from_bytes(&config.root));
         assert!(root.join("usr").is_dir());
         assert_eq!(fs::read_link(root.join("lib")).unwrap(), Path::new("usr/lib"));
-        assert_eq!(cfg.cleanup_dirs, vec![cfg.root.clone()]);
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn destinations_stay_inside_the_fresh_root() {
-        let root = Path::new("/tmp/fresh-root");
-        for (guest, inside) in [
-            ("/", ""),
-            ("/..", ""),
-            ("/../../outside", "outside"),
-            ("/run/../x", "x"),
-            ("/a/../../b", "b"),
-            ("//scratch//dir/", "scratch/dir"),
-            ("relative/x", "relative/x"),
-        ] {
-            let want = if inside.is_empty() {
-                root.to_path_buf()
-            } else {
-                root.join(inside)
-            };
-            assert_eq!(under_root_path(root, guest.as_bytes()), want, "{guest}");
-        }
-    }
-
-    #[test]
-    fn links_are_followed_within_the_fresh_root() {
-        use std::os::unix::fs::symlink;
-        let tmp = tempfile::tempdir().unwrap();
-        let top = tmp.path().to_path_buf();
-        let root = top.join("root");
-        fs::create_dir_all(root.join("usr/lib")).unwrap();
-        fs::create_dir_all(top.join("outside")).unwrap();
-        symlink(top.join("outside"), root.join("h")).unwrap();
-        symlink("usr/lib", root.join("lib")).unwrap();
-        symlink("/usr", root.join("abs")).unwrap();
-        symlink("../../../..", root.join("up")).unwrap();
-        symlink("loop", root.join("loop")).unwrap();
-        let at = |guest: &str| under_root_path(&root, guest.as_bytes());
-        assert_eq!(at("/lib/x"), root.join("usr/lib/x"));
-        assert_eq!(at("/abs/lib/x"), root.join("usr/lib/x"));
-        assert_eq!(at("/lib/../x"), root.join("usr/x"));
-        assert_eq!(at("/up/x"), root.join("x"));
-        assert!(at("/h/x").starts_with(&root));
-        assert_ne!(at("/h/x"), root.join("h/x"), "through the link");
-        assert!(at("/loop/x").starts_with(&root));
-        assert_eq!(entry_under_root(&root, b"/lib"), root.join("lib"));
-        assert_eq!(entry_under_root(&root, b"/abs/lib"), root.join("usr/lib"));
-    }
-
-    #[test]
-    fn unknown_option_is_an_error() {
-        assert!(matches!(
-            parse_ops(v(&["--bogus", "x"]), &Local),
-            Err(CliError::Usage(_))
-        ));
+        let dir = Path::new(std::ffi::OsStr::from_bytes(&config.cleanup_dirs[0]));
+        assert_eq!(root.parent(), Some(dir));
+        fs::remove_dir_all(dir).unwrap();
     }
 }

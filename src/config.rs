@@ -46,12 +46,29 @@ pub struct Config {
     /// Extra classic-BPF seccomp programs (raw `sock_filter` bytes) the first
     /// tracee installs after ours (bwrap `--seccomp`/`--add-seccomp-fd`).
     pub seccomp_programs: Vec<Vec<u8>>,
-    /// Descriptors that receive `{"child-pid": N}` once the child is forked
+    /// Descriptors that receive `{ "child-pid": N }` once the child is forked
     /// (bwrap `--info-fd`).
     pub info_fds: Vec<i32>,
-    /// Descriptors that receive `{"child-pid": N}` and later `{"exit-code": N}`
+    /// Descriptors that receive `{ "child-pid": N }` and later `{ "exit-code": N }`
     /// (bwrap `--json-status-fd`).
     pub json_status_fds: Vec<i32>,
+    /// Descriptors the command line had read, which the command does not get.
+    pub consumed_fds: Vec<i32>,
+    /// Descriptors the supervisor holds open to the end and the command does not get (bwrap
+    /// `--sync-fd`).
+    pub sync_fds: Vec<i32>,
+    /// Descriptor the command waits for a byte on before it runs (bwrap `--block-fd`).
+    pub block_fd: Option<i32>,
+    /// Descriptor the launch waits for a byte on after it reported the child (bwrap
+    /// `--userns-block-fd`).
+    pub userns_block_fd: Option<i32>,
+    /// Files, as guest paths, the supervisor holds a read lock on to the end (bwrap
+    /// `--lock-file`).
+    pub lock_files: Vec<Vec<u8>>,
+    /// The command's umask, where it is not the caller's (bwrap `--umask`).
+    pub umask: Option<u32>,
+    /// Lines for stderr before the command starts.
+    pub warnings: Vec<String>,
     /// Run the command in a new session (bwrap `--new-session`).
     pub new_session: bool,
     /// Hostname to report (bwrap `--hostname`).  Not applied yet.
@@ -95,6 +112,13 @@ impl Default for Config {
             seccomp_programs: Vec::new(),
             info_fds: Vec::new(),
             json_status_fds: Vec::new(),
+            consumed_fds: Vec::new(),
+            sync_fds: Vec::new(),
+            block_fd: None,
+            userns_block_fd: None,
+            lock_files: Vec::new(),
+            umask: None,
+            warnings: Vec::new(),
             new_session: false,
             hostname: None,
             argv0: None,

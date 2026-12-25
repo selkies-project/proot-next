@@ -2,6 +2,7 @@
 
 pub mod bwrap;
 pub mod host;
+pub mod layout;
 
 use crate::config::{Binding, Config, trim_slashes};
 use host::Host;
@@ -15,6 +16,8 @@ pub enum CliError {
     Exit { code: i32, text: String },
     /// A usage error with its message.
     Usage(String),
+    /// A failure in bubblewrap's own words, prefix included, for an exit status of 1.
+    Bwrap(String),
 }
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -218,8 +221,8 @@ fn bind(host: &dyn Host, path: &[u8], guest: Option<&[u8]>) -> Binding {
     let path = trim_slashes(path.to_vec());
     let guest = trim_slashes(guest.map(|g| g.to_vec()).unwrap_or_else(|| path.clone()));
     Binding {
+        read_only: host.read_only(&path),
         host: trim_slashes(host.host_path(&path)),
         guest,
-        read_only: false,
     }
 }

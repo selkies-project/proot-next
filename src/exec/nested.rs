@@ -25,6 +25,7 @@
 //! syscalls the filter notifies (`-0`, `-k`) cannot be served unless the
 //! outer launch already notifies them, and are refused with a message.
 
+use super::elf::FileKind;
 use super::program::Named;
 use super::{ArgSource, ExecPlan, Trampoline};
 use crate::cli::{self, CliError, host::Host};
@@ -130,16 +131,25 @@ struct Tracee<'a> {
 }
 
 impl Host for Tracee<'_> {
-    fn exists(&self, path: &[u8]) -> bool {
-        translate_path(&self.view.fs, self.pid, libc::AT_FDCWD, path, true)
-            .map(|h| std::fs::metadata(std::ffi::OsStr::from_bytes(&h)).is_ok())
+    fn is_dir(&self, path: &[u8]) -> Result<bool> {
+        let host = translate_path(&self.view.fs, self.pid, libc::AT_FDCWD, path, true)?;
+        std::fs::metadata(std::ffi::OsStr::from_bytes(&host))
+            .map(|m| m.is_dir())
+            .map_err(|e| e.raw_os_error().unwrap_or(libc::EIO))
+    }
+
+    fn read_only(&self, path: &[u8]) -> bool {
+        translate_guest(self, path)
+            .and_then(|guest| self.view.fs.binding_for_guest(&guest).map(|b| b.read_only))
             .unwrap_or(false)
     }
 
-    fn is_dir(&self, path: &[u8]) -> bool {
-        translate_path(&self.view.fs, self.pid, libc::AT_FDCWD, path, true)
-            .map(|h| std::fs::metadata(std::ffi::OsStr::from_bytes(&h)).is_ok_and(|m| m.is_dir()))
-            .unwrap_or(false)
+    fn read_only_host(&self, host: &[u8]) -> bool {
+        self.view.fs.read_only_everywhere(host)
+    }
+
+    fn carry(&self, config: &mut Config) {
+        compose_sub_bindings(&self.view.fs, config);
     }
 
     fn host_path(&self, path: &[u8]) -> Vec<u8> {
@@ -179,7 +189,10 @@ impl Host for Tracee<'_> {
         if fd < 0 {
             return Err(std::io::Error::from_raw_os_error(libc::EBADF));
         }
-        read_bounded(format!("/proc/{}/fd/{fd}", self.pid))
+        read_bounded(format!("/proc/{}/fd/{fd}", self.pid)).map_err(|e| match e.raw_os_error() {
+            Some(libc::ENOENT) => std::io::Error::from_raw_os_error(libc::EBADF),
+            _ => e,
+        })
     }
 
     fn fd_path(&self, fd: i32) -> std::io::Result<Vec<u8>> {
@@ -190,6 +203,13 @@ impl Host for Tracee<'_> {
         }
         Ok(link)
     }
+}
+
+/// The canonical path of `path` in the requester's view, where it leads somewhere.
+fn translate_guest(tracee: &Tracee, path: &[u8]) -> Option<Vec<u8>> {
+    crate::fs::translate::translate(&tracee.view.fs, tracee.pid, libc::AT_FDCWD, path, true)
+        .ok()
+        .map(|r| r.guest)
 }
 
 /// The most a descriptor a nested command line names is read for (`--args`, `--file`, the
@@ -318,6 +338,7 @@ pub fn plan(
         Ok(c) => c,
         Err(CliError::Exit { code, text }) => return message(code, text, true),
         Err(CliError::Usage(msg)) => return message(125, format!("proot: {msg}\n"), false),
+        Err(CliError::Bwrap(msg)) => return message(1, format!("{msg}\n"), false),
     };
     let uname_served = ctx.config.kernel_release.is_some() || ctx.config.hostname.is_some();
     if config.fake_root && !ctx.root.fake_root {
@@ -361,8 +382,15 @@ pub fn plan(
         nested.fs.bindings.len()
     );
     let (cwd, pwd, warning) = nested_cwd(&tracee, &nested, &config);
+    if let Some(refused) = warning.as_ref().filter(|_| config.bwrap_mode) {
+        return message(1, refused.clone(), false);
+    }
     let cwd_host = translate_path(&nested.fs, pid, libc::AT_FDCWD, &cwd, true)
         .unwrap_or_else(|_| nested.fs.root.clone());
+    if config.bwrap_mode {
+        // bubblewrap exports the directory it entered.
+        config.env = config.env.map(|env| cli::bwrap::with_pwd(&env, &pwd));
+    }
     let command = match resolve_command(&nested, pid, &config, &tracee, &cwd) {
         Ok(c) => c,
         Err(e) => {
@@ -374,22 +402,28 @@ pub fn plan(
             let reason = std::io::Error::from_raw_os_error(e);
             let reason = reason.to_string();
             let reason = reason.split(" (os error").next().unwrap_or(&reason).to_string();
-            let text = if config.bwrap_mode {
-                format!("bwrap: execvp {}: {reason}\n", String::from_utf8_lossy(&name))
-            } else {
-                format!(
-                    "proot: cannot execute {}: {reason}\n",
-                    String::from_utf8_lossy(&name)
-                )
-            };
-            return message(if e == libc::ENOENT { 127 } else { 126 }, text, false);
+            let name = String::from_utf8_lossy(&name);
+            if config.bwrap_mode {
+                return message(1, format!("bwrap: execvp {name}: {reason}\n"), false);
+            }
+            let code = if e == libc::ENOENT { 127 } else { 126 };
+            return message(code, format!("proot: cannot execute {name}: {reason}\n"), false);
         }
     };
     let mut cmd_argv: Vec<Vec<u8>> = config.command.iter().map(|c| c.as_bytes().to_vec()).collect();
     if let Some(a0) = &config.argv0 {
         cmd_argv[0] = a0.as_bytes().to_vec();
     }
-    let mut inner_env: Vec<(Vec<u8>, Vec<u8>)> = match &config.env {
+    let mut command = command;
+    let host = translate_path(&nested.fs, pid, libc::AT_FDCWD, &command, true)?;
+    if matches!(super::elf::classify_file(&host), Ok(FileKind::Other))
+        && !crate::syscall::direct::binfmt_misc_matches(&host)
+    {
+        // What execvp(3) does with a file the kernel does not know: `/bin/sh` reads it.
+        cmd_argv[0] = std::mem::replace(&mut command, b"/bin/sh".to_vec());
+        cmd_argv.insert(0, command.clone());
+    }
+    let inner_env: Vec<(Vec<u8>, Vec<u8>)> = match &config.env {
         Some(e) => e
             .iter()
             .map(|c| {
@@ -402,11 +436,6 @@ pub fn plan(
             .collect(),
         None => tracee.env.clone(),
     };
-    if config.bwrap_mode {
-        // bubblewrap exports the directory it entered (see `bwrap::with_pwd`).
-        inner_env.retain(|(k, _)| k != b"PWD");
-        inner_env.push((b"PWD".to_vec(), pwd));
-    }
     let mut plan = super::plan_in(
         ctx,
         &nested,
@@ -454,37 +483,37 @@ pub fn plan(
 /// * `config` - The parsed nested launch, whose bindings already name host
 ///   paths; bindings found beneath them are appended.
 fn compose_sub_bindings(outer: &Fs, config: &mut Config) {
-    // A nested binding of a source the requester sees read-only stays read-only, however the
-    // nested command line binds it: the deepest outer binding that covers the source decides,
-    // the one bound at the source itself included.
-    for binding in config.bindings.iter_mut() {
-        let source = detranslate_path(outer, &binding.host);
-        let covering = outer
-            .bindings
-            .iter()
-            .filter(|b| is_prefix(&b.guest, &source))
-            .max_by_key(|b| b.guest.len());
-        if covering.is_some_and(|b| b.read_only) {
-            binding.read_only = true;
+    // What a bind carries is hidden where the command line mounts over it: at the same path, or
+    // at one between the bind and it.
+    let own = std::mem::take(&mut config.bindings);
+    let mut carried = Vec::new();
+    for binding in &own {
+        // What the launch made for itself lies in no directory of the requester's.
+        if config.cleanup_dirs.iter().any(|d| is_prefix(d, &binding.host)) {
+            continue;
         }
-    }
-    let targets: Vec<(Vec<u8>, Vec<u8>, bool)> = config
-        .bindings
-        .iter()
-        .map(|b| (b.host.clone(), b.guest.clone(), b.read_only))
-        .collect();
-    for (host, guest, read_only) in targets {
-        let source = detranslate_path(outer, &host);
+        let source = detranslate_path(outer, &binding.host);
         for b in &outer.bindings {
-            if b.guest != source && is_prefix(&source, &b.guest) {
-                config.bindings.push(Binding {
+            if b.guest == source || !is_prefix(&source, &b.guest) {
+                continue;
+            }
+            let guest = join_prefix(&binding.guest, rest_after(&source, &b.guest));
+            let hidden = own.iter().any(|o| {
+                o.guest.len() > binding.guest.len()
+                    && is_prefix(&binding.guest, &o.guest)
+                    && is_prefix(&o.guest, &guest)
+            });
+            if !hidden {
+                carried.push(Binding {
                     host: b.host.clone(),
-                    guest: join_prefix(&guest, rest_after(&source, &b.guest)),
-                    read_only: read_only || b.read_only,
+                    guest,
+                    read_only: binding.read_only || b.read_only,
                 });
             }
         }
     }
+    config.bindings = own;
+    config.bindings.append(&mut carried);
 }
 
 /// A plan that already carries a trampoline (a launch nested inside the
@@ -502,6 +531,8 @@ fn merge_setup(t: &mut Trampoline, config: &Config, warning: Option<String>) {
     t.seccomp_programs.extend(config.seccomp_programs.iter().cloned());
     t.info_fds.extend(config.info_fds.iter().copied());
     t.json_status_fds.extend(config.json_status_fds.iter().copied());
+    t.warnings
+        .extend(config.warnings.iter().map(|w| format!("{w}\n").into_bytes()));
     if let Some(w) = warning {
         t.warnings.push(w.into_bytes());
     }
@@ -517,7 +548,8 @@ fn merge_setup(t: &mut Trampoline, config: &Config, warning: Option<String>) {
 ///
 /// # Returns
 /// The canonical guest directory, the path as it was named (bwrap mode's
-/// `PWD`), and the warning for a directory the command line named in vain.
+/// `PWD`), and the message for a directory the command line named in vain, which ends a bwrap
+/// launch and is a warning in PRoot's.
 fn nested_cwd(tracee: &Tracee, nested: &View, config: &Config) -> (Vec<u8>, Vec<u8>, Option<String>) {
     let wanted: Option<Vec<u8>> = if config.cwd_default {
         let host = tracee.host_path(&tracee.cwd());
@@ -529,16 +561,17 @@ fn nested_cwd(tracee: &Tracee, nested: &View, config: &Config) -> (Vec<u8>, Vec<
         p.extend_from_slice(&config.cwd);
         Some(p)
     };
-    let canonical = |guest: &[u8]| {
-        translate_path(&nested.fs, tracee.pid, libc::AT_FDCWD, guest, true)
-            .ok()
-            .filter(|h| std::fs::metadata(std::ffi::OsStr::from_bytes(h)).is_ok_and(|m| m.is_dir()))
-            .map(|h| detranslate_path(&nested.fs, &h))
+    let canonical = |guest: &[u8]| -> Result<Vec<u8>> {
+        let host = translate_path(&nested.fs, tracee.pid, libc::AT_FDCWD, guest, true)?;
+        match std::fs::metadata(std::ffi::OsStr::from_bytes(&host)) {
+            Ok(m) if m.is_dir() => Ok(detranslate_path(&nested.fs, &host)),
+            Ok(_) => Err(libc::ENOTDIR),
+            Err(e) => Err(e.raw_os_error().unwrap_or(libc::EIO)),
+        }
     };
-    if let Some(wanted) = &wanted
-        && let Some(c) = canonical(wanted)
-    {
-        return (c, wanted.clone(), None);
+    let found = wanted.as_deref().map_or(Err(libc::ENOENT), canonical);
+    if let (Some(wanted), Ok(c)) = (&wanted, &found) {
+        return (c.clone(), wanted.clone(), None);
     }
     if config.cwd_default {
         let home = config.env.as_deref().and_then(|env| {
@@ -546,20 +579,26 @@ fn nested_cwd(tracee: &Tracee, nested: &View, config: &Config) -> (Vec<u8>, Vec<
                 .find_map(|e| e.as_bytes().strip_prefix(b"HOME=").map(<[u8]>::to_vec))
         });
         if let Some(home) = home.filter(|_| config.bwrap_mode)
-            && let Some(c) = canonical(&home)
+            && let Ok(c) = canonical(&home)
         {
             return (c, home, None);
         }
         return (b"/".to_vec(), b"/".to_vec(), None);
     }
-    (
-        b"/".to_vec(),
-        b"/".to_vec(),
-        Some(format!(
+    let wanted = wanted.unwrap_or_default();
+    let reason = found.err().unwrap_or(libc::ENOENT);
+    let text = if config.bwrap_mode {
+        format!(
+            "bwrap: {}\n",
+            cli::layout::failed("Can't chdir to", &wanted, reason)
+        )
+    } else {
+        format!(
             "proot: can't chdir to {} in the guest rootfs, using /\n",
-            String::from_utf8_lossy(&wanted.unwrap_or_default())
-        )),
-    )
+            String::from_utf8_lossy(&wanted)
+        )
+    };
+    (b"/".to_vec(), b"/".to_vec(), Some(text))
 }
 
 /// The guest path of the nested command: as given when it has a slash
@@ -596,12 +635,16 @@ fn resolve_command(nested: &View, pid: u32, config: &Config, tracee: &Tracee, cw
                     .find_map(|c| c.as_bytes().strip_prefix(b"PATH=").map(|v| v.to_vec()))
             })
             .or_else(|| tracee.var(b"PATH"))
-            .unwrap_or_else(|| b"/usr/local/bin:/usr/bin:/bin".to_vec());
+            .unwrap_or_else(|| b"/bin:/usr/bin".to_vec());
         path_var
             .split(|&c| c == b':')
-            .filter(|d| d.first() == Some(&b'/'))
             .map(|d| {
-                let mut p = d.to_vec();
+                // An empty element, or a relative one, starts at the working directory.
+                let mut p = if d.first() == Some(&b'/') {
+                    d.to_vec()
+                } else {
+                    join_prefix(cwd, &[b"/", d].concat())
+                };
                 if !p.ends_with(b"/") {
                     p.push(b'/');
                 }

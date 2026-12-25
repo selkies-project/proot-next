@@ -5,7 +5,7 @@
 #   scripts/bwrap-diff.sh PROOT [CASE-SUBSTRING]
 #
 # Needs a bubblewrap that works here (REAL, default `bwrap` on PATH), so user namespaces or
-# root. PROOT_NO_PTRACE and PROOT_GUEST_STUB select the mode of ours as usual. A case whose
+# root. NESTED=1 runs the case itself, and so ours, inside a guest of ours. PROOT_NO_PTRACE and PROOT_GUEST_STUB select the mode of ours as usual. A case whose
 # name starts with `~` differs by design and is listed without counting.
 set -u
 proot=$(readlink -f "${1:?usage: bwrap-diff.sh PROOT [CASE]}")
@@ -36,18 +36,21 @@ fixture() {
 S="--ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib64 /lib64 --proc /proc"
 export S
 
-run() {  # run BWRAP BODY OUT
+run() {  # run BWRAP BODY OUT [OUTER...]
+    local b=$1 body=$2 out=$3
+    shift 3
     fixture
-    B=$1 W="$top/w" timeout 20 bash -c "$2" > "$3.out" 2> "$3.err" < /dev/null
-    echo "rc=$?" >> "$3.out"
-    sed -i -E "s#$top/w#W#g; s#$1#BWRAP#g; s/line [0-9]+: +[0-9]+/line N: PID/" "$3.out" "$3.err"
-    cat "$3.out" <(echo "-- stderr") "$3.err" > "$3"
+    B=$b W="$top/w" timeout 20 "$@" bash -c "$body" > "$out.out" 2> "$out.err" < /dev/null
+    echo "rc=$?" >> "$out.out"
+    sed -i -E "s#$top/w#W#g; s#$b#BWRAP#g; s/line [0-9]+: +[0-9]+/line N: PID/" "$out.out" "$out.err"
+    cat "$out.out" <(echo "-- stderr") "$out.err" > "$out"
 }
 
 c() {  # c NAME BODY
     case "$1" in *"$only"*) ;; *) return ;; esac
     run "$REAL" "$2" "$top/real"
-    run "$top/bin/bwrap" "$2" "$top/ours"
+    # The binding keeps the outer guest from being the host itself, where nothing is translated.
+    run "$top/bin/bwrap" "$2" "$top/ours" ${NESTED:+"$proot" -r / -b "$top/bin:/bwrap-diff"}
     if cmp -s "$top/real" "$top/ours"; then
         same=$((same + 1))
         [ -z "${VERBOSE:-}" ] || { echo "same    $1"; sed 's/^/        /' "$top/real"; }

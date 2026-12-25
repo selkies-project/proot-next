@@ -573,6 +573,124 @@ fn a_descriptor_the_guest_closes_is_closed() {
     assert_eq!(String::from_utf8_lossy(&o.stderr), "eof\ndone\n");
 }
 
+/// Runs a bash script of bwrap command lines, `$B` the program and `$S` a sandbox with `/usr`,
+/// in the directory `d`, on the host or, with `outer`, in a guest those arguments start, and
+/// gives what it printed on stdout and stderr.
+fn bwrap_script_in(outer: &[&str], d: &Path, script: &str) -> (String, String) {
+    let bwrap = d.join("bwrap");
+    if !bwrap.exists() {
+        std::os::unix::fs::symlink(proot(), &bwrap).unwrap();
+    }
+    let mut c = Command::new("/bin/bash");
+    if !outer.is_empty() {
+        c = Command::new(proot());
+        c.args(outer).arg("/bin/bash");
+    }
+    let o = c
+        .args(["-c", script])
+        .current_dir(d)
+        .env("B", &bwrap)
+        .env(
+            "S",
+            "--ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib \
+             --symlink usr/lib64 /lib64 --proc /proc",
+        )
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let text = |b: &[u8]| String::from_utf8_lossy(b).trim().to_string();
+    (text(&o.stdout), text(&o.stderr))
+}
+
+/// [`bwrap_script_in`] on the host and nested.  The binding keeps the outer guest from being
+/// the host itself, where nothing is translated.
+fn bwrap_script(d: &Path, script: &str) -> [(String, String); 2] {
+    [&[][..], &["-r", "/", "-b", "/etc:/pn-outer"]].map(|outer| bwrap_script_in(outer, d, script))
+}
+
+/// Mounts hide what they cover, in the order of the command line, as the kernel's do.  A
+/// `--tmpfs` inside a bind was not there: `--bind $HOME $HOME --tmpfs $HOME/.ssh` showed the
+/// keys, and what the program wrote to `/tmp` under `--ro-bind / / --tmpfs /tmp` failed.
+#[test]
+fn bwrap_mounts_hide_what_they_cover() {
+    let tmp = tmpdir("bwrap-cover");
+    let d = tmp.path().canonicalize().unwrap();
+    std::fs::create_dir_all(d.join("home/.ssh")).unwrap();
+    std::fs::create_dir_all(d.join("other")).unwrap();
+    std::fs::write(d.join("home/.ssh/key"), "secret").unwrap();
+    std::fs::write(d.join("other/o"), "").unwrap();
+    let script = r#"
+$B $S --bind home /h --tmpfs /h/.ssh sh -c 'ls -A /h/.ssh; echo x > /h/.ssh/x && cat /h/.ssh/x'
+ls -A home/.ssh
+$B --ro-bind / / --tmpfs "$PWD" --bind other "$PWD/in" sh -c 'ls -A; echo x > x && ls -A'
+$B $S --bind home /h/deep --bind other /h ls -A /h
+$B $S --dir /h/made --tmpfs /h ls -A /h
+$B $S --bind home /h --ro-bind home /h sh -c 'echo x > /h/x' 2> /dev/null || echo refused
+ls home
+"#;
+    let want = "x\nkey\nin\nin\nx\no\nrefused";
+    for (out, err) in bwrap_script(&d, script) {
+        assert_eq!(out, want, "{err}");
+    }
+}
+
+/// `--dir`, `--file`, `--symlink`, `--chmod` and the data options act on what the binds before
+/// them show, a bound directory included, and make directories and files of bubblewrap's
+/// modes whatever the caller's umask.  They were made in the private root, where the bind hid
+/// them.
+#[test]
+fn bwrap_operations_act_on_what_the_binds_show() {
+    let tmp = tmpdir("bwrap-ops");
+    let d = tmp.path().canonicalize().unwrap();
+    let script = r#"
+umask 077
+mkdir -p src/sub; echo old > src/f; chmod 711 src/sub
+$B $S --bind src /x --dir /x/new/er --symlink f /x/l --file 5 /x/f --chmod 0750 /x/sub \
+  --ro-bind-data 6 /x/data --perms 0710 --dir /p/q --dir /x/sub --file 7 /g \
+  sh -c 'cat /x/l /x/data; stat -c "%a %n" /x/new /x/new/er /x/sub /x/data /p /p/q /g' \
+  5< <(echo new) 6< <(echo data) 7< /dev/null
+cat src/f; readlink src/l; ls src
+$B $S --ro-bind src /x --dir /x/no true; echo $?
+$B $S --bind src /x --symlink g /x/l true; echo $?
+rm -r src
+"#;
+    let want = "new\ndata\n755 /x/new\n755 /x/new/er\n750 /x/sub\n600 /x/data\n750 /p\n710 /p/q\n666 /g\n\
+                new\nf\nf\nl\nnew\nsub\n1\n1";
+    for (out, err) in bwrap_script(&d, script) {
+        assert_eq!(out, want, "{err}");
+        assert_eq!(
+            err,
+            "bwrap: Can't create file /x/no: Read-only file system\n\
+             bwrap: Can't make symlink at /x/l: existing destination is f"
+        );
+    }
+}
+
+/// A launch inside a sandbox of a `--tmpfs` and read-only binds keeps to them: its own binds of
+/// `/` bring the outer mounts along, read-only ones read-only, and its own mounts hide them.
+#[test]
+fn a_nested_bwrap_layers_over_the_outer_one() {
+    let tmp = tmpdir("bwrap-layers");
+    let d = tmp.path().canonicalize().unwrap();
+    std::fs::create_dir_all(d.join("home/.ssh")).unwrap();
+    std::fs::create_dir_all(d.join("rw")).unwrap();
+    std::fs::write(d.join("home/.ssh/key"), "secret").unwrap();
+    let inner = r#"
+$B --bind / / sh -c 'ls -A home/.ssh; echo x > home/x' 2> /dev/null || echo refused
+$B --bind / / --bind rw /mnt --bind ro /srv sh -c 'echo x > /mnt/x; echo x > /srv/y' 2> /dev/null || echo refused
+$B --bind / / --tmpfs "$PWD/home" sh -c 'ls -A home; echo x > home/x; cat home/x'
+$B --ro-bind / / --tmpfs /mnt sh -c 'echo t > /mnt/x; cat /mnt/x'
+"#;
+    let script = format!(
+        "mkdir -p ro; $B --ro-bind / / --dev /dev --tmpfs $PWD/home/.ssh --bind rw $PWD/rw --ro-bind rw $PWD/ro \
+         bash -c '{}'; ls rw; rm -rf rw/*",
+        inner.replace('\'', "'\\''")
+    );
+    for (out, err) in bwrap_script(&d, &script) {
+        assert_eq!(out, "refused\nrefused\nx\nt\nx", "{err}");
+    }
+}
+
 #[test]
 fn bwrap_mode_builds_a_container() {
     let tmp = tmpdir("bwrap");
