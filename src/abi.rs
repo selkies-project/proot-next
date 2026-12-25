@@ -98,9 +98,9 @@ impl Abi {
 
     /// Converts this ABI's `open(2)` flag bits into the host's.
     ///
-    /// The generic values are shared by x86 and aarch64; ARM differs in
-    /// `O_DIRECTORY`, `O_NOFOLLOW`, `O_DIRECT` and `O_LARGEFILE`, so a 32-bit
-    /// ARM caller's flags are remapped before any handler interprets them.
+    /// x86's `O_DIRECTORY`, `O_NOFOLLOW`, `O_DIRECT` and `O_LARGEFILE` differ from those of
+    /// both ARM ABIs, so a 32-bit ARM caller's flags are put in the host's terms, whichever
+    /// they are, before any handler interprets them.
     ///
     /// # Arguments
     /// * `flags` - Flags as the tracee passed them.
@@ -198,6 +198,7 @@ pub fn aarch64_to_x86_64(nr: i64) -> Option<i64> {
         220 => CLONE,
         268 => SETNS,
         221 => EXECVE,
+        262 => FANOTIFY_INIT,
         264 => NAME_TO_HANDLE_AT,
         276 => RENAMEAT2,
         281 => EXECVEAT,
@@ -329,6 +330,7 @@ pub fn i386_to_x86_64(nr: i64) -> Option<(i64, Variant)> {
         306 => (FCHMODAT, Same),
         307 => (FACCESSAT, Same),
         320 => (UTIMENSAT, Timespec32),
+        338 => (FANOTIFY_INIT, Same),
         341 => (NAME_TO_HANDLE_AT, Same),
         353 => (RENAMEAT2, Same),
         358 => (EXECVEAT, Same),
@@ -449,6 +451,7 @@ pub fn arm_to_x86_64(nr: i64) -> Option<(i64, Variant)> {
         333 => (FCHMODAT, Same),
         334 => (FACCESSAT, Same),
         348 => (UTIMENSAT, Timespec32),
+        367 => (FANOTIFY_INIT, Same),
         370 => (NAME_TO_HANDLE_AT, Same),
         382 => (RENAMEAT2, Same),
         387 => (EXECVEAT, Same),

@@ -5,8 +5,8 @@
 //! everything else (`ALLOW`).  Namespace creation is refused with `EPERM`,
 //! as a default container refuses it, because a tracee in a mount namespace
 //! of its own cannot be served from the supervisor's.  The host's 64-bit ABI
-//! and its 32-bit compat ABI each get a number table; any other audit arch
-//! (x32) is refused with `ENOSYS`.  A compat table may be empty, which
+//! and its 32-bit compat ABI each get a number table; any other audit arch, and
+//! x32's numbers, are refused with `ENOSYS`.  A compat table may be empty, which
 //! refuses that ABI too.
 //!
 //! The guest-stub restricted mode (see `guest_stub`) traps its trace list
@@ -36,6 +36,7 @@ pub struct SockFprog {
 
 const BPF_LD_W_ABS: u16 = 0x20;
 const BPF_JEQ_K: u16 = 0x15;
+const BPF_JGE_K: u16 = 0x35;
 const BPF_JSET_K: u16 = 0x45;
 const BPF_JA: u16 = 0x05;
 const BPF_RET_K: u16 = 0x06;
@@ -190,7 +191,38 @@ pub fn build_trapped(t64: &Table, t32: &Table) -> Vec<SockFilter> {
     f
 }
 
-/// Builds the tiers shared by every mode.
+/// Bit x32 programs set in the numbers of their syscalls, which come with x86_64's audit arch.
+const X32_SYSCALL_BIT: u32 = 0x4000_0000;
+
+/// Refuses with `ENOSYS`, whatever the ABI, the calls that would act on the host's paths
+/// behind the view's back and that a program is prepared to do without
+/// ([`crate::syscall::UNSERVED_SYSCALLS`]), and every x32 one.
+///
+/// ```text
+/// 0      ld nr
+/// 1      jge first number -> 2, else -> past the refusal
+/// 2..    jeq number -> refusal
+/// n      jge x32 bit -> refusal, else -> past it
+/// n+1    ret ERRNO(ENOSYS)
+/// ```
+fn unserved() -> Vec<SockFilter> {
+    let list = crate::syscall::UNSERVED_SYSCALLS;
+    let first = list.iter().copied().min().unwrap_or(X32_SYSCALL_BIT);
+    let n = list.len() as u8;
+    let jge = |k: u32, jt: u8, jf: u8| SockFilter {
+        code: BPF_JGE_K,
+        jt,
+        jf,
+        k,
+    };
+    let mut f = vec![stmt(BPF_LD_W_ABS, 0), jge(first, 0, n + 2)];
+    f.extend(list.iter().zip(0u8..).map(|(nr, i)| jump(*nr, n - i, 0)));
+    f.push(jge(X32_SYSCALL_BIT, 0, 1));
+    f.push(stmt(BPF_RET_K, SECCOMP_RET_ERRNO | libc::ENOSYS as u32));
+    f
+}
+
+/// Builds the tiers shared by every mode, behind the [`unserved`] calls' refusal.
 ///
 /// # Arguments
 /// * `t64` - The host's 64-bit ABI and its syscall lists.
@@ -384,7 +416,9 @@ fn build_tiers(t64: &Table, t32: &Table, trace_ret: Option<u32>) -> Vec<SockFilt
     // Trailing ALLOW for sub-blocks that fall through.
     f.push(stmt(BPF_RET_K, SECCOMP_RET_ALLOW));
     debug_assert_eq!(f.len(), a3_idx + 1);
-    f
+    let mut program = unserved();
+    program.extend(f);
+    program
 }
 
 /// Installs `program` in the calling thread and returns the listener fd.
@@ -512,6 +546,7 @@ mod tests {
                     }
                 }
                 BPF_JEQ_K => pc += if acc == i.k { i.jt as usize } else { i.jf as usize },
+                BPF_JGE_K => pc += if acc >= i.k { i.jt as usize } else { i.jf as usize },
                 BPF_JSET_K => {
                     pc += if acc & i.k != 0 {
                         i.jt as usize
@@ -529,6 +564,38 @@ mod tests {
 
     fn run(prog: &[SockFilter], arch: u32, nr: u32) -> u32 {
         run_args(prog, arch, nr, [0; 6])
+    }
+
+    /// The calls that would reach the host's paths untranslated are refused on every ABI and in
+    /// every mode, x32's numbers with them, and their neighbors are not.
+    #[test]
+    fn unserved_calls_and_x32_are_refused() {
+        let table = |abi| Table {
+            abi,
+            notify: &[257],
+            trace: &[59],
+            ns_flags: &[272],
+            refused: &[308],
+            dumpable: &[],
+        };
+        let enosys = SECCOMP_RET_ERRNO | libc::ENOSYS as u32;
+        for p in [
+            build(&table(Abi::X86_64), &table(Abi::I386), false),
+            build(&table(Abi::X86_64), &table(Abi::I386), true),
+            build_trapped(&table(Abi::X86_64), &table(Abi::I386)),
+        ] {
+            for arch in [AUDIT_ARCH_X86_64, AUDIT_ARCH_I386] {
+                for &nr in crate::syscall::UNSERVED_SYSCALLS {
+                    assert_eq!(run(&p, arch, nr), enosys, "{nr}");
+                }
+                for nr in [0, 424, 426, 434, 462, 470, 471, 473, 1000] {
+                    assert_eq!(run(&p, arch, nr), SECCOMP_RET_ALLOW, "{nr}");
+                }
+            }
+            for nr in [0, 2, 257, 59, 545] {
+                assert_eq!(run(&p, AUDIT_ARCH_X86_64, X32_SYSCALL_BIT | nr), enosys);
+            }
+        }
     }
 
     /// In the guest-stub mode the trace lists are trapped into the stub, the

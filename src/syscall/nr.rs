@@ -84,6 +84,7 @@ pub const READLINKAT: i64 = 267;
 pub const FCHMODAT: i64 = 268;
 pub const FACCESSAT: i64 = 269;
 pub const UTIMENSAT: i64 = 280;
+pub const FANOTIFY_INIT: i64 = 300;
 pub const NAME_TO_HANDLE_AT: i64 = 303;
 pub const RENAMEAT2: i64 = 316;
 pub const EXECVEAT: i64 = 322;

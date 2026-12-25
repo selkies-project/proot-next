@@ -106,7 +106,26 @@ pub const NAMESPACE_FLAG_SYSCALLS: &[i64] = &[CLONE, UNSHARE];
 pub const DUMPABLE_SYSCALLS: &[i64] = &[PRCTL];
 
 /// Syscalls refused with `EPERM` unconditionally.
-pub const REFUSED_SYSCALLS: &[i64] = &[SETNS];
+///
+/// `fanotify_init` without privilege reports file handles only, and `name_to_handle_at`, which
+/// tells what they name, is not served; its marks would be set on the host's paths.  The kernel
+/// itself refused it to an unprivileged process before 5.13.
+pub const REFUSED_SYSCALLS: &[i64] = &[SETNS, FANOTIFY_INIT];
+
+/// Syscalls refused with `ENOSYS`, which have one number on every ABI: the kernel would run
+/// them on the host's paths, or past the supervisor, and all are new enough or optional enough
+/// that programs do without them.
+///
+/// * `io_uring_setup`: a ring opens, stats, renames and connects by path with no syscall to
+///   filter.  Container runtimes refuse it as well.
+/// * `open_tree`, `open_tree_attr` and `fspick`, which take a path of the mount API.
+/// * `landlock_create_ruleset`: the supervisor opens files outside the domain a process enters,
+///   which would believe itself confined and is not; and the domain would keep it from the
+///   loader every exec goes through.
+/// * `setxattrat`, `getxattrat`, `listxattrat`, `removexattrat`, `file_getattr` and
+///   `file_setattr`, whose callers fall back to the older calls.
+/// * `fchroot`: the kernel's root of a tracee is the host's, whatever `chroot` answered.
+pub const UNSERVED_SYSCALLS: &[u32] = &[425, 428, 433, 444, 463, 464, 465, 466, 467, 468, 469, 472];
 
 /// `CLONE_NEW*` bits of `clone`, `clone3` and `unshare` flags.
 pub const CLONE_NEWNS_FLAGS: u64 = 0x7e02_0080;

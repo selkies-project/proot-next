@@ -47,7 +47,8 @@ programs at the 32-bit loader.
 | notify | listener pool | open/stat/access/readlink/getcwd/mkdir/unlink/rename/link/symlink/chmod/chown/utimensat/truncate/statfs/xattr/inotify/openat2/statx... | result can be produced by the supervisor and written back or injected with ADDFD |
 | trace | ptrace stop | execve, execveat, chdir, chroot, connect, bind | must change the tracee's own state; args rewritten on its stack |
 | allow | none | everything else | no path involved |
-| refuse | `EPERM` from the filter | `clone`/`unshare` with a `CLONE_NEW*` flag, `setns`; `clone3` via a handler | see below |
+| refuse | `EPERM` from the filter | `clone`/`unshare` with a `CLONE_NEW*` flag, `setns`, `fanotify_init`; `clone3` via a handler | see below |
+| refuse | `ENOSYS` from the filter | `io_uring_setup`, `landlock_create_ruleset`, `open_tree`, `fspick`, the `*xattrat` and `file_*attr` calls | the kernel would act on the host's paths, or past the supervisor; callers fall back (`syscall::UNSERVED_SYSCALLS`) |
 
 `uname` joins the notify tier only when `-k` fakes a kernel release.
 
