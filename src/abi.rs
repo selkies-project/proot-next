@@ -627,6 +627,14 @@ fn old_encode_dev(dev: u64) -> u32 {
     ((major & 0xff) << 8) | (minor & 0xff)
 }
 
+/// Adds `ST_RDONLY` to the `f_flags` of the host's `struct statfs`, a field the libc crate keeps
+/// private.
+pub fn statfs_set_read_only(sf: &mut libc::statfs) {
+    let flags = statfs_flags(sf) | libc::ST_RDONLY;
+    let p = (sf as *mut libc::statfs).cast::<u8>();
+    unsafe { std::ptr::copy_nonoverlapping(flags.to_ne_bytes().as_ptr(), p.add(80), 8) };
+}
+
 /// The host's `f_flags`, which the libc crate leaves inside `f_spare`.
 ///
 /// Both 64-bit hosts lay `struct statfs` out identically: `f_flags` is the

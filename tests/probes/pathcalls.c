@@ -1,0 +1,322 @@
+// Calls that take a path, each printed with its answer, in the empty directory argv[1]; the native
+// output is what a guest is to get.  Modes a umask leaves, a name with a slash or a dot after
+// it, what openat2 holds a lookup to, /proc/self, directories moved, removed or closed off
+// under a descriptor, flags the kernel refuses, terminals, and a child's directory.
+// Errno names come from strerrorname_np (glibc 2.32 and later).
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#include <termios.h>
+#include <unistd.h>
+
+#ifndef SYS_openat2
+#define SYS_openat2 437
+#endif
+#ifndef SYS_faccessat2
+#define SYS_faccessat2 439
+#endif
+
+enum { NO_XDEV = 1, NO_MAGICLINKS = 2, NO_SYMLINKS = 4, BENEATH = 8, IN_ROOT = 16 };
+
+static struct stat st;
+
+// Prints a call's text and its answer.
+#define SAY(call) say(#call, (call))
+static void say(const char *call, long rc) {
+    if (rc < 0)
+        printf("%s: %s\n", call, strerrorname_np(errno));
+    else
+        printf("%s: ok\n", call);
+}
+
+static void put(const char *name, char c) {
+    int fd = open(name, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (write(fd, &c, 1) != 1)
+        exit(3);
+    close(fd);
+}
+
+// The byte an open file holds, for telling which file was opened; -1 with errno for no file.
+#define HOLDS(call) holds(#call, (call))
+static void holds(const char *call, int fd) {
+    char c = '?';
+    if (fd < 0) {
+        say(call, fd);
+        return;
+    }
+    if (read(fd, &c, 1) != 1)
+        c = '!';
+    close(fd);
+    printf("%s: holds %c\n", call, c);
+}
+
+static void mode(const char *name) {
+    if (lstat(name, &st))
+        printf("%s: %s\n", name, strerrorname_np(errno));
+    else
+        printf("%s: mode %o\n", name, st.st_mode);
+}
+
+static void made_under(mode_t mask) {
+    struct sockaddr_un sa = {AF_UNIX, "sock"};
+    printf("umask %o\n", mask);
+    umask(mask);
+    close(open("file", O_CREAT | O_WRONLY, 0666));
+    mkdir("dir", 0777);
+    mknod("fifo", S_IFIFO | 0666, 0);
+    bind(socket(AF_UNIX, SOCK_STREAM, 0), (void *)&sa, sizeof sa);
+    fstat(open(".", O_TMPFILE | O_RDWR, 0666), &st);
+    printf("O_TMPFILE: mode %o\n", st.st_mode);
+    const char *names[] = {"file", "dir", "fifo", "sock"};
+    for (int i = 0; i < 4; i++) {
+        mode(names[i]);
+        remove(names[i]);
+    }
+    umask(022);
+}
+
+static void slashes_and_dots(void) {
+    char buf[16];
+    put("file", 'f');
+    mkdir("dir", 0755);
+    put("dir/in", 'i');
+    symlink("dir", "ldir");
+    symlink("file", "lfile");
+    symlink("nowhere", "dangling");
+    SAY(stat("file/", &st));
+    SAY(stat("file/.", &st));
+    SAY(stat("file/../dir", &st));
+    SAY(lstat("ldir/", &st));
+    printf("ldir/ is a directory: %d\n", S_ISDIR(st.st_mode));
+    SAY(open("file/", O_RDONLY));
+    SAY(open("lfile/", O_RDONLY));
+    SAY(open("ldir/", O_RDONLY | O_NOFOLLOW));
+    SAY(open("new/", O_CREAT | O_WRONLY, 0644));
+    SAY(open("dangling", O_CREAT | O_EXCL | O_WRONLY, 0644));
+    SAY(access("file/", F_OK));
+    SAY(readlink("ldir/", buf, sizeof buf));
+    SAY(readlink("ldir", buf, 0));
+    SAY(unlink("file/"));
+    SAY(unlink("lfile/"));
+    SAY(unlink("ldir/"));
+    SAY(unlink("dir/."));
+    SAY(rmdir("ldir/"));
+    SAY(rmdir("dir/."));
+    SAY(rmdir("dir/.."));
+    SAY(rename("dir/.", "other"));
+    SAY(rename("file/", "other"));
+    SAY(rename("file", "other/"));
+    SAY(rename("dir/", "other/"));
+    SAY(rename("other", "dir"));
+    SAY(mkdir("made/", 0755));
+    SAY(mkdir("made/.", 0755));
+    SAY(mkdir("missing/.", 0755));
+    SAY(mkdir("dangling/", 0755));
+    SAY(symlink("x", "slink/"));
+    SAY(link("file", "hard/"));
+    SAY(link("file/", "hard"));
+    SAY(mknod("node/", S_IFIFO | 0644, 0));
+    SAY(chmod("file/", 0644));
+    SAY(truncate("file/", 1));
+    HOLDS(open("dir/in", O_RDONLY));
+    HOLDS(open("lfile", O_RDONLY));
+}
+
+static int limited(int dir, const char *path, uint64_t flags, uint64_t resolve) {
+    uint64_t how[3] = {flags, flags & O_CREAT ? 0644 : 0, resolve};
+    return syscall(SYS_openat2, dir, path, how, sizeof how);
+}
+
+static void openat2_limits(void) {
+    char link[32];
+    uint64_t longer[4] = {0, 0, 0, 1};
+    mkdir("top", 0755);
+    mkdir("top/sub", 0755);
+    mkdir("top/etc", 0755);
+    put("outside", 'o');
+    put("top/in", 'i');
+    put("top/sub/f", 's');
+    put("top/etc/passwd", 'p');
+    symlink("../outside", "top/up");
+    symlink("/etc/passwd", "top/abs");
+    symlink("sub", "top/lsub");
+    int top = open("top", O_RDONLY | O_DIRECTORY);
+    HOLDS(limited(top, "in", 0, BENEATH));
+    HOLDS(limited(top, "lsub/../in", 0, BENEATH));
+    HOLDS(limited(top, "../outside", 0, BENEATH));
+    HOLDS(limited(top, "up", 0, BENEATH));
+    HOLDS(limited(top, "abs", 0, BENEATH));
+    HOLDS(limited(top, "/etc/passwd", 0, BENEATH));
+    SAY(limited(top, "..", O_DIRECTORY, BENEATH));
+    HOLDS(limited(top, "/etc/passwd", 0, IN_ROOT));
+    HOLDS(limited(top, "abs", 0, IN_ROOT));
+    HOLDS(limited(top, "../../in", 0, IN_ROOT));
+    HOLDS(limited(top, "up", 0, IN_ROOT));
+    SAY(limited(top, "/new", O_CREAT | O_WRONLY, IN_ROOT));
+    SAY(stat("top/new", &st));
+    HOLDS(limited(top, "sub/f", 0, NO_SYMLINKS));
+    HOLDS(limited(top, "lsub/f", 0, NO_SYMLINKS));
+    HOLDS(limited(top, "abs", 0, NO_SYMLINKS));
+    HOLDS(limited(top, "in", 0, NO_XDEV));
+    SAY(limited(AT_FDCWD, "/proc/version", 0, NO_XDEV));
+    snprintf(link, sizeof link, "/proc/self/fd/%d/in", top);
+    HOLDS(limited(AT_FDCWD, link, 0, 0));
+    HOLDS(limited(AT_FDCWD, link, 0, NO_MAGICLINKS));
+    SAY(limited(top, "in", 0, BENEATH | IN_ROOT));
+    SAY(limited(top, "in", 0, 1 << 20));
+    SAY(limited(top, "in", 1ull << 40, 0));
+    SAY(syscall(SYS_openat2, top, "in", longer, 16));
+    SAY(syscall(SYS_openat2, top, "in", longer, 32));
+}
+
+// Whether the first number /proc file `name` holds is `want`.
+static void numbered(const char *name, int want) {
+    char buf[64] = "";
+    int fd = open(name, O_RDONLY);
+    if (read(fd, buf, sizeof buf - 1) < 0)
+        buf[0] = 0;
+    close(fd);
+    printf("%s names the caller: %d\n", name, atoi(buf) == want);
+}
+
+static void *in_a_thread(void *unused) {
+    char link[64] = "", want[64], comm[32] = "";
+    printf("in a thread\n");
+    numbered("/proc/self/stat", getpid());
+    numbered("/proc/thread-self/stat", syscall(SYS_gettid));
+    pthread_setname_np(pthread_self(), "worker");
+    int fd = open("/proc/self/comm", O_RDONLY);
+    if (read(fd, comm, sizeof comm - 1) > 0)
+        printf("comm of the process: %s", comm);
+    snprintf(want, sizeof want, "%d/task/%ld", getpid(), syscall(SYS_gettid));
+    if (readlink("/proc/thread-self", link, sizeof link - 1) > 0)
+        printf("/proc/thread-self reads right: %d\n", !strcmp(link, want));
+    return unused;
+}
+
+static void proc_self(void) {
+    char link[64] = "";
+    pthread_t thread;
+    if (readlink("/proc/self", link, sizeof link - 1) > 0)
+        printf("/proc/self reads right: %d\n", atoi(link) == getpid());
+    lstat("/proc/self", &st);
+    printf("/proc/self is a link: %d\n", S_ISLNK(st.st_mode));
+    pthread_create(&thread, NULL, in_a_thread, NULL);
+    pthread_join(thread, NULL);
+}
+
+static void directories_that_change(const char *top) {
+    char buf[4096];
+    mkdir("gone", 0755);
+    int dir = open("gone", O_RDONLY | O_DIRECTORY);
+    if (chdir("gone") || rmdir("../gone"))
+        exit(3);
+    SAY(syscall(SYS_getcwd, buf, sizeof buf));
+    SAY(stat(".", &st));
+    SAY(open("x", O_CREAT | O_WRONLY, 0644));
+    if (chdir(top))
+        exit(3);
+    mkdir("gone", 0755);
+    put("gone/x", 'n');
+    HOLDS(openat(dir, "x", O_RDONLY));
+    dir = open("gone", O_RDONLY | O_DIRECTORY);
+    rename("gone", "moved");
+    HOLDS(openat(dir, "x", O_RDONLY));
+    mkdir("shut", 0755);
+    mkdir("shut/in", 0755);
+    put("shut/in/x", 'c');
+    dir = open("shut/in", O_RDONLY | O_DIRECTORY);
+    if (chdir("shut/in"))
+        exit(3);
+    chmod("..", 0);
+    HOLDS(openat(dir, "x", O_RDONLY));
+    HOLDS(open("x", O_RDONLY));
+    fchmodat(open(top, O_RDONLY), "shut", 0755, 0);
+    if (chdir(top))
+        exit(3);
+    dir = open("moved/x", O_RDWR);
+    unlink("moved/x");
+    SAY(syscall(SYS_faccessat2, dir, "", R_OK, AT_EMPTY_PATH));
+    SAY(openat(999, "x", O_RDONLY));
+}
+
+static void refused_flags(void) {
+    put("f", 'f');
+    SAY(syscall(SYS_faccessat2, AT_FDCWD, "f", F_OK, 0x40000000));
+    SAY(fstatat(AT_FDCWD, "f", &st, 0x40000000));
+    SAY(syscall(SYS_fchownat, AT_FDCWD, "f", -1, -1, 0x40000000));
+    SAY(syscall(SYS_linkat, AT_FDCWD, "f", AT_FDCWD, "g", 0x40000000));
+    SAY(syscall(SYS_utimensat, AT_FDCWD, "f", NULL, 0x40000000));
+}
+
+static void terminals(void) {
+    char name[64];
+    int master = posix_openpt(O_RDWR | O_NOCTTY);
+    if (master < 0 || grantpt(master) || unlockpt(master) || ptsname_r(master, name, sizeof name))
+        exit(3);
+    fflush(stdout);
+    if (!fork()) {
+        setsid();
+        SAY(open("/dev/tty", O_RDWR));
+        int tty = open(name, O_RDWR);
+        printf("the first terminal opened is the session's: %d\n", tcgetsid(tty) == getpid());
+        SAY(open("/dev/tty", O_RDWR));
+        fflush(stdout);
+        _exit(0);
+    }
+    wait(NULL);
+}
+
+// A child that is gone before it made a call leaves its state to no later one.
+static void children(const char *top) {
+    int wrong = 0;
+    mkdir("a", 0755);
+    mkdir("b", 0755);
+    put("a/m", 'a');
+    put("b/m", 'b');
+    fflush(stdout);
+    for (int i = 0; i < 20; i++) {
+        int status;
+        if (chdir("a"))
+            exit(3);
+        if (!fork())
+            _exit(0);
+        wait(NULL);
+        if (chdir("../b"))
+            exit(3);
+        if (!fork()) {
+            char c = 0;
+            _exit(read(open("m", O_RDONLY), &c, 1) == 1 && c == 'b' ? 0 : 1);
+        }
+        wait(&status);
+        wrong += status != 0;
+        if (chdir(top))
+            exit(3);
+    }
+    printf("children in the wrong directory: %d\n", wrong);
+}
+
+int main(int argc, char **argv) {
+    if (argc != 2 || chdir(argv[1]))
+        return 2;
+    made_under(077);
+    made_under(0);
+    slashes_and_dots();
+    openat2_limits();
+    proc_self();
+    directories_that_change(argv[1]);
+    refused_flags();
+    terminals();
+    children(argv[1]);
+    return 0;
+}

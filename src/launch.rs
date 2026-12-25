@@ -27,7 +27,7 @@ use crate::exec::shim;
 use crate::fs::translate::{detranslate_path, translate_path};
 use crate::guest_stub::{self, layout};
 use crate::note;
-use crate::procs::{ProcTable, TraceeInfo};
+use crate::procs::{Cwd, ProcTable, TraceeInfo};
 use crate::seccomp::{filter, notify};
 use crate::state::Ctx;
 use crate::sys::{errno, strerror};
@@ -357,7 +357,10 @@ pub fn run(config: Config) -> Result<i32, String> {
         ctx.procs.register_root(
             pid,
             TraceeInfo {
-                cwd: Some(initial_cwd),
+                cwd: Some(Cwd {
+                    guest: initial_cwd,
+                    dir: None,
+                }),
                 ..Default::default()
             },
         );

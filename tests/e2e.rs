@@ -604,6 +604,108 @@ fn empty_paths_fail_as_the_kernel_fails_them() {
     }
 }
 
+/// The calls that take a path answer as natively (`tests/probes/pathcalls.c`; its native
+/// output is the answer): `umask 077` left files at 0644, `rmdir("d/.")` and `unlink("link/")`
+/// removed what the kernel refuses to, `openat2` left the directory it was held to, a thread's
+/// `/proc/self` was the thread, `/dev/tty` was the supervisor's, and without ptrace a child
+/// could start in a directory its parent had left.
+#[test]
+fn calls_that_take_a_path_answer_as_the_kernel_answers_them() {
+    let tmp = tmpdir("pathcalls");
+    let d = tmp.path().to_path_buf();
+    let bin = compile_probe("pathcalls", &d);
+    let empty = |name: &str| {
+        let dir = d.join(name);
+        std::fs::create_dir(&dir).unwrap();
+        dir
+    };
+    let native = Command::new(&bin).arg(empty("native")).output().unwrap();
+    let want = stdout(&native);
+    assert!(
+        native.status.success() && want.contains("children in the wrong directory: 0"),
+        "natively: {want}"
+    );
+    for (name, run) in [
+        ("default", run as fn(&[&str]) -> Output),
+        ("no-ptrace", run_no_ptrace),
+    ] {
+        let bind = format!("{}:/mnt", empty(name).display());
+        let o = run(&["-r", "/", "-b", &bind, bin.to_str().unwrap(), "/mnt"]);
+        let got = stdout(&o);
+        for (want, got) in want.lines().zip(got.lines()) {
+            assert_eq!(got, want, "{name}");
+        }
+        assert_eq!(
+            got.lines().count(),
+            want.lines().count(),
+            "{name}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+    }
+}
+
+/// A read-only binding answers as a read-only mount does: what exists opens for reading with
+/// `O_CREAT` (`flock` opens its file that way), is there for `mkdir`, and is not writable to
+/// `access`.
+#[test]
+fn a_read_only_binding_answers_as_a_read_only_mount() {
+    let tmp = tmpdir("ro-answers");
+    let d = tmp.path().to_path_buf();
+    std::fs::create_dir_all(d.join("ro/dir")).unwrap();
+    std::fs::write(d.join("ro/f"), "kept").unwrap();
+    let script = r#"
+import errno, os
+def say(name, call):
+    try:
+        call()
+        print(name, 'ok')
+    except OSError as e:
+        print(name, errno.errorcode[e.errno])
+os.chdir('/mnt')
+say('creat-existing', lambda: os.open('f', os.O_RDONLY | os.O_CREAT, 0o644))
+say('creat-missing', lambda: os.open('g', os.O_RDONLY | os.O_CREAT, 0o644))
+say('creat-excl', lambda: os.open('f', os.O_RDONLY | os.O_CREAT | os.O_EXCL, 0o644))
+say('write', lambda: os.open('f', os.O_WRONLY))
+say('truncate', lambda: os.open('f', os.O_RDONLY | os.O_TRUNC))
+say('mkdir-existing', lambda: os.mkdir('dir'))
+say('mkdir-missing', lambda: os.mkdir('new'))
+say('symlink-existing', lambda: os.symlink('x', 'f'))
+say('unlink', lambda: os.unlink('f'))
+print('access', os.access('f', os.R_OK), os.access('f', os.W_OK), os.access('dir', os.W_OK))
+print('statvfs', bool(os.statvfs('f').f_flag & os.ST_RDONLY))
+"#;
+    let bind = format!("{}/ro:/mnt", d.display());
+    let want = "creat-existing ok\ncreat-missing EROFS\ncreat-excl EEXIST\nwrite EROFS\ntruncate EROFS\n\
+                mkdir-existing EEXIST\nmkdir-missing EROFS\nsymlink-existing EEXIST\nunlink EROFS\n\
+                access True False False\nstatvfs True";
+    for (name, no_ptrace) in [("default", false), ("no-ptrace", true)] {
+        let bwrap = d.join(format!("bwrap-{name}"));
+        std::os::unix::fs::symlink(proot(), &bwrap).unwrap();
+        let mut c = Command::new(&bwrap);
+        if no_ptrace {
+            c.env("PROOT_NO_PTRACE", "1");
+        }
+        let (host, guest) = bind.split_once(':').unwrap();
+        let o = c
+            .args([
+                "--bind",
+                "/",
+                "/",
+                "--ro-bind",
+                host,
+                guest,
+                "python3",
+                "-c",
+                script,
+            ])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(stdout(&o), want, "{name}: {}", String::from_utf8_lossy(&o.stderr));
+    }
+    assert_eq!(std::fs::read_to_string(d.join("ro/f")).unwrap(), "kept");
+}
+
 /// `execveat(fd, "", AT_EMPTY_PATH)` runs what the descriptor names, an ELF and
 /// a `#!` script alike (`tests/probes/fexecve.c`).
 #[test]
@@ -2725,6 +2827,26 @@ fn a_nested_bind_of_a_read_only_source_stays_read_only() {
     assert_eq!(std::fs::read_to_string(d.join("ro/f")).unwrap(), "kept");
 }
 
+/// A unix socket whose host path is longer than an address holds, below a rootfs deep in a
+/// home directory, is bound and connected to by its guest path: the ptrace tier answered
+/// `ENAMETOOLONG`.
+#[test]
+fn a_unix_socket_beneath_a_long_host_path_is_bound_and_connected() {
+    let tmp = tmpdir("long-socket");
+    let deep = tmp.path().join("d".repeat(60)).join("e".repeat(60));
+    std::fs::create_dir_all(&deep).unwrap();
+    let script = "import socket\ns = socket.socket(socket.AF_UNIX)\ns.bind('/mnt/s')\ns.listen()\n\
+                  c = socket.socket(socket.AF_UNIX)\nc.connect('/mnt/s')\nc.send(b'x')\n\
+                  print(s.accept()[0].recv(1).decode())";
+    let bind = format!("{}:/mnt", deep.display());
+    for o in [
+        run(&["-r", "/", "-b", &bind, "python3", "-c", script]),
+        run_no_ptrace(&["-r", "/", "-b", &bind, "python3", "-c", script]),
+    ] {
+        assert_eq!(stdout(&o), "x", "{}", String::from_utf8_lossy(&o.stderr));
+    }
+}
+
 /// A unix socket is not bound beneath a read-only binding, on either tier, whether the binding moves the
 /// path or names the host's own.
 #[test]
@@ -2826,26 +2948,6 @@ print(t(lambda: os.utime(fd, (1, 1))),
             "no_ptrace={no_ptrace}: {}",
             String::from_utf8_lossy(&o.stderr)
         );
-    }
-}
-
-/// A unix socket whose host path is longer than an address holds, below a rootfs deep in a
-/// home directory, is bound and connected to by its guest path: the ptrace tier answered
-/// `ENAMETOOLONG`.
-#[test]
-fn a_unix_socket_beneath_a_long_host_path_is_bound_and_connected() {
-    let tmp = tmpdir("long-socket");
-    let deep = tmp.path().join("d".repeat(60)).join("e".repeat(60));
-    std::fs::create_dir_all(&deep).unwrap();
-    let script = "import socket\ns = socket.socket(socket.AF_UNIX)\ns.bind('/mnt/s')\ns.listen()\n\
-                  c = socket.socket(socket.AF_UNIX)\nc.connect('/mnt/s')\nc.send(b'x')\n\
-                  print(s.accept()[0].recv(1).decode())";
-    let bind = format!("{}:/mnt", deep.display());
-    for o in [
-        run(&["-r", "/", "-b", &bind, "python3", "-c", script]),
-        run_no_ptrace(&["-r", "/", "-b", &bind, "python3", "-c", script]),
-    ] {
-        assert_eq!(stdout(&o), "x", "{}", String::from_utf8_lossy(&o.stderr));
     }
 }
 

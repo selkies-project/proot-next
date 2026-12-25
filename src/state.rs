@@ -4,7 +4,7 @@ use crate::config::Config;
 use crate::fs::Fs;
 use crate::fs::binding::DirCache;
 use crate::fs::glue::{self, Placeholder};
-use crate::procs::{Ids, ProcTable, TraceeInfo};
+use crate::procs::{Cwd, Ids, ProcTable, TraceeInfo};
 use crate::tracee::mem::Mem;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -174,7 +174,10 @@ impl Ctx {
         self.procs.update(tid, |t| {
             t.view = Some(view);
             if t.cwd.is_some() {
-                t.cwd = Some(cwd);
+                t.cwd = Some(Cwd {
+                    guest: cwd,
+                    dir: None,
+                });
             }
         });
     }

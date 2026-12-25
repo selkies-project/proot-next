@@ -214,9 +214,76 @@ impl Resolved {
     }
 }
 
+/// The entry a path names to a call that makes, removes or renames it: its last component is
+/// never followed, and the kernel is told of a slash after it.
+#[derive(Debug)]
+pub struct Entry {
+    /// What the path without its trailing slashes resolved to.
+    pub resolved: Resolved,
+    /// Whether a slash followed the name, which asks for a directory.
+    pub slash: bool,
+}
+
+impl Entry {
+    /// The `(dirfd, path)` pair for a `*at` syscall.
+    pub fn at(&self) -> Result<(RawFd, CString)> {
+        let (dfd, name, _) = self.resolved.at(true)?;
+        if !self.slash {
+            return Ok((dfd, name));
+        }
+        let mut name = name.into_bytes();
+        name.push(b'/');
+        Ok((dfd, cstr(&name)?))
+    }
+}
+
 /// `/proc/self/fd/<n>` of a descriptor, as a C string.
 pub fn fd_path(fd: &OwnedFd) -> CString {
     CString::new(format!("/proc/self/fd/{}", fd.as_raw_fd())).unwrap()
+}
+
+/// Where a lookup starts, and what `openat2` holds it to.
+#[derive(Clone, Debug)]
+pub struct Start {
+    /// Canonical guest directory a relative path starts in, and an absolute one with
+    /// `RESOLVE_IN_ROOT`.
+    pub guest: Vec<u8>,
+    /// That directory itself, where the caller's descriptor or working directory names it:
+    /// the kernel walks from the object, wherever its path leads by now.
+    pub dir: Option<Arc<OwnedFd>>,
+    /// `RESOLVE_*` bits.
+    pub limits: u64,
+}
+
+impl Start {
+    /// The guest's root, with nothing held to.
+    pub fn root() -> Start {
+        Start {
+            guest: b"/".to_vec(),
+            dir: None,
+            limits: 0,
+        }
+    }
+
+    /// Whether the lookup is held to one of `limits`.
+    fn held_to(&self, limits: u64) -> bool {
+        self.limits & limits != 0
+    }
+
+    /// The directory an absolute path or symlink leads to.
+    ///
+    /// # Errors
+    /// `EXDEV` where the lookup may not leave its start.
+    fn jump_root(&self) -> Result<Vec<u8>> {
+        if self.held_to(libc::RESOLVE_BENEATH) {
+            return Err(libc::EXDEV);
+        }
+        Ok(if self.held_to(libc::RESOLVE_IN_ROOT) {
+            self.guest.clone()
+        } else {
+            b"/".to_vec()
+        })
+    }
 }
 
 /// What becomes of the components after a missing intermediate one.
@@ -246,7 +313,10 @@ enum Missing {
 /// # Errors
 /// As [`resolve`], except for a missing intermediate component.
 pub fn canonicalize(fs: &Fs, pid: u32, guest: &[u8], deref_final: bool) -> Result<Vec<u8>> {
-    resolve_with(fs, pid, guest, deref_final, Missing::Lexical).map(|r| r.guest)
+    if guest.first() != Some(&b'/') {
+        return Err(libc::EINVAL);
+    }
+    resolve_with(fs, pid, &Start::root(), guest, deref_final, Missing::Lexical).map(|r| r.guest)
 }
 
 /// Resolves an absolute guest path inside the guest namespace to the pinned
@@ -279,18 +349,41 @@ pub fn canonicalize(fs: &Fs, pid: u32, guest: &[u8], deref_final: bool) -> Resul
 /// intermediate component is not a directory; `ENOENT` when one is missing;
 /// `EINVAL` for a relative input.
 pub fn resolve(fs: &Fs, pid: u32, guest: &[u8], deref_final: bool) -> Result<Resolved> {
-    resolve_with(fs, pid, guest, deref_final, Missing::Errno)
-}
-
-fn resolve_with(fs: &Fs, pid: u32, guest: &[u8], deref_final: bool, missing: Missing) -> Result<Resolved> {
     if guest.first() != Some(&b'/') {
         return Err(libc::EINVAL);
     }
-    if guest.len() >= PATH_MAX {
+    resolve_from(fs, pid, &Start::root(), guest, deref_final)
+}
+
+/// [`resolve`] for a path that may be relative to `start`, held to its limits.
+///
+/// # Arguments
+/// * `fs` - Guest filesystem view.
+/// * `pid` - Tracee thread id the path belongs to (for `/proc/self`).
+/// * `start` - Where the lookup starts.
+/// * `path` - Path, absolute or relative to `start`.
+/// * `deref_final` - Follow a symlink in the last component; one with a slash after it is
+///   followed all the same, and has to lead to a directory.
+///
+/// # Errors
+/// As [`resolve`]; `EXDEV` or `ELOOP` where the limits stop the lookup.
+pub fn resolve_from(fs: &Fs, pid: u32, start: &Start, path: &[u8], deref_final: bool) -> Result<Resolved> {
+    resolve_with(fs, pid, start, path, deref_final, Missing::Errno)
+}
+
+fn resolve_with(
+    fs: &Fs,
+    pid: u32,
+    start: &Start,
+    path: &[u8],
+    deref_final: bool,
+    missing: Missing,
+) -> Result<Resolved> {
+    if path.len() >= PATH_MAX {
         return Err(libc::ENAMETOOLONG);
     }
     for _ in 0..MAX_RESTARTS {
-        match walk(fs, pid, guest, deref_final, missing) {
+        match walk(fs, pid, start, path, deref_final, missing) {
             Err(RETRY) => continue,
             Ok(r) if r.guest.len() >= PATH_MAX => return Err(libc::ENAMETOOLONG),
             r => return r,
@@ -300,14 +393,29 @@ fn resolve_with(fs: &Fs, pid: u32, guest: &[u8], deref_final: bool, missing: Mis
 }
 
 /// One pass of [`resolve`]; `Err(RETRY)` when a component changed under it.
-fn walk(fs: &Fs, pid: u32, path: &[u8], deref_final: bool, missing: Missing) -> Result<Resolved> {
+fn walk(
+    fs: &Fs,
+    pid: u32,
+    start: &Start,
+    path: &[u8],
+    deref_final: bool,
+    missing: Missing,
+) -> Result<Resolved> {
     // The canonical guest directory walked so far, and its pinned descriptor:
     // `None` while textual (a mount point whose host side is missing), and
     // stale when `seated` is false (after `..` or a `/proc` rewrite), to be
     // reopened from the mount point before the next lookup.
-    let mut result: Vec<u8> = b"/".to_vec();
-    let mut cur: Option<Arc<OwnedFd>> = fs.mount_pin(b"/").flatten();
-    let mut seated = true;
+    let mut result = if path.first() == Some(&b'/') {
+        start.jump_root()?
+    } else {
+        start.guest.clone()
+    };
+    let mut cur = match &start.dir {
+        Some(dir) if result == start.guest => Some(dir.clone()),
+        _ => fs.mount_pin(&result).flatten(),
+    };
+    let mut seated = cur.is_some() || fs.mount_pin(&result).is_some();
+    let seen = fs.cache_generation();
     let mut queue: VecDeque<Vec<u8>> = components(path);
     let mut hops = 0u32;
     while let Some(comp) = queue.pop_front() {
@@ -315,6 +423,17 @@ fn walk(fs: &Fs, pid: u32, path: &[u8], deref_final: bool, missing: Missing) -> 
         match comp.as_slice() {
             b"." => continue,
             b".." => {
+                if result == start.guest {
+                    if start.held_to(libc::RESOLVE_BENEATH) {
+                        return Err(libc::EXDEV);
+                    }
+                    if start.held_to(libc::RESOLVE_IN_ROOT) {
+                        continue;
+                    }
+                }
+                if start.held_to(libc::RESOLVE_NO_XDEV) && fs.mount_pin(&result).is_some() {
+                    return Err(libc::EXDEV);
+                }
                 pop_component(&mut result);
                 seated = false;
                 continue;
@@ -322,18 +441,23 @@ fn walk(fs: &Fs, pid: u32, path: &[u8], deref_final: bool, missing: Missing) -> 
             _ => {}
         }
         let candidate = join(&result, &comp);
+        let followed = !is_final || deref_final;
         // The tracee's own /proc entries, never the supervisor's.
-        if candidate == b"/proc/self" {
-            result = format!("/proc/{pid}").into_bytes();
+        if followed && let Some(target) = own_proc_link(fs, pid, &candidate) {
+            if start.held_to(libc::RESOLVE_NO_SYMLINKS) {
+                return Err(libc::ELOOP);
+            }
+            result = join(b"/proc", &target);
             seated = false;
             continue;
         }
-        if candidate == b"/proc/thread-self" {
-            result = format!("/proc/{pid}/task/{pid}").into_bytes();
-            seated = false;
-            continue;
-        }
-        if (!is_final || deref_final) && is_proc_magic_link(&candidate) {
+        if followed && is_proc_magic_link(&candidate) {
+            if start.held_to(libc::RESOLVE_NO_SYMLINKS | libc::RESOLVE_NO_MAGICLINKS) {
+                return Err(libc::ELOOP);
+            }
+            if start.held_to(libc::RESOLVE_BENEATH | libc::RESOLVE_IN_ROOT) {
+                return Err(libc::EXDEV);
+            }
             // `/proc/<n>/exe` is answered from our own record: the kernel's link
             // names the dynamic loader after an exec rewrite.  Without ptrace
             // `/proc/<n>/cwd` is too, since the kernel's is pinned elsewhere.
@@ -347,7 +471,7 @@ fn walk(fs: &Fs, pid: u32, path: &[u8], deref_final: bool, missing: Missing) -> 
             if candidate.ends_with(b"/cwd")
                 && let Some(cwd) = proc_pid(&candidate).and_then(|n| fs.virtual_cwd(n))
             {
-                result = cwd;
+                result = cwd.now(fs).guest;
                 seated = false;
                 continue;
             }
@@ -382,6 +506,9 @@ fn walk(fs: &Fs, pid: u32, path: &[u8], deref_final: bool, missing: Missing) -> 
         // A mount point of the view: its own pinned host side, whatever lies
         // under the name in the directory above.
         if let Some(pin) = fs.mount_pin(&candidate) {
+            if start.held_to(libc::RESOLVE_NO_XDEV) {
+                return Err(libc::EXDEV);
+            }
             if is_final {
                 return Ok(match pin {
                     Some(fd) => object(fs, candidate, fd),
@@ -393,14 +520,17 @@ fn walk(fs: &Fs, pid: u32, path: &[u8], deref_final: bool, missing: Missing) -> 
             seated = true;
             continue;
         }
-        if !is_final && let Some(fd) = fs.cache_get(&candidate) {
+        if !is_final
+            && !start.held_to(libc::RESOLVE_NO_XDEV)
+            && let Some(fd) = fs.cache_get(&candidate)
+        {
             result = candidate;
             cur = Some(fd);
             seated = true;
             continue;
         }
         if !seated {
-            cur = match open_dir(fs, &result) {
+            cur = match open_dir(fs, &result, seen) {
                 Err(libc::ENOENT) if fs.binding_below(&result) => None,
                 Err(libc::ENOENT) if missing == Missing::Lexical => {
                     return Ok(textual(fs, append_rest(candidate, queue.make_contiguous())));
@@ -424,7 +554,7 @@ fn walk(fs: &Fs, pid: u32, path: &[u8], deref_final: bool, missing: Missing) -> 
             let is_link = mode & libc::S_IFMT == libc::S_IFLNK;
             if is_link && (!is_final || deref_final) {
                 let target = read_link(&host)?;
-                follow(&mut hops, &mut result, &mut seated, &mut queue, target)?;
+                follow(start, &mut hops, &mut result, &mut seated, &mut queue, target)?;
                 continue;
             }
             if !is_final && mode & libc::S_IFMT != libc::S_IFDIR {
@@ -442,23 +572,23 @@ fn walk(fs: &Fs, pid: u32, path: &[u8], deref_final: bool, missing: Missing) -> 
                     // The link may have been swapped for something else since the
                     // stat; then this walk is stale.
                     let target = readlinkat(&dir, &comp).map_err(|_| RETRY)?;
-                    follow(&mut hops, &mut result, &mut seated, &mut queue, target)?;
+                    follow(start, &mut hops, &mut result, &mut seated, &mut queue, target)?;
                     continue;
                 }
                 // Missing or unreadable: the kernel reports it through the parent.
                 _ => return Ok(child(fs, candidate, dir, comp)),
             }
         }
-        match open_dir_component(&dir, &comp) {
+        match open_dir_component(&dir, &comp, start.limits & libc::RESOLVE_NO_XDEV) {
             Ok(fd) => {
                 let fd = Arc::new(fd);
-                fs.cache_put(&candidate, fd.clone());
+                fs.cache_put(&candidate, fd.clone(), seen);
                 result = candidate;
                 cur = Some(fd);
             }
             Err(libc::ELOOP) => {
                 let target = readlinkat(&dir, &comp).map_err(|_| RETRY)?;
-                follow(&mut hops, &mut result, &mut seated, &mut queue, target)?;
+                follow(start, &mut hops, &mut result, &mut seated, &mut queue, target)?;
             }
             // A directory of the view only for the binding below it: on from
             // its name, to that binding's pin.
@@ -481,10 +611,13 @@ fn walk(fs: &Fs, pid: u32, path: &[u8], deref_final: bool, missing: Missing) -> 
             None => textual(fs, result),
         });
     }
+    if seated && let Some(dir) = cur {
+        return Ok(object(fs, result, dir));
+    }
     let mut parent = result.clone();
     pop_component(&mut parent);
     let name = result.rsplit(|&c| c == b'/').next().unwrap_or_default().to_vec();
-    match open_dir(fs, &parent)? {
+    match open_dir(fs, &parent, seen)? {
         Some(dir) => Ok(child(fs, result, dir, name)),
         None => Ok(textual(fs, result)),
     }
@@ -493,6 +626,7 @@ fn walk(fs: &Fs, pid: u32, path: &[u8], deref_final: bool, missing: Missing) -> 
 /// Re-enters a symlink target into the walk, interpreted in the guest
 /// namespace relative to the canonical directory that holds the link.
 fn follow(
+    start: &Start,
     hops: &mut u32,
     result: &mut Vec<u8>,
     seated: &mut bool,
@@ -503,8 +637,11 @@ fn follow(
     if *hops > MAX_SYMLINKS {
         return Err(libc::ELOOP);
     }
+    if start.held_to(libc::RESOLVE_NO_SYMLINKS) {
+        return Err(libc::ELOOP);
+    }
     if target.first() == Some(&b'/') {
-        *result = b"/".to_vec();
+        *result = start.jump_root()?;
         *seated = false;
     }
     for comp in components(&target).into_iter().rev() {
@@ -519,9 +656,14 @@ fn follow(
 /// resolved, so one that is a symlink now was swapped in since: that is a
 /// [`RETRY`], as the walk must resolve it in the guest namespace.
 ///
+/// # Arguments
+/// * `fs` - Guest filesystem view.
+/// * `guest` - Canonical absolute guest path.
+/// * `seen` - The cache's generation when the walk began.
+///
 /// # Returns
 /// `None` when the mount point has no host side yet (textual lookups).
-fn open_dir(fs: &Fs, guest: &[u8]) -> Result<Option<Arc<OwnedFd>>> {
+fn open_dir(fs: &Fs, guest: &[u8], seen: u64) -> Result<Option<Arc<OwnedFd>>> {
     if let Some(fd) = fs.cache_get(guest) {
         return Ok(Some(fd));
     }
@@ -536,19 +678,21 @@ fn open_dir(fs: &Fs, guest: &[u8]) -> Result<Option<Arc<OwnedFd>>> {
             dir = fd;
             continue;
         }
-        dir = Arc::new(open_dir_component(&dir, comp).map_err(|e| if e == libc::ELOOP { RETRY } else { e })?);
-        fs.cache_put(&prefix, dir.clone());
+        dir = Arc::new(
+            open_dir_component(&dir, comp, 0).map_err(|e| if e == libc::ELOOP { RETRY } else { e })?,
+        );
+        fs.cache_put(&prefix, dir.clone(), seen);
     }
     Ok(Some(dir))
 }
 
-/// Opens the directory `comp` inside `dir` as an `O_PATH` descriptor.
+/// Opens the directory `comp` inside `dir` as an `O_PATH` descriptor, held to `limits`
+/// besides (`RESOLVE_*` bits).
 ///
 /// # Errors
 /// `ELOOP` when it is a symlink, `ENOTDIR` when it is anything else,
 /// `ENOENT` when it is missing, as `openat2` reports them.
-fn open_dir_component(dir: &OwnedFd, comp: &[u8]) -> Result<OwnedFd> {
-    const RESOLVE_NO_SYMLINKS: u64 = 0x04;
+fn open_dir_component(dir: &OwnedFd, comp: &[u8], limits: u64) -> Result<OwnedFd> {
     #[repr(C)]
     struct OpenHow {
         flags: u64,
@@ -558,7 +702,7 @@ fn open_dir_component(dir: &OwnedFd, comp: &[u8]) -> Result<OwnedFd> {
     let how = OpenHow {
         flags: (libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC) as u64,
         mode: 0,
-        resolve: RESOLVE_NO_SYMLINKS,
+        resolve: libc::RESOLVE_NO_SYMLINKS | limits,
     };
     let c = cstr(comp)?;
     let fd = unsafe {
@@ -619,6 +763,25 @@ fn textual(fs: &Fs, guest: Vec<u8>) -> Resolved {
     }
 }
 
+/// What the symlinks `/proc/self` and `/proc/thread-self` read as for a tracee: its process,
+/// and its thread within that.
+///
+/// # Arguments
+/// * `fs` - Guest filesystem view.
+/// * `pid` - Tracee thread id.
+/// * `path` - Canonical absolute guest path.
+///
+/// # Returns
+/// `None` for any other path.
+pub fn own_proc_link(fs: &Fs, pid: u32, path: &[u8]) -> Option<Vec<u8>> {
+    let tgid = || fs.procs.tgid(pid as i32);
+    match path {
+        b"/proc/self" => Some(tgid().to_string().into_bytes()),
+        b"/proc/thread-self" => Some(format!("{}/task/{pid}", tgid()).into_bytes()),
+        _ => None,
+    }
+}
+
 /// Whether a canonical guest path names a `/proc/<pid>[/task/<tid>]/{exe,cwd,root,fd/N,map_files/X,ns/X}` link.
 ///
 /// # Arguments
@@ -670,12 +833,18 @@ fn proc_pid(path: &[u8]) -> Option<i32> {
     std::str::from_utf8(pick).ok()?.parse().ok()
 }
 
-/// The non-empty components of a path, in order.
+/// The non-empty components of a path, in order.  A slash after the last one asks for a
+/// directory, as a `.` below it does.
 fn components(path: &[u8]) -> VecDeque<Vec<u8>> {
-    path.split(|&c| c == b'/')
+    let mut out: VecDeque<Vec<u8>> = path
+        .split(|&c| c == b'/')
         .filter(|c| !c.is_empty())
         .map(<[u8]>::to_vec)
-        .collect()
+        .collect();
+    if path.ends_with(b"/") && !out.is_empty() {
+        out.push_back(b".".to_vec());
+    }
+    out
 }
 
 /// Appends the remaining components to a path without touching the host.

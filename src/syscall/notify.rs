@@ -22,8 +22,8 @@
 
 use crate::abi::{Abi, Variant};
 use crate::fs::Fs;
-use crate::fs::canon::{RETRY, Resolved, fd_path, lexical_clean, readlinkat};
-use crate::fs::translate::{detranslate_path, guest_cwd, guest_dirfd_path, read_link, translate};
+use crate::fs::canon::{At, Entry, RETRY, Resolved, fd_path, lexical_clean, own_proc_link, readlinkat};
+use crate::fs::translate::{detranslate_path, guest_cwd, read_link, strip_deleted, translate_within};
 use crate::note;
 use crate::seccomp::notify::{reply, reply_continue, reply_fd, still_valid};
 use crate::state::{Ctx, View};
@@ -33,7 +33,7 @@ use crate::syscall::nr::*;
 use std::cell::OnceCell;
 use std::ffi::CString;
 use std::io::Read;
-use std::os::fd::FromRawFd;
+use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::sync::Arc;
 
@@ -52,16 +52,10 @@ fn creates(flags: i64) -> bool {
     flags & libc::O_CREAT as i64 != 0 || flags & libc::O_TMPFILE as i64 == libc::O_TMPFILE as i64
 }
 
-/// `open(2)` flags that imply the caller intends to modify the file.
-///
-/// `O_TMPFILE` is deliberately absent: its value includes the `O_DIRECTORY`
-/// bit, so testing for it would flag every `opendir`, and it always comes
-/// with `O_WRONLY` or `O_RDWR` anyway.
-const WRITE_INTENT: i64 =
-    (libc::O_WRONLY | libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC | libc::O_APPEND) as i64;
-
-/// `fchmodat2(2)` is 452 on every architecture; the libc crate lacks it for aarch64.
-const SYS_FCHMODAT2_HOST: libc::c_long = 452;
+/// Whether `open(2)` flags change an existing file, by writing to it or emptying it.
+fn writes(flags: i64) -> bool {
+    flags & (libc::O_ACCMODE | libc::O_TRUNC) as i64 != 0
+}
 
 /// `IN_DONT_FOLLOW` for `inotify_add_watch(2)`.
 const IN_DONT_FOLLOW: u64 = 0x0200_0000;
@@ -123,17 +117,19 @@ impl<'a> Req<'a> {
         self.ctx.tgid(self.pid as i32)
     }
 
-    /// Reads the NUL-terminated path in argument `i`, rewriting `/proc/self`
-    /// and `/proc/thread-self` to the tracee's own entries since the
-    /// supervisor would otherwise see its own.
+    /// Reads the NUL-terminated path in argument `i`.
     pub fn path(&self, i: usize) -> Result<Vec<u8>> {
-        let raw = self.ctx.mem.read_cstr(self.pid, self.arg(i))?;
-        Ok(rewrite_proc_self(&raw, self.pid))
+        self.ctx.mem.read_cstr(self.pid, self.arg(i))
     }
 
     /// Translates `path` relative to `dirfd` into the object to act on.
     pub fn translate(&self, dirfd: i32, path: &[u8], deref_final: bool) -> Result<Resolved> {
-        let resolved = translate(self.fs(), self.pid, dirfd, path, deref_final)?;
+        self.translate_within(dirfd, path, deref_final, 0)
+    }
+
+    /// [`Req::translate`] held to `openat2`'s `RESOLVE_*` limits.
+    fn translate_within(&self, dirfd: i32, path: &[u8], deref_final: bool, limits: u64) -> Result<Resolved> {
+        let resolved = translate_within(self.fs(), self.pid, dirfd, path, deref_final, limits)?;
         note!(
             self.ctx,
             2,
@@ -145,10 +141,39 @@ impl<'a> Req<'a> {
         Ok(resolved)
     }
 
-    /// Translates like [`Req::translate`], except that an empty path names `dirfd` itself.
+    /// Resolves the entry a call makes, removes or renames.
     ///
-    /// `AT_EMPTY_PATH` asks for that, and `readlinkat` always takes it; for
-    /// `AT_FDCWD` it is the tracee's working directory.
+    /// # Arguments
+    /// * `dirfd` - Base descriptor for a relative path, or `libc::AT_FDCWD`.
+    /// * `path` - Path bytes as read from the tracee, without NUL.
+    /// * `dots` - What the call answers for a path that ends in `.` and in `..`, which name
+    ///   no entry.
+    ///
+    /// # Errors
+    /// As [`Req::translate`], or one of `dots`.
+    fn entry(&self, dirfd: i32, path: &[u8], dots: [Errno; 2]) -> Result<Entry> {
+        let end = path
+            .iter()
+            .rposition(|&b| b != b'/')
+            .map_or(path.len(), |i| i + 1);
+        let refusal = match path[..end].rsplit(|&b| b == b'/').next() {
+            Some(b".") => Some(dots[0]),
+            Some(b"..") => Some(dots[1]),
+            _ => None,
+        };
+        if let Some(e) = refusal {
+            self.translate(dirfd, path, true)?;
+            return Err(e);
+        }
+        Ok(Entry {
+            resolved: self.translate(dirfd, &path[..end], false)?,
+            slash: end < path.len(),
+        })
+    }
+
+    /// Translates like [`Req::translate`], except that an empty path names `dirfd` itself,
+    /// whatever it is open on, as `AT_EMPTY_PATH` asks; for `AT_FDCWD` it is the tracee's
+    /// working directory.
     ///
     /// # Arguments
     /// * `dirfd` - Base descriptor for a relative path, or `libc::AT_FDCWD`.
@@ -156,13 +181,33 @@ impl<'a> Req<'a> {
     /// * `deref_final` - Follow a symlink in the final component.
     ///
     /// # Errors
-    /// As [`Req::translate`], or the errno of reading the descriptor's path.
+    /// As [`Req::translate`], or `EBADF` for a descriptor that is not open.
     pub fn translate_or_dirfd(&self, dirfd: i32, path: &[u8], deref_final: bool) -> Result<Resolved> {
         if !path.is_empty() {
             return self.translate(dirfd, path, deref_final);
         }
-        let guest = guest_dirfd_path(self.fs(), self.pid, dirfd)?;
-        self.translate(libc::AT_FDCWD, &guest, deref_final)
+        if dirfd == libc::AT_FDCWD {
+            return self.translate(dirfd, b".", true);
+        }
+        let host = strip_deleted(self.fd_link(dirfd)?);
+        Ok(Resolved {
+            guest: detranslate_path(self.fs(), &host),
+            host,
+            at: At::Object(Arc::new(self.open_fd_link(dirfd)?)),
+        })
+    }
+
+    /// What the `/proc` link of the tracee's descriptor `fd` reads.
+    fn fd_link(&self, fd: i32) -> Result<Vec<u8>> {
+        read_link(format!("/proc/{}/fd/{fd}", self.pid).as_bytes())
+            .map_err(|e| if e == libc::ENOENT { libc::EBADF } else { e })
+    }
+
+    /// Opens the object the tracee's descriptor `fd` is open on, as a path alone.
+    fn open_fd_link(&self, fd: i32) -> Result<OwnedFd> {
+        let c = cstr(format!("/proc/{}/fd/{fd}", self.pid).as_bytes())?;
+        let fd = check(unsafe { libc::open(c.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) } as i64)?;
+        Ok(unsafe { OwnedFd::from_raw_fd(fd as i32) })
     }
 
     /// Re-validates the notification; `Err(DROPPED)` when the tracee is gone.
@@ -184,6 +229,18 @@ impl<'a> Req<'a> {
         }
     }
 
+    /// [`Req::check_writable`] for a name about to be made: where something has it already the
+    /// answer is `EEXIST`, read-only or not.
+    fn check_creatable(&self, resolved: &Resolved) -> Result<()> {
+        self.check_writable(resolved).map_err(|e| {
+            if resolved.mode_nofollow().is_ok() {
+                libc::EEXIST
+            } else {
+                e
+            }
+        })
+    }
+
     /// [`Req::check_writable`] for the object the tracee's descriptor `fd` is open on.
     pub fn check_fd_writable(&self, fd: i32) -> Result<()> {
         if fd == libc::AT_FDCWD {
@@ -198,7 +255,7 @@ impl<'a> Req<'a> {
         if !self.fs().bindings.iter().any(|b| b.read_only) {
             return Ok(());
         }
-        match crate::fs::translate::read_link(link) {
+        match read_link(link) {
             Ok(host) if self.fs().read_only_everywhere(&host) => Err(libc::EROFS),
             _ => Ok(()),
         }
@@ -402,22 +459,6 @@ fn cstr(path: &[u8]) -> Result<CString> {
     CString::new(path.to_vec()).map_err(|_| libc::EINVAL)
 }
 
-/// Replaces a leading `/proc/self` or `/proc/thread-self` with the tracee's pid.
-fn rewrite_proc_self(path: &[u8], pid: u32) -> Vec<u8> {
-    let rules: [(&[u8], String); 2] = [
-        (b"/proc/thread-self", format!("/proc/{pid}/task/{pid}")),
-        (b"/proc/self", format!("/proc/{pid}")),
-    ];
-    for (prefix, repl) in rules {
-        if path.starts_with(prefix) && (path.len() == prefix.len() || path[prefix.len()] == b'/') {
-            let mut out = repl.into_bytes();
-            out.extend_from_slice(&path[prefix.len()..]);
-            return out;
-        }
-    }
-    path.to_vec()
-}
-
 /// Classifies a guest path as a `/proc/<pid>/...` magic link.
 ///
 /// # Returns
@@ -450,11 +491,10 @@ fn retrying<T>(mut f: impl FnMut() -> Result<T>) -> Result<T> {
     Err(libc::ELOOP)
 }
 
-/// Whether the resolved object is a FIFO; opening one may block the supervisor.
-fn is_fifo(resolved: &Resolved) -> bool {
-    resolved
-        .mode_nofollow()
-        .is_ok_and(|m| m & libc::S_IFMT == libc::S_IFIFO)
+/// Bits of `flags` an `*at` syscall takes besides the ones the walk answered, unknown ones
+/// included, which the kernel refuses.
+fn other_flags(flags: i64, answered: i32) -> i64 {
+    flags as i32 as i64 & !(answered as i64)
 }
 
 /// Reads all of an open descriptor without taking ownership of it.
@@ -518,11 +558,12 @@ fn timespecs_from_tracee(r: &Req, addr: u64) -> Result<Option<[u8; 32]>> {
 }
 
 /// Runs `utimensat(2)` on a resolved path with an optional timespec pair.
-fn host_utimensat(r: &Req, resolved: &Resolved, times: Option<&[u8; 32]>, nofollow: bool) -> Result<i64> {
+fn host_utimensat(r: &Req, resolved: &Resolved, times: Option<&[u8; 32]>, flags: i64) -> Result<i64> {
     r.check_writable(resolved)?;
-    let (dfd, c, nofollow) = resolved.at(nofollow)?;
+    let (dfd, c, nofollow) = resolved.at(!follow(flags))?;
+    let flags = other_flags(flags, libc::AT_SYMLINK_NOFOLLOW | libc::AT_EMPTY_PATH) | nofollow_flag(nofollow);
     let tp = times.map(|t| t.as_ptr()).unwrap_or(std::ptr::null());
-    check(unsafe { libc::syscall(libc::SYS_utimensat, dfd, c.as_ptr(), tp, nofollow_flag(nofollow)) })
+    check(unsafe { libc::syscall(libc::SYS_utimensat, dfd, c.as_ptr(), tp, flags) })
 }
 
 /// `O_NOFOLLOW` when the host open must not follow a final symlink.
@@ -553,6 +594,100 @@ fn targets_fd(path: &[u8], flags: i64) -> bool {
 
 // ---- open family -----------------------------------------------------------
 
+/// An open of a resolved path as the supervisor is to make it, or its answer.
+enum Opening {
+    /// Open with these flags.
+    Here(i64),
+    /// The call is answered.
+    Answered(Outcome),
+}
+
+/// What is decided of an open before it is made: who opens the object, and whether the view
+/// lets it be opened that way.
+///
+/// A device is opened by the tracee itself where the kernel takes its path as it is: a
+/// terminal becomes the controlling one of the process that opens it, `/dev/tty` is the
+/// opener's own, and a serial line may wait for its carrier.  So is a FIFO, on which the
+/// tracee and never a worker waits for the other end, through an alias where its path is
+/// not the host's.
+///
+/// # Arguments
+/// * `r` - The notification.
+/// * `resolved` - What is opened.
+/// * `path` - The path as the tracee passed it.
+/// * `path_addr` - Where that string lives in the tracee; `None` for an open whose path may
+///   not be replaced.
+/// * `flags` - Host-form open flags.
+/// * `deref` - Whether a final symlink is followed.
+///
+/// # Errors
+/// `EROFS` for a write beneath a read-only binding, or the errno of reaching a FIFO.
+fn prepare_open(
+    r: &Req,
+    resolved: &Resolved,
+    path: &[u8],
+    path_addr: Option<u64>,
+    flags: i64,
+    deref: bool,
+) -> Result<Opening> {
+    let kind = resolved.mode_nofollow().ok().map(|m| m & libc::S_IFMT);
+    match kind {
+        Some(libc::S_IFCHR | libc::S_IFBLK) => {
+            if path_addr.is_some() && resolved.host == path {
+                return Ok(Opening::Answered(Outcome::Continue));
+            }
+            return Ok(Opening::Here(flags));
+        }
+        Some(libc::S_IFIFO) => {
+            if flags & libc::O_NONBLOCK as i64 == 0
+                && let Some(addr) = path_addr
+            {
+                if resolved.host == path {
+                    return Ok(Opening::Answered(Outcome::Continue));
+                }
+                if !r.ctx.no_ptrace && flags & libc::O_ACCMODE as i64 != libc::O_RDWR as i64 {
+                    return direct::open_fifo_waiting(r, resolved, flags as i32).map(Opening::Answered);
+                }
+                if let Ok(outcome) = direct::open_fifo_in_tracee(r, path, addr, &resolved.host, !deref) {
+                    return Ok(Opening::Answered(outcome));
+                }
+            }
+            return Ok(Opening::Here(flags));
+        }
+        _ => {}
+    }
+    let refused = if writes(flags) || creates(flags) {
+        r.check_writable(resolved)
+    } else {
+        Ok(())
+    };
+    match refused {
+        // What exists may be opened for reading, whether or not it was to be made.
+        Err(_) if kind.is_some() && !writes(flags) => {
+            Ok(Opening::Here(if flags & libc::O_EXCL as i64 == 0 {
+                flags & !(libc::O_CREAT as i64)
+            } else {
+                flags
+            }))
+        }
+        refused => refused.map(|()| Opening::Here(flags)),
+    }
+}
+
+/// Refuses with `EISDIR` an open that would make a file and has a slash after its name.
+fn refuse_directory_name(r: &Req, dirfd: i32, path: &[u8], flags: i64) -> Result<()> {
+    if flags & libc::O_CREAT as i64 == 0 || !path.ends_with(b"/") {
+        return Ok(());
+    }
+    let dots = if flags & libc::O_EXCL as i64 != 0 {
+        libc::EEXIST
+    } else {
+        libc::EISDIR
+    };
+    r.entry(dirfd, path, [dots; 2])?;
+    Err(libc::EISDIR)
+}
+
 /// `open`/`creat`/`openat`: open in the supervisor and inject the descriptor.
 ///
 /// `path_addr` is where the path string lives in the tracee, for the
@@ -562,39 +697,34 @@ fn do_open(r: &Req, dirfd: i32, path: &[u8], path_addr: u64, flags: i64, mode: i
     if flags & libc::O_PATH as i64 != 0 && r.ctx.no_ptrace {
         return direct::do_open_path(r, dirfd, path, path_addr, flags);
     }
+    refuse_directory_name(r, dirfd, path, flags)?;
     let o_excl_create = flags & libc::O_CREAT as i64 != 0 && flags & libc::O_EXCL as i64 != 0;
     let deref = flags & libc::O_NOFOLLOW as i64 == 0 && !o_excl_create;
     let cloexec = flags & libc::O_CLOEXEC as i64 != 0;
     retrying(|| {
         let resolved = r.translate(dirfd, path, deref)?;
         r.valid()?;
-        if flags & WRITE_INTENT != 0 {
-            r.check_writable(&resolved)?;
-        }
-        if is_fifo(&resolved) && flags & libc::O_NONBLOCK as i64 == 0 {
-            // The tracee waits on the FIFO for the other end itself, never this worker: on its
-            // own path where that is the host's, else through an alias of the host's.
-            if resolved.host == path {
-                return Ok(Outcome::Continue);
-            }
-            if !r.ctx.no_ptrace && flags & libc::O_ACCMODE as i64 != libc::O_RDWR as i64 {
-                return direct::open_fifo_waiting(r, &resolved, flags as i32);
-            }
-            if let Ok(outcome) = direct::open_fifo_in_tracee(r, path, path_addr, &resolved.host, !deref) {
-                return Ok(outcome);
-            }
-        }
+        let flags = match prepare_open(r, &resolved, path, Some(path_addr), flags, deref)? {
+            Opening::Here(flags) => flags,
+            Opening::Answered(outcome) => return Ok(outcome),
+        };
         let (dfd, c, nofollow) = resolved.at(!deref)?;
-        let host_flags =
-            (flags & !(libc::O_NOFOLLOW as i64)) | libc::O_CLOEXEC as i64 | nofollow_open_flag(nofollow);
-        let mode = if creates(flags) { created_mode(r, dfd, mode) } else { 0 };
+        // A terminal the supervisor opens is never to become its own controlling one.
+        let host_flags = (flags & !(libc::O_NOFOLLOW as i64))
+            | (libc::O_CLOEXEC | libc::O_NOCTTY) as i64
+            | nofollow_open_flag(nofollow);
+        let mode = if creates(flags) {
+            created_mode(r, dfd, mode)
+        } else {
+            0
+        };
         let fd = match check(unsafe { libc::syscall(libc::SYS_openat, dfd, c.as_ptr(), host_flags, mode) }) {
             // A symlink where the walk followed none: swapped in since.
             Err(libc::ELOOP) if deref && resolved.pinned() => return Err(RETRY),
             rc => rc? as i32,
         };
         refuse_own_mem(r, &resolved.host, fd)?;
-        if flags & WRITE_INTENT == 0 {
+        if !writes(flags) {
             match fake_proc_file(r, &resolved.host, fd) {
                 Ok(Some(fake)) => {
                     unsafe { libc::close(fd) };
@@ -847,65 +977,87 @@ fn created_mode(r: &Req, parent: i32, mode: i64) -> i64 {
     if has_acl { mode } else { mode & !mask }
 }
 
-/// `openat2`: like `openat` with a `struct open_how`.
-fn do_openat2(r: &Req) -> Result<Outcome> {
-    let path = r.path(1)?;
-    let size = (r.arg(3) as usize).min(24);
-    let mut how = [0u8; 24];
-    if size > 0 {
-        how[..size].copy_from_slice(&r.read(r.arg(2), size)?);
+/// Reads the `struct open_how` of an `openat2`, a size the kernel takes.
+///
+/// # Returns
+/// Its flags, mode and `RESOLVE_*` bits.
+///
+/// # Errors
+/// `EINVAL` for one shorter than the first version, `E2BIG` for one with more in it than
+/// this version knows.
+fn open_how(r: &Req) -> Result<[u64; 3]> {
+    const VERSION_0: usize = 24;
+    let size = r.arg(3) as usize;
+    if size < VERSION_0 {
+        return Err(libc::EINVAL);
     }
-    let mut flags = r
-        .abi
-        .open_flags_to_host(u64::from_ne_bytes(how[0..8].try_into().unwrap()) as i64);
+    if size > 4096 {
+        return Err(libc::E2BIG);
+    }
+    let raw = r.read(r.arg(2), size)?;
+    if raw[VERSION_0..].iter().any(|&b| b != 0) {
+        return Err(libc::E2BIG);
+    }
+    Ok([0, 8, 16].map(|i| u64::from_ne_bytes(raw[i..i + 8].try_into().unwrap())))
+}
+
+/// `openat2`: like `openat` with a `struct open_how`.
+///
+/// What `RESOLVE_*` holds the lookup to is held to by the walk, in the guest's own
+/// namespace; the supervisor's open is left the mount crossing, and bits the kernel is to
+/// refuse.
+fn do_openat2(r: &Req) -> Result<Outcome> {
+    const SCOPED: u64 = libc::RESOLVE_BENEATH | libc::RESOLVE_IN_ROOT;
+    const WALKED: u64 = SCOPED | libc::RESOLVE_NO_SYMLINKS | libc::RESOLVE_NO_MAGICLINKS;
+    let path = r.path(1)?;
+    let [flags, mode, resolve] = open_how(r)?;
+    if resolve & SCOPED == SCOPED {
+        return Err(libc::EINVAL);
+    }
+    // Asks for an answer from the kernel's cache alone, which it may always decline.
+    if resolve & libc::RESOLVE_CACHED != 0 {
+        return Err(libc::EAGAIN);
+    }
+    let unknown = flags & !0xffff_ffff;
+    let mut flags = r.abi.open_flags_to_host((flags & 0xffff_ffff) as i64);
     let mut stands_in = false;
     if flags & libc::O_PATH as i64 != 0 {
         // An O_PATH descriptor cannot be injected; ENOSYS makes callers fall
         // back to openat(2), which the filter routes to the ptrace tier. A
         // restricted lookup has no openat(2) to fall back to, so a directory
         // is opened for reading instead, which names what is below it as well.
-        let restricted = how[16..24] != [0; 8];
-        if !restricted || flags & libc::O_DIRECTORY as i64 == 0 {
+        if resolve == 0 || flags & libc::O_DIRECTORY as i64 == 0 {
             return Err(libc::ENOSYS);
         }
         stands_in = true;
         flags &= !(libc::O_PATH as i64);
     }
+    refuse_directory_name(r, r.dirfd(0), &path, flags)?;
     let o_excl_create = flags & libc::O_CREAT as i64 != 0 && flags & libc::O_EXCL as i64 != 0;
     let deref = flags & libc::O_NOFOLLOW as i64 == 0 && !o_excl_create;
+    // A lookup the caller restricted keeps its own path, which an alias would take outside it.
+    let path_addr = (resolve == 0 && !stands_in).then(|| r.arg(1));
     retrying(|| {
-        let resolved = r.translate(r.dirfd(0), &path, deref)?;
+        let resolved = r.translate_within(r.dirfd(0), &path, deref, resolve)?;
         r.valid()?;
-        if flags & WRITE_INTENT != 0 {
-            r.check_writable(&resolved)?;
-        }
-        // As `do_open`: the tracee, not this worker, waits on a FIFO for its other end. A lookup
-        // the caller restricted keeps its own path, which an alias would take outside it.
-        let resolve = u64::from_ne_bytes(how[16..24].try_into().unwrap());
-        if is_fifo(&resolved) && flags & libc::O_NONBLOCK as i64 == 0 && resolve == 0 && !stands_in {
-            if resolved.host == path {
-                return Ok(Outcome::Continue);
-            }
-            if !r.ctx.no_ptrace && flags & libc::O_ACCMODE as i64 != libc::O_RDWR as i64 {
-                return direct::open_fifo_waiting(r, &resolved, flags as i32);
-            }
-            if let Ok(outcome) = direct::open_fifo_in_tracee(r, &path, r.arg(1), &resolved.host, !deref) {
-                return Ok(outcome);
-            }
-        }
+        let flags = match prepare_open(r, &resolved, &path, path_addr, flags, deref)? {
+            Opening::Here(flags) => flags,
+            Opening::Answered(outcome) => return Ok(outcome),
+        };
         let (dfd, c, nofollow) = resolved.at(!deref)?;
-        let mut how = how;
-        let host_flags = (flags & !(libc::O_NOFOLLOW as i64)) | nofollow_open_flag(nofollow);
-        how[0..8].copy_from_slice(&(host_flags as u64).to_ne_bytes());
-        if creates(flags) {
-            let mode = i64::from_ne_bytes(how[8..16].try_into().unwrap());
-            how[8..16].copy_from_slice(&created_mode(r, dfd, mode).to_ne_bytes());
-        }
+        let host_flags = (flags & !(libc::O_NOFOLLOW as i64))
+            | (libc::O_CLOEXEC | libc::O_NOCTTY) as i64
+            | nofollow_open_flag(nofollow);
+        let mode = if creates(flags) {
+            created_mode(r, dfd, mode as i64) as u64
+        } else {
+            mode
+        };
+        let mut limits = resolve & !WALKED;
         if resolved.is_mount_point() {
-            let resolve = u64::from_ne_bytes(how[16..24].try_into().unwrap());
-            let keep = resolve & !(libc::RESOLVE_NO_SYMLINKS | libc::RESOLVE_NO_MAGICLINKS);
-            how[16..24].copy_from_slice(&keep.to_ne_bytes());
+            limits &= !libc::RESOLVE_NO_XDEV;
         }
+        let how: [u64; 3] = [host_flags as u64 | unknown, mode, limits];
         let fd = match check(unsafe {
             libc::syscall(libc::SYS_openat2, dfd, c.as_ptr(), how.as_ptr(), 24usize)
         }) {
@@ -935,7 +1087,8 @@ fn do_stat(r: &Req, dirfd: i32, path: &[u8], buf: u64, flags: i64) -> Result<Out
         r.valid()?;
         let (dfd, c, nofollow) = resolved.at(!follow(flags))?;
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
-        let host_flags = flags & libc::AT_NO_AUTOMOUNT as i64 | nofollow_flag(nofollow);
+        let answered = libc::AT_SYMLINK_NOFOLLOW | libc::AT_EMPTY_PATH;
+        let host_flags = other_flags(flags, answered) | nofollow_flag(nofollow);
         check(unsafe {
             libc::syscall(
                 libc::SYS_newfstatat,
@@ -982,8 +1135,8 @@ fn do_statx(r: &Req) -> Result<Outcome> {
         r.valid()?;
         let (dfd, c, nofollow) = resolved.at(!follow(flags))?;
         let mut st = [0u8; 256];
-        let host_flags =
-            flags & !(libc::AT_EMPTY_PATH | libc::AT_SYMLINK_NOFOLLOW) as i64 | nofollow_flag(nofollow);
+        let answered = libc::AT_SYMLINK_NOFOLLOW | libc::AT_EMPTY_PATH;
+        let host_flags = other_flags(flags, answered) | nofollow_flag(nofollow);
         // The type is asked for as well, to tell a swapped-in symlink.
         check(unsafe {
             libc::syscall(
@@ -1022,6 +1175,9 @@ fn do_statfs(r: &Req) -> Result<Outcome> {
         let c = fd_path(&fd);
         let mut st: libc::statfs = unsafe { std::mem::zeroed() };
         check(unsafe { libc::syscall(libc::SYS_statfs, c.as_ptr(), &mut st as *mut libc::statfs) })?;
+        if r.check_writable(&resolved).is_err() {
+            crate::abi::statfs_set_read_only(&mut st);
+        }
         Ok(st)
     })?;
     match r.variant {
@@ -1047,9 +1203,19 @@ fn do_access(r: &Req, dirfd: i32, path: &[u8], mode: i64, flags: i64) -> Result<
     };
     r.valid()?;
     let (dfd, c, nofollow) = resolved.at(!follow(flags))?;
-    let host_flags = flags & libc::AT_EACCESS as i64 | nofollow_flag(nofollow);
-    let rc = check(unsafe { libc::syscall(libc::SYS_faccessat2, dfd, c.as_ptr(), mode, host_flags) });
-    Ok(Outcome::Value(rc))
+    let answered = libc::AT_SYMLINK_NOFOLLOW | libc::AT_EMPTY_PATH;
+    let host_flags = other_flags(flags, answered) | nofollow_flag(nofollow);
+    let rc = check(unsafe { libc::syscall(libc::SYS_faccessat2, dfd, c.as_ptr(), mode, host_flags) })?;
+    // A device or a FIFO is written to whatever its mount is.
+    if mode & libc::W_OK as i64 != 0
+        && let Err(e) = r.check_writable(&resolved)
+        && resolved
+            .mode_nofollow()
+            .is_ok_and(|m| matches!(m & libc::S_IFMT, libc::S_IFREG | libc::S_IFDIR | libc::S_IFLNK))
+    {
+        return Err(e);
+    }
+    Ok(Outcome::Value(Ok(rc)))
 }
 
 // ---- links and names ---------------------------------------------------------
@@ -1059,10 +1225,11 @@ fn do_access(r: &Req, dirfd: i32, path: &[u8], mode: i64, flags: i64) -> Result<
 /// An empty path names the link `dirfd` was opened on.  Where that is no
 /// link, the answer is `ENOENT`, as the kernel's is.
 fn do_readlink(r: &Req, dirfd: i32, path: &[u8], buf: u64, bufsiz: usize) -> Result<Outcome> {
-    let target = match direct::readlink_alias_fd(r, dirfd, path) {
-        Some(target) => target?,
-        None => readlink_by_path(r, dirfd, path)?,
-    };
+    if bufsiz as i32 <= 0 {
+        return Err(libc::EINVAL);
+    }
+    let bufsiz = bufsiz as i32 as usize;
+    let target = readlink_target(r, dirfd, path)?;
     let len = target.len().min(bufsiz);
     if len > 0 {
         r.write(buf, &target[..len])?;
@@ -1070,8 +1237,7 @@ fn do_readlink(r: &Req, dirfd: i32, path: &[u8], buf: u64, bufsiz: usize) -> Res
     Ok(Outcome::Value(Ok(len as i64)))
 }
 
-/// The target of the link `path` names, or `dirfd` was opened on for an
-/// empty path, read by its path.
+/// The target of the link `path` names, or `dirfd` was opened on for an empty path.
 ///
 /// # Arguments
 /// * `r` - The notification.
@@ -1080,37 +1246,36 @@ fn do_readlink(r: &Req, dirfd: i32, path: &[u8], buf: u64, bufsiz: usize) -> Res
 ///
 /// # Errors
 /// As the translation, or the errno of reading the link.
-fn readlink_by_path(r: &Req, dirfd: i32, path: &[u8]) -> Result<Vec<u8>> {
+fn readlink_target(r: &Req, dirfd: i32, path: &[u8]) -> Result<Vec<u8>> {
     let resolved = r.translate_or_dirfd(dirfd, path, false)?;
     r.valid()?;
     let read = || -> Result<Vec<u8>> {
-        let target = match &resolved.at {
-            crate::fs::canon::At::Child { parent, name } => readlinkat(parent, name),
-            // A mount point's host side is never a symlink.
-            crate::fs::canon::At::Object(_) => Err(libc::EINVAL),
-            crate::fs::canon::At::Path => read_link(&resolved.host),
-        };
-        target.map_err(|e| {
-            if e == libc::EINVAL && path.is_empty() {
-                libc::ENOENT
-            } else {
-                e
+        match &resolved.at {
+            At::Child { parent, name } => readlinkat(parent, name),
+            // Read from the link itself, whether or not its name still leads to it.
+            At::Object(fd) if path.is_empty() => {
+                readlinkat(fd, b"").map_err(|e| if e == libc::EINVAL { libc::ENOENT } else { e })
             }
-        })
+            // A directory walked to, or a mount point, whose host side is never a symlink.
+            At::Object(_) => Err(libc::EINVAL),
+            At::Path => read_link(&resolved.host),
+        }
     };
     let guest = lexical_clean(&resolved.guest);
-    let target = match proc_magic_link(&guest) {
+    if let Some(target) = own_proc_link(r.fs(), r.pid, &guest) {
+        return Ok(target);
+    }
+    Ok(match proc_magic_link(&guest) {
         Some((pid, true)) => match r.ctx.tracee(pid).exe_guest {
             Some(exe) => exe,
             None => detranslate_path(r.fs(), &read()?),
         },
         Some((pid, false)) => match r.fs().virtual_cwd(pid).filter(|_| guest.ends_with(b"/cwd")) {
-            Some(cwd) => cwd,
+            Some(cwd) => cwd.now(r.fs()).guest,
             None => detranslate_path(r.fs(), &read()?),
         },
         None => read()?,
-    };
-    Ok(target)
+    })
 }
 
 /// `getcwd`: the tracee's cwd as a guest path, NUL-terminated.
@@ -1418,10 +1583,10 @@ fn fake_ids_for_status(r: &Req, host: &[u8]) -> Option<crate::procs::Ids> {
 
 /// `mkdir`/`mkdirat`.
 fn do_mkdir(r: &Req, dirfd: i32, path: &[u8], mode: i64) -> Result<Outcome> {
-    let resolved = r.translate(dirfd, path, false)?;
+    let entry = r.entry(dirfd, path, [libc::EEXIST; 2])?;
     r.valid()?;
-    r.check_writable(&resolved)?;
-    let (dfd, c, _) = resolved.at(true)?;
+    r.check_creatable(&entry.resolved)?;
+    let (dfd, c) = entry.at()?;
     let mode = created_mode(r, dfd, mode);
     let rc = check(unsafe { libc::syscall(libc::SYS_mkdirat, dfd, c.as_ptr(), mode) });
     r.fs().flush_cache();
@@ -1431,13 +1596,18 @@ fn do_mkdir(r: &Req, dirfd: i32, path: &[u8], mode: i64) -> Result<Outcome> {
 /// `unlink`/`unlinkat`/`rmdir`.  A mount point of the view is busy, as a
 /// mount point is.
 fn do_unlink(r: &Req, dirfd: i32, path: &[u8], flags: i64) -> Result<Outcome> {
-    let resolved = r.translate(dirfd, path, false)?;
+    let dots = if flags & libc::AT_REMOVEDIR as i64 != 0 {
+        [libc::EINVAL, libc::ENOTEMPTY]
+    } else {
+        [libc::EISDIR; 2]
+    };
+    let entry = r.entry(dirfd, path, dots)?;
     r.valid()?;
-    r.check_writable(&resolved)?;
-    if resolved.is_mount_point() {
+    r.check_writable(&entry.resolved)?;
+    if entry.resolved.is_mount_point() {
         return Err(libc::EBUSY);
     }
-    let (dfd, c, _) = resolved.at(true)?;
+    let (dfd, c) = entry.at()?;
     let rc = check(unsafe { libc::syscall(libc::SYS_unlinkat, dfd, c.as_ptr(), flags) });
     r.fs().flush_cache();
     Ok(Outcome::Value(rc))
@@ -1446,16 +1616,27 @@ fn do_unlink(r: &Req, dirfd: i32, path: &[u8], flags: i64) -> Result<Outcome> {
 /// `rename`/`renameat`/`renameat2`.  A mount point of the view is busy, as a
 /// mount point is.
 fn do_rename(r: &Req, olddirfd: i32, old: &[u8], newdirfd: i32, new: &[u8], flags: i64) -> Result<Outcome> {
-    let from = r.translate(olddirfd, old, false)?;
-    let to = r.translate(newdirfd, new, false)?;
+    // Both directories are looked up before a name in either is judged.
+    let from = r.entry(olddirfd, old, [libc::EBUSY; 2]);
+    if let Err(e) = from
+        && e != libc::EBUSY
+    {
+        return Err(e);
+    }
+    let taken = flags & libc::RENAME_NOREPLACE as i64 != 0;
+    let to = r.entry(newdirfd, new, [if taken { libc::EEXIST } else { libc::EBUSY }; 2]);
+    let (from, to) = match (from, to) {
+        (_, Err(e)) if e != libc::EBUSY && e != libc::EEXIST => return Err(e),
+        (from, to) => (from?, to?),
+    };
     r.valid()?;
-    r.check_writable(&from)?;
-    r.check_writable(&to)?;
-    if from.is_mount_point() || to.is_mount_point() {
+    r.check_writable(&from.resolved)?;
+    r.check_writable(&to.resolved)?;
+    if from.resolved.is_mount_point() || to.resolved.is_mount_point() {
         return Err(libc::EBUSY);
     }
-    let (dfo, co, _) = from.at(true)?;
-    let (dfn, cn, _) = to.at(true)?;
+    let (dfo, co) = from.at()?;
+    let (dfn, cn) = to.at()?;
     let rc = check(unsafe { libc::syscall(libc::SYS_renameat2, dfo, co.as_ptr(), dfn, cn.as_ptr(), flags) });
     r.fs().flush_cache();
     Ok(Outcome::Value(rc))
@@ -1468,11 +1649,14 @@ fn do_link(r: &Req, olddirfd: i32, old: &[u8], newdirfd: i32, new: &[u8], flags:
     let from = if targets_fd(old, flags) {
         None
     } else {
-        Some(r.translate(olddirfd, old, flags & libc::AT_SYMLINK_FOLLOW as i64 != 0)?)
+        let from = r.translate(olddirfd, old, flags & libc::AT_SYMLINK_FOLLOW as i64 != 0)?;
+        // What is linked is looked up, and missed, before where it goes.
+        from.mode_nofollow()?;
+        Some(from)
     };
-    let to = r.translate(newdirfd, new, false)?;
+    let to = r.entry(newdirfd, new, [libc::EEXIST; 2])?;
     r.valid()?;
-    r.check_writable(&to)?;
+    r.check_creatable(&to.resolved)?;
     // A read-only binding is a mount of its own, which no link leaves: what it
     // holds would be writable by the new name.
     let held = match &from {
@@ -1502,7 +1686,8 @@ fn do_link(r: &Req, olddirfd: i32, old: &[u8], newdirfd: i32, new: &[u8], flags:
             (dfd, c, follow)
         }
     };
-    let (dfn, cn, _) = to.at(true)?;
+    let (dfn, cn) = to.at()?;
+    let host_flags = host_flags | other_flags(flags, libc::AT_SYMLINK_FOLLOW | libc::AT_EMPTY_PATH);
     let rc =
         check(unsafe { libc::syscall(libc::SYS_linkat, dfo, co.as_ptr(), dfn, cn.as_ptr(), host_flags) });
     r.fs().flush_cache();
@@ -1511,10 +1696,10 @@ fn do_link(r: &Req, olddirfd: i32, old: &[u8], newdirfd: i32, new: &[u8], flags:
 
 /// `symlink`/`symlinkat`: the target is stored verbatim, only the link path is translated.
 fn do_symlink(r: &Req, target: &[u8], newdirfd: i32, linkpath: &[u8]) -> Result<Outcome> {
-    let resolved = r.translate(newdirfd, linkpath, false)?;
+    let entry = r.entry(newdirfd, linkpath, [libc::EEXIST; 2])?;
     r.valid()?;
-    r.check_writable(&resolved)?;
-    let (dfd, cl, _) = resolved.at(true)?;
+    r.check_creatable(&entry.resolved)?;
+    let (dfd, cl) = entry.at()?;
     let ct = cstr(target)?;
     let rc = check(unsafe { libc::syscall(libc::SYS_symlinkat, ct.as_ptr(), dfd, cl.as_ptr()) });
     r.fs().flush_cache();
@@ -1542,7 +1727,7 @@ fn do_chmod(r: &Req, dirfd: i32, path: &[u8], mode: i64, flags: i64) -> Result<O
         }
         let c = fd_path(&fd);
         Ok(check(unsafe {
-            libc::syscall(SYS_FCHMODAT2_HOST, libc::AT_FDCWD, c.as_ptr(), mode, 0)
+            libc::syscall(libc::SYS_fchmodat, libc::AT_FDCWD, c.as_ptr(), mode)
         }))
     })?;
     Ok(Outcome::Value(rc))
@@ -1566,7 +1751,7 @@ fn do_chown(r: &Req, dirfd: i32, path: &[u8], uid: i64, gid: i64, flags: i64) ->
             c.as_ptr(),
             uid,
             gid,
-            nofollow_flag(nofollow),
+            other_flags(flags, libc::AT_SYMLINK_NOFOLLOW | libc::AT_EMPTY_PATH) | nofollow_flag(nofollow),
         )
     });
     Ok(Outcome::Value(forgive_as_root(r, rc)))
@@ -1596,10 +1781,10 @@ fn do_truncate(r: &Req) -> Result<Outcome> {
 
 /// `mknod`/`mknodat`.
 fn do_mknod(r: &Req, dirfd: i32, path: &[u8], mode: i64, dev: i64) -> Result<Outcome> {
-    let resolved = r.translate(dirfd, path, false)?;
+    let entry = r.entry(dirfd, path, [libc::EEXIST; 2])?;
     r.valid()?;
-    r.check_writable(&resolved)?;
-    let (dfd, c, _) = resolved.at(true)?;
+    r.check_creatable(&entry.resolved)?;
+    let (dfd, c) = entry.at()?;
     let mode = created_mode(r, dfd, mode);
     let rc = check(unsafe { libc::syscall(libc::SYS_mknodat, dfd, c.as_ptr(), mode, dev) });
     Ok(Outcome::Value(forgive_as_root(r, rc)))
@@ -1627,12 +1812,7 @@ fn do_utime(r: &Req) -> Result<Outcome> {
     };
     let resolved = r.translate(libc::AT_FDCWD, &path, true)?;
     r.valid()?;
-    Ok(Outcome::Value(host_utimensat(
-        r,
-        &resolved,
-        times.as_ref(),
-        false,
-    )))
+    Ok(Outcome::Value(host_utimensat(r, &resolved, times.as_ref(), 0)))
 }
 
 /// `utimes`/`futimesat`: `struct timeval[2]` to timespecs.
@@ -1641,12 +1821,7 @@ fn do_utimes(r: &Req, dirfd: i32, path_idx: usize, times_idx: usize) -> Result<O
     let times = timevals_to_timespecs(r, r.arg(times_idx))?;
     let resolved = r.translate(dirfd, &path, true)?;
     r.valid()?;
-    Ok(Outcome::Value(host_utimensat(
-        r,
-        &resolved,
-        times.as_ref(),
-        false,
-    )))
+    Ok(Outcome::Value(host_utimensat(r, &resolved, times.as_ref(), 0)))
 }
 
 /// `utimensat`.  A NULL path targets the descriptor itself and is passed through.
@@ -1670,7 +1845,7 @@ fn do_utimensat(r: &Req) -> Result<Outcome> {
         r,
         &resolved,
         times.as_ref(),
-        !follow(flags),
+        flags,
     )))
 }
 
@@ -1809,16 +1984,6 @@ fn do_inotify_add_watch(r: &Req) -> Result<Outcome> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn rewrites_proc_self() {
-        assert_eq!(rewrite_proc_self(b"/proc/self/exe", 42), b"/proc/42/exe".to_vec());
-        assert_eq!(rewrite_proc_self(b"/proc/selfish", 42), b"/proc/selfish".to_vec());
-        assert_eq!(
-            rewrite_proc_self(b"/proc/thread-self/stat", 7),
-            b"/proc/7/task/7/stat".to_vec()
-        );
-    }
 
     #[test]
     fn classifies_magic_links() {

@@ -2,7 +2,7 @@
 //! and the descriptors the path walk starts from.
 
 use crate::config::{Binding, Config, trim_slashes};
-use crate::procs::ProcTable;
+use crate::procs::{Cwd, ProcTable};
 use std::collections::HashMap;
 use std::ffi::CString;
 use std::os::fd::{FromRawFd, OwnedFd};
@@ -32,6 +32,8 @@ const DIR_CACHE_MAX: usize = 512;
 #[derive(Debug)]
 pub struct DirCache {
     entries: RwLock<HashMap<CacheKey, Arc<OwnedFd>>>,
+    /// Counts the flushes: a directory opened before one is not recorded after it.
+    generation: AtomicU64,
     /// False when `PROOT_NO_PATH_CACHE` is set.
     enabled: bool,
 }
@@ -41,6 +43,7 @@ impl DirCache {
     pub fn new() -> DirCache {
         DirCache {
             entries: RwLock::new(HashMap::new()),
+            generation: AtomicU64::new(0),
             enabled: std::env::var_os("PROOT_NO_PATH_CACHE").is_none(),
         }
     }
@@ -54,6 +57,7 @@ impl DirCache {
     /// it pinned.
     pub fn flush(&self) {
         if let Ok(mut c) = self.entries.write() {
+            self.generation.fetch_add(1, Ordering::Release);
             c.clear();
         }
     }
@@ -258,16 +262,27 @@ impl Fs {
             .and_then(|c| c.get(&(self.id, guest.to_vec())).cloned())
     }
 
-    /// Records the directory `guest` resolved to in this view.
+    /// The directory cache's generation, for [`Fs::cache_put`]: read before the walk.
+    pub fn cache_generation(&self) -> u64 {
+        self.cache.generation.load(Ordering::Acquire)
+    }
+
+    /// Records the directory `guest` resolved to in this view, unless the cache was flushed
+    /// since the walk began: the call that flushed it may have moved the directory away
+    /// after the walk opened it.
     ///
     /// # Arguments
     /// * `guest` - Canonical absolute guest path.
     /// * `fd` - Its `O_PATH` descriptor.
-    pub fn cache_put(&self, guest: &[u8], fd: Arc<OwnedFd>) {
+    /// * `seen` - [`Fs::cache_generation`] when the walk began.
+    pub fn cache_put(&self, guest: &[u8], fd: Arc<OwnedFd>, seen: u64) {
         if !self.cache.enabled {
             return;
         }
         if let Ok(mut c) = self.cache.entries.write() {
+            if self.cache_generation() != seen {
+                return;
+            }
             if c.len() >= DIR_CACHE_MAX {
                 c.clear();
             }
@@ -339,7 +354,7 @@ impl Fs {
     ///
     /// # Arguments
     /// * `tid` - Thread or process id.
-    pub fn virtual_cwd(&self, tid: i32) -> Option<Vec<u8>> {
+    pub fn virtual_cwd(&self, tid: i32) -> Option<Cwd> {
         if self.procs.lazy {
             self.procs.cwd_of(tid)
         } else {

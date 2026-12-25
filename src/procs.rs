@@ -16,9 +16,12 @@
 //! re-read from `/proc` once a second, which keeps a reused id from naming
 //! the wrong process for longer than that.
 
+use crate::fs::canon::fd_path;
+use crate::fs::translate::{Base, detranslate_path, read_link, split_deleted};
 use crate::state::View;
 use crate::sys::{Result, errno};
 use std::collections::{HashMap, VecDeque};
+use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -47,6 +50,55 @@ pub struct Ids {
     pub fsgid: u32,
 }
 
+/// A process's working directory where the kernel's own is pinned elsewhere (no ptrace).
+#[derive(Clone, Debug, Default)]
+pub struct Cwd {
+    /// Its canonical guest path when the process entered it.
+    pub guest: Vec<u8>,
+    /// The directory, held open, and its host path at that time.
+    pub dir: Option<(Arc<OwnedFd>, Vec<u8>)>,
+}
+
+impl Cwd {
+    /// A working directory held open, so that it is followed where it is moved to.
+    ///
+    /// # Arguments
+    /// * `guest` - Canonical guest path.
+    /// * `dir` - `O_PATH` descriptor of the directory.
+    pub fn held(guest: Vec<u8>, dir: Arc<OwnedFd>) -> Cwd {
+        let host = read_link(fd_path(&dir).as_bytes()).ok();
+        Cwd {
+            guest,
+            dir: host.map(|h| (dir, h)),
+        }
+    }
+
+    /// Where the directory is now.
+    ///
+    /// # Arguments
+    /// * `fs` - The process's filesystem view.
+    pub fn now(&self, fs: &crate::fs::Fs) -> Base {
+        let Some((dir, entered)) = &self.dir else {
+            return Base {
+                guest: self.guest.clone(),
+                dir: None,
+                removed: false,
+            };
+        };
+        let link = read_link(fd_path(dir).as_bytes()).unwrap_or_else(|_| entered.clone());
+        let (host, removed) = split_deleted(link);
+        Base {
+            guest: if host == *entered {
+                self.guest.clone()
+            } else {
+                detranslate_path(fs, &host)
+            },
+            dir: Some(dir.clone()),
+            removed,
+        }
+    }
+}
+
 /// What the supervisor remembers about one tracee process.
 #[derive(Clone, Debug, Default)]
 pub struct TraceeInfo {
@@ -58,9 +110,9 @@ pub struct TraceeInfo {
     pub exe_guest: Option<Vec<u8>>,
     /// Host path actually executed, for diagnostics.
     pub exe_host: Option<Vec<u8>>,
-    /// Working directory as a canonical guest path, kept here without ptrace
-    /// (the kernel's own cwd is then pinned to the supervisor's alias directory).
-    pub cwd: Option<Vec<u8>>,
+    /// Working directory, kept here without ptrace (the kernel's own cwd is then
+    /// pinned to the supervisor's alias directory).
+    pub cwd: Option<Cwd>,
     /// The process this one was `vfork`ed from and still shares memory with,
     /// until it execs; a rewritten exec path then has to be restored there.
     pub vfork_parent: Option<i32>,
@@ -319,12 +371,12 @@ impl ProcTable {
     }
 
     /// The virtual working directory of the process of `tid` (no ptrace).
-    pub fn cwd_of(&self, tid: i32) -> Option<Vec<u8>> {
+    pub fn cwd_of(&self, tid: i32) -> Option<Cwd> {
         self.info(tid).cwd
     }
 
     /// Replaces the virtual working directory of the process of `tid`.
-    pub fn set_cwd(&self, tid: i32, cwd: Vec<u8>) {
+    pub fn set_cwd(&self, tid: i32, cwd: Cwd) {
         self.update(tid, |t| t.cwd = Some(cwd));
     }
 
@@ -692,22 +744,27 @@ mod tests {
         let me = std::process::id() as i32;
         let (_, parent) = read_status(me).unwrap();
         let t = ProcTable::new(true);
+        let at = |guest: &str| Cwd {
+            guest: guest.into(),
+            dir: None,
+        };
+        let path = |cwd: Option<Cwd>| cwd.map(|c| String::from_utf8(c.guest).unwrap());
         t.register_root(
             parent,
             TraceeInfo {
-                cwd: Some(b"/start".to_vec()),
+                cwd: Some(at("/start")),
                 ..Default::default()
             },
         );
-        assert_eq!(t.cwd_of(me), Some(b"/start".to_vec()));
+        assert_eq!(path(t.cwd_of(me)).as_deref(), Some("/start"));
         t.forked(me, false);
-        t.set_cwd(me, b"/later".to_vec());
+        t.set_cwd(me, at("/later"));
         let snapshot = t.forks.lock().unwrap().get(&me).and_then(|q| q.front().cloned());
-        assert_eq!(snapshot.and_then(|s| s.cwd), Some(b"/start".to_vec()));
-        assert_eq!(t.cwd_of(me), Some(b"/later".to_vec()));
+        assert_eq!(path(snapshot.and_then(|s| s.cwd)).as_deref(), Some("/start"));
+        assert_eq!(path(t.cwd_of(me)).as_deref(), Some("/later"));
         t.forget(me);
         let orphan = t.orphans.lock().unwrap().front().cloned();
-        assert_eq!(orphan.and_then(|(_, s)| s.cwd), Some(b"/start".to_vec()));
+        assert_eq!(path(orphan.and_then(|(_, s)| s.cwd)).as_deref(), Some("/start"));
     }
 
     /// An orphan takes the snapshot of the fork its start time matches, any of several of one

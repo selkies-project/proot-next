@@ -173,7 +173,8 @@ change registers, only answer, continue, or install a descriptor, so
 * Without fork events, `procs.rs` discovers a process at its first
   notification and copies its parent's state from `/proc`.  `clone` and
   relatives are notified only to queue a snapshot of the parent for the
-  child, and a parent that exits first leaves its snapshots to an orphan
+  child; the forking thread's next fork or change of state settles it, with the
+  child or without one that is already gone, and a parent that exits first leaves its snapshots to an orphan
   list, so a daemon's double fork inherits the right cwd.  Exits come from
   pidfds polled by a reaper thread.  Thread-to-process mappings are cached
   for a second.
@@ -492,7 +493,8 @@ on by name to the binding's own descriptor, as PRoot resolves it lexically.
 
 The directory cache (`DirCache`) holds the `O_PATH` descriptors of canonical
 guest directories already walked, keyed by view, capped at 512 descriptors
-and flushed on every syscall that may replace a directory.  A lookup through
+and flushed on every syscall that may replace a directory; a walk that began
+before a flush records nothing after it.  A lookup through
 a cached entry lands in the directory the entry pinned, whatever the name
 points to now, so the stale answer a change made outside proot-next can give
 is that directory, never a path the kernel walks.  Without the cache
@@ -511,9 +513,24 @@ the final name during a `connect` is followed.  There a guest racing its own
 call lands where its symlink points, which reaches nothing its user cannot
 reach already, and the README says so: proot-next confines paths, as PRoot
 does, and is no boundary against a guest working against it.
-`fs/translate.rs` resolves `dirfd`-relative paths by reading the
-descriptor's path from `/proc/<pid>/fd` and detranslating it, then walks the
-joined guest path.
+A relative path is walked from the directory itself, opened through
+`/proc/<pid>/fd` or `/proc/<pid>/cwd` (`fs::translate::base_dir`); the link's
+path, detranslated, only tells where in the guest that is, for the bindings
+below it and for `..`.  A directory that was moved, removed or closed off by
+its parents' modes since it was opened thus answers as the kernel's does.
+Without ptrace the process table holds the working directory open.
+
+A slash after the last component asks for a directory: a lookup walks it as
+`name/.`, and a call that makes, removes or renames the entry passes the slash
+on to the kernel (`fs::canon::Entry`).  A last component of `.` or `..` names no
+entry, and those calls answer it themselves.  `openat2`'s `RESOLVE_*` limits are
+kept by the walk, since the kernel sees one component of it at a time.
+
+What a call creates gets the mode the tracee's umask leaves, read from
+`/proc/<tid>/status`; the supervisor's own umask is 0 from the first fork on.
+A device or a FIFO whose host path is the one the tracee passed is opened by
+the tracee itself: a terminal becomes the controlling one of the session that
+opens it, and `/dev/tty` is the opener's.
 
 ## Mount points
 
@@ -658,14 +675,16 @@ lookups.
 ## Known gaps
 
 * Hosts: x86_64 (x86_64 + i386 tracees) and aarch64 (aarch64 + 32-bit ARM
-  tracees).  x32 gets `ENOSYS`.  Of the i386 `socketcall` multiplexer only
-  `bind` and `connect` are translated; `sendto`/`sendmsg` with a unix
-  address are not.
+  tracees).  x32 gets `ENOSYS`.
+* `sendto`, `sendmsg` and `sendmmsg` to a unix address with a path (a
+  datagram to `systemd`'s notification socket, say) reach the host's path:
+  the address is in memory, where the filter cannot see it, and stopping every
+  `sendmsg` would cost each Wayland, X11 and D-Bus message.
+* `getsockname` and `getpeername` name a unix socket by its host path, or by
+  the supervisor's descriptor it was bound through.
 * No link2symlink, no qemu, no sysvipc/ashmem extensions.
-* Errors from the trace tier surface as `ENOSYS` (no exit stop to set errno);
-  missing files are passed through so the kernel reports `ENOENT` itself.
-* `AT_EMPTY_PATH` operations pass through to the kernel on the host fd (correct
-  by construction, but untranslated).
+* A lookup does not ask for search permission on a directory it leaves by
+  `..`.
 * A mount point left by a supervisor that was killed stays on a filesystem
   without user extended attributes; elsewhere the next launch removes it.
 * Kernel-level `/proc/<pid>/exe` names the loader alias; `readlink` is

@@ -38,9 +38,10 @@ use crate::exec::nested::EnvSource;
 use crate::exec::shim::Trapped;
 use crate::exec::{self, ExecPlan, shim};
 use crate::fs::canon::{RETRY, Resolved};
-use crate::fs::translate::{guest_dirfd_path, guest_fd_path, read_link, strip_deleted};
+use crate::fs::translate::{guest_dirfd_path, read_link, strip_deleted};
 use crate::guest_stub::layout;
 use crate::note;
+use crate::procs::Cwd;
 use crate::seccomp::notify::{addfd, addfd_at, reply, reply_continue, reply_fd, still_valid};
 use crate::state::Ctx;
 use crate::sys::{Result, check, errno};
@@ -92,7 +93,7 @@ pub fn dispatch(r: &Req, nr: i64) -> Option<Result<Outcome>> {
         EXECVE => do_execve(r, false),
         EXECVEAT => do_execve(r, true),
         CHDIR => r.path(0).and_then(|p| set_cwd(r, libc::AT_FDCWD, &p)),
-        FCHDIR => guest_fd_path(r.fs(), r.pid, r.arg(0) as i32).and_then(|p| set_cwd(r, libc::AT_FDCWD, &p)),
+        FCHDIR => set_cwd(r, r.arg(0) as i32, b"."),
         CHROOT => do_chroot(r),
         CONNECT => do_sockaddr(r, r.arg(0) as i32, r.arg(1), r.arg(2) as usize, true),
         BIND => do_sockaddr(r, r.arg(0) as i32, r.arg(1), r.arg(2) as usize, false),
@@ -539,7 +540,7 @@ fn open_host(host: &[u8], flags: i32) -> Result<i32> {
 
 /// Moves the virtual working directory to `path`, with `chdir`'s own checks.
 fn set_cwd(r: &Req, dirfd: i32, path: &[u8]) -> Result<Outcome> {
-    let guest = retry(|| {
+    let cwd = retry(|| {
         let resolved = r.translate(dirfd, path, true)?;
         let mode = resolved.mode_nofollow()?;
         if mode & libc::S_IFMT == libc::S_IFLNK && resolved.pinned() {
@@ -553,10 +554,11 @@ fn set_cwd(r: &Req, dirfd: i32, path: &[u8]) -> Result<Outcome> {
         if unsafe { libc::syscall(libc::SYS_faccessat2, dfd, c.as_ptr(), libc::X_OK, flags) } < 0 {
             return Err(errno());
         }
-        Ok(resolved.guest)
+        let (dir, _) = resolved.object(true)?;
+        Ok(Cwd::held(resolved.guest, dir))
     })?;
     r.valid()?;
-    r.ctx.procs.set_cwd(r.pid as i32, guest);
+    r.ctx.procs.set_cwd(r.pid as i32, cwd);
     Ok(Outcome::Value(Ok(0)))
 }
 
@@ -1341,71 +1343,6 @@ pub fn remove_staging() {
     }
 }
 
-/// Whether `host` lies in the alias directory or a staging directory.
-///
-/// # Arguments
-/// * `host` - A host path.
-fn under_alias(host: &[u8]) -> bool {
-    let within = |d: &[u8]| host.len() > d.len() && host.starts_with(d) && host[d.len()] == b'/';
-    shim::dir_bytes().is_some_and(|d| within(&d))
-        || STAGING
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|d| within(d.as_os_str().as_bytes()))
-}
-
-/// `readlinkat` with an empty path on a descriptor opened through a hard
-/// link alias: the answer comes from the descriptor's own inode, reopened
-/// through `/proc`, since the link it was opened by is gone by then and its
-/// name may stand for something else.
-///
-/// # Arguments
-/// * `r` - The notification.
-/// * `dirfd` - The descriptor.
-/// * `path` - The path argument.
-///
-/// # Returns
-/// `None` when the call is not such a read, which the caller serves by path.
-pub fn readlink_alias_fd(r: &Req, dirfd: i32, path: &[u8]) -> Option<Result<Vec<u8>>> {
-    if !r.ctx.no_ptrace || !path.is_empty() || dirfd < 0 {
-        return None;
-    }
-    let proc_link = format!("/proc/{}/fd/{}", r.pid, dirfd);
-    let host = strip_deleted(read_link(proc_link.as_bytes()).ok()?);
-    if !under_alias(&host) {
-        return None;
-    }
-    Some(readlink_reopened(&proc_link))
-}
-
-/// Reads the target of the symlink a `/proc/<pid>/fd/N` link leads to, by
-/// reopening it `O_PATH` here, which lands on that inode whether or not its
-/// name still exists.
-///
-/// # Arguments
-/// * `proc_link` - The `/proc` link.
-///
-/// # Errors
-/// The errno of the reopen, or `ENOENT` where the inode is no symlink, as
-/// the kernel answers an empty path on such a descriptor.
-fn readlink_reopened(proc_link: &str) -> Result<Vec<u8>> {
-    let c = CString::new(proc_link).map_err(|_| libc::EINVAL)?;
-    let fd = unsafe { libc::open(c.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
-    if fd < 0 {
-        return Err(errno());
-    }
-    let mut buf = vec![0u8; libc::PATH_MAX as usize];
-    let n = unsafe { libc::readlinkat(fd, c"".as_ptr(), buf.as_mut_ptr() as *mut libc::c_char, buf.len()) };
-    let e = errno();
-    unsafe { libc::close(fd) };
-    if n < 0 {
-        return Err(if e == libc::EINVAL { libc::ENOENT } else { e });
-    }
-    buf.truncate(n as usize);
-    Ok(buf)
-}
-
 /// Replaces a path the guest stub staged with its host path and lets the
 /// syscall continue on it.
 ///
@@ -1646,8 +1583,6 @@ mod tests {
             std::fs::symlink_metadata(&staged).unwrap(),
         );
         assert_eq!((got.dev(), got.ino()), (want.dev(), want.ino()));
-        assert!(under_alias(staged.as_os_str().as_bytes()));
-        assert!(!under_alias(host));
         assert_eq!(stage_hard_link(host, name, &[]), Some(staged.clone()));
         remove_staging();
         assert!(!stage_dir.exists());
