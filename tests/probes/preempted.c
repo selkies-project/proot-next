@@ -45,6 +45,10 @@ static void next(int sig) {
 static void look(int i) {
     struct stat st;
     char text[256];
+    sigset_t alrm;
+    sigemptyset(&alrm);
+    sigaddset(&alrm, SIGALRM);
+    pthread_sigmask(SIG_UNBLOCK, &alrm, NULL);
     while (!over) {
         memset(&st, 0, sizeof st);
         wrong[0] += stat(path[i], &st) != 0 || st.st_ino != inode[i];
@@ -70,7 +74,10 @@ static void *run(void *unused) {
         context[i].uc_stack.ss_sp = stacks + (size_t)(i * 5 % THREADS) * STACK;
         context[i].uc_stack.ss_size = STACK;
         makecontext(&context[i], (void (*)(void))look, 1, i);
+        /* A switch sets the mask before the stack: a signal in between would save this context over
+         * the one being taken up. */
         sigemptyset(&context[i].uc_sigmask);
+        sigaddset(&context[i].uc_sigmask, SIGALRM);
     }
     sigemptyset(&alrm);
     sigaddset(&alrm, SIGALRM);
