@@ -277,7 +277,7 @@ static void bad_pointers(void) {
     struct stat st;
     long page = sysconf(_SC_PAGESIZE);
     char *area = mmap(NULL, 3 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    char *hole = area + page, *constant = area + 2 * page, *bad = (char *)8;
+    char *hole = area + page, *constant = area + 2 * page, *bad = (char *)8, *low = (char *)1;
     char *args[] = {"x", bad, NULL}, *good[] = {"x", NULL};
     munmap(hole, page);
     mprotect(constant, page, PROT_READ);
@@ -289,6 +289,10 @@ static void bad_pointers(void) {
         CHECK(name, rc_ == -1 && errno == EFAULT, "%ld", rc_);                                     \
     } while (0)
     REFUSED("bad-path", syscall(SYS_openat, AT_FDCWD, bad, O_RDONLY));
+    REFUSED("low-path", syscall(SYS_openat, AT_FDCWD, low, O_RDONLY));
+    REFUSED("low-connect", syscall(SYS_connect, 0, low, 16));
+    REFUSED("low-set", syscall(SYS_rt_sigprocmask, -1, low, NULL, 8));
+    REFUSED("low-exec-vector", execve("/bin/true", (char **)low, environ));
     REFUSED("bad-path-high", syscall(SYS_openat, AT_FDCWD, -1L, O_RDONLY));
     memcpy(tail, file, strlen(file) + 1);
     CHECK("path-before-a-hole", access(tail, F_OK) == 0, "refused");

@@ -1238,7 +1238,8 @@ impl Reader {
         if page == self.page {
             return true;
         }
-        let set = addr & !(SIGSET_SIZE - 1);
+        // Not the first of the page: there is no set where its address is NULL.
+        let set = page + SIGSET_SIZE;
         let ok = sys(
             libc::SYS_rt_sigprocmask as isize,
             [usize::MAX, set, 0, SIGSET_SIZE, 0, 0],
