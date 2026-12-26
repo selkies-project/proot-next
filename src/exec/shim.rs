@@ -342,22 +342,31 @@ pub fn write_record(tgid: i32, plan: &ExecPlan, trapped: Option<&Trapped>) -> Re
             rec.text(b'p', path);
         }
     }
-    // In one step: of threads that exec at once, one may have its trampoline read the record while
-    // the call of another writes its own.
-    static WRITTEN: AtomicU64 = AtomicU64::new(0);
-    let n = WRITTEN.fetch_add(1, Ordering::Relaxed);
-    let whole = dir.join(format!("r{tgid}.{n}"));
-    let written = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&whole)
-        .and_then(|mut f| f.write_all(&rec.bytes))
-        .and_then(|()| std::fs::rename(&whole, dir.join(format!("r{tgid}"))));
-    written.map_err(|e| {
-        let _ = std::fs::remove_file(&whole);
-        e.raw_os_error().unwrap_or(libc::EIO)
-    })
+    // The caller has the turn of its process, so no trampoline is about to read a new record.  One
+    // that is there was left by an exec that failed, or takes long: it is replaced in one step.
+    let record = dir.join(format!("r{tgid}"));
+    let write = |path: &Path| {
+        let new = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path);
+        new.and_then(|mut f| {
+            f.write_all(&rec.bytes).inspect_err(|_| {
+                let _ = std::fs::remove_file(path);
+            })
+        })
+    };
+    let written = match write(&record) {
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            static WRITTEN: AtomicU64 = AtomicU64::new(0);
+            let n = WRITTEN.fetch_add(1, Ordering::Relaxed);
+            let whole = dir.join(format!("r{tgid}.{n}"));
+            write(&whole).and_then(|()| std::fs::rename(&whole, &record))
+        }
+        written => written,
+    };
+    written.map_err(|e| e.raw_os_error().unwrap_or(libc::EIO))
 }
 
 /// What a record carries in the guest-stub restricted mode.

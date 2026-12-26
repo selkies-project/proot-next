@@ -331,7 +331,11 @@ impl ProcTable {
         {
             return *tgid;
         }
-        let tgid = read_status(tid).map(|(t, _)| t).unwrap_or(tid);
+        let tgid = if leads(tid) {
+            tid
+        } else {
+            read_status(tid).map_or(tid, |(tgid, _)| tgid)
+        };
         self.tids.write().unwrap().insert(tid, (tgid, Instant::now()));
         tgid
     }
@@ -1204,6 +1208,13 @@ fn ticks(time: Duration) -> u64 {
 fn start_ticks(pid: i32) -> Option<u64> {
     let s = crate::sys::proc_text(format!("/proc/{pid}/stat")).ok()?;
     s[s.rfind(')')? + 2..].split(' ').nth(19)?.parse().ok()
+}
+
+/// Whether thread `tid` is its process's first, whose id the process has: most that ask are, and
+/// `/proc/<tid>/status` takes ten times as long to read.
+fn leads(tid: i32) -> bool {
+    let rc = unsafe { libc::syscall(libc::SYS_tgkill, tid, tid, 0) };
+    rc == 0 || errno() == libc::EPERM
 }
 
 /// `(Tgid, PPid)` of a thread from `/proc/<tid>/status`.
