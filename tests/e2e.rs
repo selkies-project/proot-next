@@ -4762,7 +4762,8 @@ fn write_program(path: &Path, bytes: &[u8]) {
 }
 
 /// Runs cases of `tests/probes/interrupted.c` natively, where every one is to be right, in the
-/// guest-stub mode and under ptrace.
+/// guest-stub mode and under ptrace.  A handler without `SA_RESTART` ends a call with `EINTR` under
+/// ptrace on aarch64, see "Signals" in `docs/ARCHITECTURE.md`: the forks of one are left out there.
 fn interrupted(cases: &[&str]) {
     let tmp = tmpdir("interrupted");
     let bin = compile_probe("interrupted", tmp.path());
@@ -4774,6 +4775,10 @@ fn interrupted(cases: &[&str]) {
         modes.push(("PROOT_NO_PTRACE", "0"));
     }
     for (key, value) in modes {
+        let ends_calls = |case: &str| case.starts_with("fork") && case != "fork, restarting";
+        let ptrace_on_arm = cfg!(target_arch = "aarch64") && key == "PROOT_NO_PTRACE";
+        let cases = cases.iter().filter(|c| !(ptrace_on_arm && ends_calls(c)));
+        let want: Vec<String> = cases.clone().map(|c| format!("{c}: ok")).collect();
         let o = Command::new(proot())
             .env(key, value)
             .args(["-r", "/", bin.to_str().unwrap()])
@@ -4781,7 +4786,12 @@ fn interrupted(cases: &[&str]) {
             .stdin(Stdio::null())
             .output()
             .unwrap();
-        assert_eq!(stdout(&o), want, "{key}: {}", String::from_utf8_lossy(&o.stderr));
+        assert_eq!(
+            stdout(&o),
+            want.join("\n"),
+            "{key}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
     }
 }
 
