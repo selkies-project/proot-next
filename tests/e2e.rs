@@ -18,7 +18,6 @@ use std::io::Write;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 fn proot() -> PathBuf {
@@ -377,6 +376,7 @@ fn breakpoint_is_resumed_like_a_debugger_would() {
 #[test]
 #[cfg(target_arch = "x86_64")]
 fn int3_probe() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     if std::env::var_os("PROOT_E2E_INT3").is_none() {
         return;
     }
