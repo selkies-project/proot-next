@@ -1222,8 +1222,9 @@ fn bwrap_dev_is_a_directory_of_its_own() {
     let script = r#"
 echo host > /dev/shm/$$.pn; trap "rm /dev/shm/$$.pn" EXIT
 $B $S --dev /dev sh -c 'ls /dev; echo x > /dev/null; head -c 2 /dev/zero | wc -c; ls /dev/shm; echo own > /dev/shm/own; cat /dev/shm/own; echo out > /dev/stdout'
-$B $S --dev /dev python3 -c 'import os, pty
-a, b = pty.openpty(); os.write(b, b"pty"); print(os.read(a, 9).decode(), os.ttyname(b) == os.ptsname(a))'
+$B $S --dev /dev python3 -c 'import ctypes, os, pty
+name = ctypes.CDLL(None).ptsname; name.restype = ctypes.c_char_p
+a, b = pty.openpty(); os.write(b, b"pty"); print(os.read(a, 9).decode(), os.ttyname(b).encode() == name(a))'
 $B --ro-bind / / --dev /dev --dev-bind /dev/full /dev/mine sh -c 'LC_ALL=C head -c 1 /dev/zero > /dev/mine' 2>&1 | grep -o 'No space.*'
 "#;
     let want = "core\nfd\nfull\nnull\nptmx\npts\nrandom\nshm\nstderr\nstdin\nstdout\ntty\nurandom\nzero\n\
