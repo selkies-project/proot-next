@@ -41,7 +41,8 @@ int main(int argc, char **argv) {
     long ended[CALLS] = {0}, made = 0;
     struct stat st;
     umask(027);
-    for (double end = now() + 1; now() < end; made++) {
+    /* At least twenty rounds, however busy the machine is. */
+    for (double end = now() + 1; now() < end || (made < 20 && now() < end + 20); made++) {
         for (int i = 0; i < 3; i++) {
             pid_t pid = fork();
             if (pid == 0) {
