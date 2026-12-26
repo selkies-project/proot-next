@@ -1769,6 +1769,18 @@ fn a_process_a_path_names_is_left_alone() {
     assert_eq!(stdout(&o), format!("{}\nsleep 60 in", exe.display()), "{err}");
 }
 
+/// The answer of `tests/probes/execcases.c` without the number of its process, by which it names
+/// the file it makes in `/dev/shm`: the name shows where programs may be run from there.
+fn numberless(answer: &str) -> String {
+    let mut parts = answer.split("/dev/shm/execcases-");
+    let mut out = parts.next().unwrap_or_default().to_string();
+    for part in parts {
+        out.push_str("/dev/shm/execcases-N");
+        out.push_str(part.trim_start_matches(|c: char| c.is_ascii_digit()));
+    }
+    out
+}
+
 /// Runs cases of `tests/probes/execcases.c` natively and in every mode, and compares.
 ///
 /// # Arguments
@@ -1784,7 +1796,7 @@ fn exec_cases(cases: &[&str], native: &str) {
         dir
     };
     let mut cmd = Command::new(&bin);
-    let want = stdout(&cmd.arg(empty("0")).args(cases).output().unwrap());
+    let want = numberless(&stdout(&cmd.arg(empty("0")).args(cases).output().unwrap()));
     assert!(want.contains(native), "natively: {want}");
     for (dir, mode, run) in [
         ("1", "default", run as fn(&[&str]) -> Output),
@@ -1798,6 +1810,7 @@ fn exec_cases(cases: &[&str], native: &str) {
         args.extend_from_slice(cases);
         let o = run(&args);
         let got = stdout(&o).replace(dir.to_str().unwrap(), d.join("0").to_str().unwrap());
+        let got = numberless(&got);
         for (want, got) in want.lines().zip(got.lines()) {
             assert_eq!(got, want, "{mode}");
         }
