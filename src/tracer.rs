@@ -156,7 +156,7 @@ pub fn run(ctx: &Arc<Ctx>, root: i32) -> i32 {
                 // nothing yet: one that is not the object the view resolved for
                 // the exec, a parent swapped since, is killed here.
                 let former = ptrace::geteventmsg(pid).map_or(pid, |former| former as i32);
-                execs.done(ctx, pid, former);
+                let expected = execs.done(ctx, pid, former);
                 moved.remove(&pid);
                 if former != pid {
                     ctx.forget(former);
@@ -164,15 +164,10 @@ pub fn run(ctx: &Arc<Ctx>, root: i32) -> i32 {
                     moved.remove(&former);
                     tracees.insert(pid);
                 }
-                let expected = ctx.procs.take_exec_expectation(pid);
-                if expected != crate::procs::ExecExpect::Any {
-                    let loaded = std::fs::metadata(format!("/proc/{pid}/exe"))
-                        .map(|m| {
-                            use std::os::unix::fs::MetadataExt;
-                            (m.dev(), m.ino())
-                        })
-                        .ok();
-                    if expected != crate::procs::ExecExpect::Object(loaded.unwrap_or_default()) {
+                if let Some(expected) = expected {
+                    use std::os::unix::fs::MetadataExt;
+                    let loaded = std::fs::metadata(format!("/proc/{pid}/exe"));
+                    if loaded.map_or((0, 0), |m| (m.dev(), m.ino())) != expected {
                         note!(
                             ctx,
                             1,
@@ -456,12 +451,17 @@ impl Execs {
     }
 
     /// Ends the exec of process `pid`, made by its thread `former`.
-    fn done(&mut self, ctx: &Ctx, pid: i32, former: i32) {
-        if let Some(exe) = self.loading.remove(&former) {
-            exe.record(ctx, pid);
-        }
+    ///
+    /// # Returns
+    /// The device and inode of the object it was to load, where that is known.  Other threads may
+    /// have had execs of their own under way.
+    fn done(&mut self, ctx: &Ctx, pid: i32, former: i32) -> Option<(u64, u64)> {
+        let exe = self.loading.remove(&former);
         self.gone(former);
         self.gone(pid);
+        let expected = exe.as_ref()?.identity;
+        exe?.record(ctx, pid);
+        expected
     }
 
     /// Forgets a thread or process that is gone, or whose memory an exec replaced.

@@ -156,8 +156,6 @@ pub struct TraceeInfo {
     /// On a fork snapshot, the boot clock's tick of the fork, which the child's start time in
     /// `/proc` matches: what attributes the snapshot to a child whose parent exited first.
     pub forked_at: Option<u64>,
-    /// What the exec under way may load, checked at its ptrace exec stop.
-    pub exec_expect: ExecExpect,
     /// Set when the process cleared its dumpable flag with `prctl`, which the
     /// supervisor answers without doing; an exec resets it as the kernel
     /// resets the flag.
@@ -645,22 +643,6 @@ impl ProcTable {
         });
     }
 
-    /// Records what the exec thread `tid` makes may load (see `ExecPlan::identity`).
-    pub fn expect_exec(&self, tid: i32, identity: Option<(u64, u64)>) {
-        let expect = match identity {
-            Some(id) => ExecExpect::Object(id),
-            None => ExecExpect::Any,
-        };
-        self.update(tid, |t| t.exec_expect = expect);
-    }
-
-    /// What the exec of the process of `tid` could load, taken.
-    pub fn take_exec_expectation(&self, tid: i32) -> ExecExpect {
-        let mut found = ExecExpect::Any;
-        self.update(tid, |t| found = std::mem::take(&mut t.exec_expect));
-        found
-    }
-
     /// Where the string at `addr` of thread `tid`'s memory is counted in [`ProcTable::rewrites`]:
     /// under the process it was `vfork`ed from while it shares that one's memory.
     pub fn string_place(&self, tid: i32, addr: u64) -> Place {
@@ -1087,16 +1069,6 @@ impl TryInsert for HashMap<i32, TraceeInfo> {
         self.insert(key, value);
         true
     }
-}
-
-/// What an exec under way may load, as its plan found it.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub enum ExecExpect {
-    /// Whatever the kernel loads (no plan, or a format only `binfmt_misc` runs).
-    #[default]
-    Any,
-    /// The object of this device and inode.
-    Object((u64, u64)),
 }
 
 /// Which orphaned fork snapshot a process whose parent exited first takes.

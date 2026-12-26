@@ -471,6 +471,8 @@ pub struct Exe {
     host: Vec<u8>,
     /// The file, see [`ExecPlan::file`].
     file: Option<Arc<OwnedFd>>,
+    /// The device and inode of the object the kernel is to load, see [`ExecPlan::identity`].
+    pub identity: Option<(u64, u64)>,
 }
 
 impl Exe {
@@ -490,8 +492,6 @@ impl Exe {
 /// The errno of reading the tracee, or as [`plan`].
 pub fn handle_execve(ctx: &Ctx, regs: &Regs) -> Result<Answer> {
     let pid = regs.pid() as u32;
-    // What an earlier exec that failed expected is not this one's.
-    ctx.procs.expect_exec(pid as i32, None);
     let abi = regs.abi();
     let is_at = matches!(abi.to_canonical(regs.sysnum()), Some((EXECVEAT, _)));
     let ptr_size = abi.ptr_size();
@@ -525,12 +525,10 @@ pub fn handle_execve(ctx: &Ctx, regs: &Regs) -> Result<Answer> {
         guest: plan.guest_prog.clone(),
         host: plan.host_prog.clone(),
         file: plan.file.clone(),
+        // Checked at the exec stop where the kernel loads the plan's program itself; through the
+        // trampoline, which the kernel loads first, the trampoline checks it.
+        identity: plan.identity.filter(|_| plan.trampoline.is_none()),
     };
-    // Checked at the exec stop where the kernel loads the plan's program itself; through the
-    // trampoline, which the kernel loads first, the trampoline checks it.
-    if plan.trampoline.is_none() {
-        ctx.procs.expect_exec(pid as i32, plan.identity);
-    }
 
     // 3. What to materialize in the tracee, unless nothing changed.
     if !is_at && !plan.changed {
