@@ -35,7 +35,8 @@ static void raise_semaphore(void) {
     semop(semaphore, &up, 1);
 }
 
-/* One child exits and nothing more; a later one ends the wait by `last`. */
+/* One child exits and nothing more; a later one ends the wait by `last`, late enough for a busy
+ * machine to have run the first one's part. */
 static void children(void (*last)(void)) {
     handled = 0;
     fflush(stdout);
@@ -44,7 +45,7 @@ static void children(void (*last)(void)) {
         _exit(0);
     }
     if (!fork()) {
-        usleep(90000);
+        usleep(300000);
         last();
         _exit(0);
     }
