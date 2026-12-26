@@ -177,6 +177,8 @@ pub struct PendingExec {
     /// The thread that made the exec.  Its process's other threads run on until the kernel
     /// has replaced them, and their calls say nothing about the exec.
     pub by: i32,
+    /// When it was let through.
+    pub at: Instant,
     /// Canonical guest path of the program.
     pub guest: Vec<u8>,
     /// Host path handed to the kernel.
@@ -1380,6 +1382,7 @@ mod tests {
         t.shim_enter(
             7,
             PendingExec {
+                at: Instant::now(),
                 by: 7,
                 guest: b"/bin/true".to_vec(),
                 host: b"/r/bin/true".to_vec(),

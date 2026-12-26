@@ -39,6 +39,7 @@ use std::io::Read;
 use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::sync::Arc;
+use std::time::Duration;
 
 /// Sentinel errno meaning "the notification is stale, do not answer".
 pub(super) const DROPPED: Errno = -1;
@@ -92,11 +93,13 @@ pub(crate) enum Outcome {
     Continue,
     /// The handler answered the notification itself.
     Replied,
+    /// The call is to be served once no other thread of its process has an exec under way.
+    Later,
 }
 
 /// One notification plus the shared state needed to serve it.
 pub(crate) struct Req<'a> {
-    pub ctx: &'a Ctx,
+    pub ctx: &'a Arc<Ctx>,
     pub listener: i32,
     pub id: u64,
     pub pid: u32,
@@ -324,7 +327,7 @@ impl<'a> Req<'a> {
 /// * `ctx` - Shared supervisor state.
 /// * `listener` - Listener descriptor to answer on.
 /// * `req` - The notification as received.
-pub fn handle(ctx: &Ctx, listener: i32, req: &SeccompNotif) {
+pub fn handle(ctx: &Arc<Ctx>, listener: i32, req: &SeccompNotif) {
     // A thread's notification comes after its previous call, which what it held was for.
     ctx.procs.called_again(req.pid as i32, Some(req.id));
     if !ctx.procs.admit(req.pid as i32) {
@@ -383,7 +386,7 @@ pub fn handle(ctx: &Ctx, listener: i32, req: &SeccompNotif) {
         Some(kept) => deliver(&r, kept),
         // Withdrawn before it was begun, the call may have been made again and answered already.
         None if made.is_some() && r.valid().is_err() => None,
-        None => carry_out(&r, nr),
+        None => carry_out(&r, nr, req),
     };
     if let Some(made) = made {
         ctx.procs.undelivered.end(req.pid as i32, made, undelivered);
@@ -395,10 +398,11 @@ pub fn handle(ctx: &Ctx, listener: i32, req: &SeccompNotif) {
 /// # Arguments
 /// * `r` - The notification.
 /// * `nr` - Canonical syscall number.
+/// * `req` - The notification as received.
 ///
 /// # Returns
 /// The answer where the thread was no longer waiting for it.
-fn carry_out(r: &Req, nr: i64) -> Option<Answer> {
+fn carry_out(r: &Req, nr: i64, req: &SeccompNotif) -> Option<Answer> {
     // A handler that panics answers too: the tracee would wait for good, and the worker be lost.
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| dispatch(r, nr)));
     match outcome.unwrap_or(Err(libc::EIO)) {
@@ -415,6 +419,10 @@ fn carry_out(r: &Req, nr: i64) -> Option<Answer> {
             None
         }
         Ok(Outcome::Replied) | Err(DROPPED) => None,
+        Ok(Outcome::Later) => match serve_later(r, *req) {
+            Ok(()) => None,
+            Err(e) => deliver(r, Answer::Value(Err(e))),
+        },
         Err(e) => {
             note!(
                 r.ctx,
@@ -427,6 +435,26 @@ fn carry_out(r: &Req, nr: i64) -> Option<Answer> {
             deliver(r, Answer::Value(Err(e)))
         }
     }
+}
+
+/// Serves an exec anew once no other thread of its process has one under way, on a thread of its own:
+/// a few that wait would otherwise hold every worker, and the call that ends the wait with them.
+///
+/// # Errors
+/// `EAGAIN` where no thread can be started.
+fn serve_later(r: &Req, req: SeccompNotif) -> Result<()> {
+    let (ctx, listener, tgid) = (r.ctx.clone(), r.listener, r.tgid());
+    let wait = move || {
+        while direct::exec_under_way(&ctx, tgid, req.pid as i32) {
+            std::thread::sleep(Duration::from_micros(250));
+            if !still_valid(listener, req.id) {
+                return;
+            }
+        }
+        handle(&ctx, listener, &req);
+    };
+    let started = std::thread::Builder::new().name("exec".into()).spawn(wait);
+    started.map(drop).map_err(|_| libc::EAGAIN)
 }
 
 /// Answers a call; returns the answer where the thread was no longer waiting for it.

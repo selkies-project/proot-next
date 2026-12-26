@@ -34,6 +34,7 @@
 //! exec is planned from the staged copy and answered with the mailbox
 //! descriptor installed for the trampoline, which the stub then execs itself.
 
+use crate::abi::Abi;
 use crate::exec::nested::EnvSource;
 use crate::exec::program::Named;
 use crate::exec::shim::Trapped;
@@ -55,7 +56,7 @@ use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 /// `CLONE_VFORK`: the child shares the parent's memory until it execs.
@@ -126,12 +127,13 @@ pub fn dispatch(r: &Req, nr: i64) -> Option<Result<Outcome>> {
 /// # Returns
 /// `Some(Continue)` for the trampoline, `None` otherwise.
 pub fn shim_passthrough(r: &Req, nr: i64) -> Option<Outcome> {
-    if matches!(nr, EXECVE | EXECVEAT) || r.ctx.trap_mode() {
+    if matches!(nr, EXECVE | EXECVEAT) {
         return None;
     }
     let tgid = r.tgid();
     let pending = r.ctx.procs.shim_pending(tgid)?;
-    if shim::running(r.pid) {
+    // In the guest-stub mode the trampoline's calls do not come here.
+    if !r.ctx.trap_mode() && shim::running(r.pid) {
         // The exec took the path.  The program behind a `vfork` gets it back now, as it goes
         // to wait, not when the trampoline of a nested launch with nothing to run has exited:
         // a shell builds its next command in that memory then.
@@ -164,6 +166,65 @@ pub fn do_socketcall(r: &Req) -> Result<Outcome> {
     let raw = r.read(r.arg(1), 12)?;
     let word = |i: usize| u32::from_ne_bytes(raw[i * 4..i * 4 + 4].try_into().unwrap()) as u64;
     do_sockaddr(r, word(0) as i32, word(1), word(2) as usize, call == 3)
+}
+
+/// How long a thread's exec that was let through is taken for under way without a look at it, and
+/// at most: on a crowded machine it can take a tenth of a second and more.
+const EXEC_TIME: (Duration, Duration) = (Duration::from_millis(5), Duration::from_secs(3));
+
+/// One lock for the execs of a process, shared with those of others.
+static EXECS: [Mutex<()>; 64] = [const { Mutex::new(()) }; 64];
+
+/// Whether another thread than `by` of process `tgid` has an exec under way.
+pub(super) fn exec_under_way(ctx: &Ctx, tgid: i32, by: i32) -> bool {
+    let pending = ctx.procs.shim_pending(tgid).filter(|p| p.by != by);
+    pending.is_some_and(|p| {
+        let since = p.at.elapsed();
+        since < EXEC_TIME.0 || since < EXEC_TIME.1 && may_be_execing(tgid, p.by)
+    })
+}
+
+/// Whether thread `tid` of process `tgid` is in an exec, or may be: `/proc` has the number of the
+/// call a thread waits in, but not of one that runs, nor for a reader that may not trace it.
+fn may_be_execing(tgid: i32, tid: i32) -> bool {
+    let call = match crate::sys::proc_text(format!("/proc/{tgid}/task/{tid}/syscall")) {
+        Ok(call) => call,
+        Err(e) => return !matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)),
+    };
+    let nr = call
+        .split_ascii_whitespace()
+        .next()
+        .and_then(|nr| nr.parse().ok());
+    nr.is_none_or(|nr| {
+        [Abi::native(), Abi::compat()]
+            .iter()
+            .any(|abi| matches!(abi.to_canonical(nr), Some((EXECVE | EXECVEAT, _))))
+    })
+}
+
+/// Takes the turn of the caller's process to exec.
+///
+/// The threads of a process share the record a trampoline reads, while its arguments are those of
+/// the thread the kernel took: with two let through at once, a program could start with the
+/// arguments of another.  Once an exec is carried out the other threads are gone.
+///
+/// # Returns
+/// The turn, to be kept until the exec is recorded; `None` while another thread's is under way,
+/// for [`Outcome::Later`].
+///
+/// # Errors
+/// `DROPPED` for a caller that is gone.
+fn exec_turn(r: &Req) -> Result<Option<MutexGuard<'static, ()>>> {
+    let tgid = r.tgid();
+    let turn = EXECS[tgid as usize % EXECS.len()].lock().unwrap();
+    r.valid()?;
+    Ok((!exec_under_way(r.ctx, tgid, r.pid as i32)).then_some(turn))
+}
+
+/// Whether process `tgid` has one thread: `/proc` counts them as links of the directory.
+fn has_one_thread(tgid: i32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(format!("/proc/{tgid}/task")).is_ok_and(|m| m.nlink() == 3)
 }
 
 /// `execve`/`execveat` through the trampoline.
@@ -223,7 +284,10 @@ fn do_execve(r: &Req, is_at: bool) -> Result<Outcome> {
     if named.is_check() {
         return Ok(Outcome::Value(Ok(0)));
     }
-    if !is_at && !plan.changed {
+    // As it is, unless another thread's exec may be the one that is carried out.
+    if !is_at && !plan.changed && has_one_thread(tgid) {
+        // Not one that is left because its exec has just ended the caller.
+        r.valid()?;
         r.ctx
             .procs
             .set_exe(tgid, plan.guest_prog, plan.host_prog, plan.file);
@@ -232,7 +296,9 @@ fn do_execve(r: &Req, is_at: bool) -> Result<Outcome> {
     if plan.trampoline.is_none() {
         check_executable(&plan)?;
     }
-    r.valid()?;
+    let Some(_turn) = exec_turn(r)? else {
+        return Ok(Outcome::Later);
+    };
     exec::debug_exec(r.pid, &plan);
     let shim_path = shim::path().ok_or(libc::ENOENT)?;
     // Relative to a descriptor the trampoline's short name leads elsewhere: where the string has
@@ -259,8 +325,6 @@ fn do_execve(r: &Req, is_at: bool) -> Result<Outcome> {
         r.ctx.procs.rewrites.write(r.pid, place, &orig, name)?;
         pending.restore.push(place);
     }
-    // Last, and only for a thread that can still exec: the threads of a process share the record,
-    // and one whose exec was carried out has the trampoline read it while the others end.
     let recorded = r.valid().and_then(|()| shim::write_record(tgid, &plan, None));
     if let Err(e) = recorded {
         for &place in &pending.restore {
@@ -321,7 +385,9 @@ fn do_execve_trapped(r: &Req, is_at: bool) -> Result<Outcome> {
         return Err(libc::E2BIG);
     }
     let narrow = check_loadable(r.ctx, &plan)?;
-    r.valid()?;
+    let Some(_turn) = exec_turn(r)? else {
+        return Ok(Outcome::Later);
+    };
     exec::debug_exec(r.pid, &plan);
     let mailbox = r.ctx.mailbox.ok_or(libc::ENOSYS)?;
     let copy = unsafe { libc::fcntl(mailbox, libc::F_DUPFD_CLOEXEC, 0) };
@@ -329,7 +395,7 @@ fn do_execve_trapped(r: &Req, is_at: bool) -> Result<Outcome> {
         return Err(errno());
     }
     let fd = addfd(r.listener, r.id, copy, false)?;
-    commit_trapped(r.ctx, r.tgid(), &plan, fd, narrow)?;
+    commit_trapped(r.ctx, r.tgid(), r.pid as i32, &plan, fd, narrow)?;
     Ok(Outcome::Value(Ok(fd as i64)))
 }
 
@@ -362,7 +428,7 @@ pub fn plan_first_trapped(
     )?;
     let narrow = check_loadable(ctx, &plan)?;
     exec::debug_exec(pid as u32, &plan);
-    commit_trapped(ctx, pid, &plan, ctx.mailbox.ok_or(libc::ENOSYS)?, narrow)
+    commit_trapped(ctx, pid, pid, &plan, ctx.mailbox.ok_or(libc::ENOSYS)?, narrow)
 }
 
 /// Writes the trampoline's record for a planned exec in the guest-stub mode
@@ -371,13 +437,14 @@ pub fn plan_first_trapped(
 /// # Arguments
 /// * `ctx` - Shared supervisor state.
 /// * `tgid` - The process.
+/// * `by` - Its thread that execs.
 /// * `plan` - Its exec; its `user_path` becomes `AT_EXECFN` and the name.
 /// * `mailbox` - The mailbox's descriptor number in the process.
 /// * `narrow` - The program is 32-bit, for the 32-bit trampoline.
 ///
 /// # Errors
 /// Errno from writing the record.
-fn commit_trapped(ctx: &Ctx, tgid: i32, plan: &ExecPlan, mailbox: i32, narrow: bool) -> Result<()> {
+fn commit_trapped(ctx: &Ctx, tgid: i32, by: i32, plan: &ExecPlan, mailbox: i32, narrow: bool) -> Result<()> {
     let mut name = exec::exec_name(&plan.user_path, &plan.guest_prog).to_vec();
     name.truncate(15);
     let trapped = Trapped {
@@ -386,7 +453,7 @@ fn commit_trapped(ctx: &Ctx, tgid: i32, plan: &ExecPlan, mailbox: i32, narrow: b
         narrow,
     };
     shim::write_record(tgid, plan, Some(&trapped))?;
-    let mut pending = exec::pending_of(plan, tgid);
+    let mut pending = exec::pending_of(plan, by);
     if plan.trampoline.is_none() && plan.prefix > 1 {
         pending.cmdline_prefix = Some(plan.argv[..plan.prefix].to_vec());
     }

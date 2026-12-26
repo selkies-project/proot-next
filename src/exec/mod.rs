@@ -650,6 +650,7 @@ impl Rewritten {
 pub fn pending_of(plan: &ExecPlan, by: i32) -> PendingExec {
     PendingExec {
         by,
+        at: std::time::Instant::now(),
         guest: plan.guest_prog.clone(),
         host: plan.host_prog.clone(),
         file: plan.file.clone(),

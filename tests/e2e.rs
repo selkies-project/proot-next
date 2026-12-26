@@ -1503,7 +1503,7 @@ fn threads_that_start_programs_at_once_get_what_they_ask_for() {
     assert!(cc.success(), "compiling spawnstorm.c");
     let want = stdout(&Command::new(&bin).arg(d).output().unwrap());
     assert!(
-        want.ends_with("strings changed: 0, races no exec won: 0"),
+        want.ends_with("strings changed: 0, races no exec won: 0, two won: 0"),
         "natively: {want}"
     );
     let args = [
@@ -1517,6 +1517,51 @@ fn threads_that_start_programs_at_once_get_what_they_ask_for() {
     for o in [run(&args), run_no_ptrace(&args), run_guest_stub(&args)] {
         assert_eq!(stdout(&o), want, "{}", String::from_utf8_lossy(&o.stderr));
     }
+
+    // Static programs, which the kernel loads by themselves where nothing is bound: under ptrace
+    // the program of another thread's exec was taken for a swapped one, and the process killed.
+    std::fs::create_dir(d.join("static")).unwrap();
+    let fixed = d.join("static/spawnstorm");
+    let cc = Command::new("cc")
+        .args(["-O1", "-pthread", "-static", "-o"])
+        .arg(&fixed)
+        .arg(repo().join("tests/probes/spawnstorm.c"))
+        .status()
+        .unwrap();
+    if !cc.success() {
+        eprintln!("skipping the static programs: no static libc");
+        return;
+    }
+    let fixed = fixed.to_str().unwrap();
+    std::fs::remove_file(d.join("other")).unwrap();
+    let want = stdout(&Command::new(fixed).arg(d).output().unwrap());
+    let args = ["-r", "/", fixed, d.to_str().unwrap()];
+    for o in [run(&args), run_no_ptrace(&args), run_guest_stub(&args)] {
+        assert_eq!(stdout(&o), want, "static: {}", String::from_utf8_lossy(&o.stderr));
+    }
+}
+
+/// A probe that prints "ok" does so natively and in the three modes.
+fn probe_is_ok(name: &str) {
+    let tmp = tmpdir(name);
+    let bin = compile_probe(name, tmp.path());
+    let native = Command::new(&bin).output().unwrap();
+    assert_eq!(stdout(&native), "ok", "natively");
+    let args = ["-r", "/", bin.to_str().unwrap()];
+    for (mode, o) in [
+        ("ptrace", run(&args)),
+        ("no ptrace", run_no_ptrace(&args)),
+        ("guest stub", run_guest_stub(&args)),
+    ] {
+        assert_eq!(stdout(&o), "ok", "{mode}: {}", String::from_utf8_lossy(&o.stderr));
+    }
+}
+
+/// Threads whose exec the kernel refuses hold up nobody else: the ones that waited for it to be
+/// over held every worker of the supervisor (`tests/probes/execrefused.c`).
+#[test]
+fn execs_the_kernel_refuses_hold_up_no_other_process() {
+    probe_is_ok("execrefused");
 }
 
 /// The trampoline finds a place whatever the environment says, which is as often the guest's as

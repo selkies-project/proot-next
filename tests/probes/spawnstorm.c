@@ -1,8 +1,8 @@
 // Threads that start programs at once, each in one of the ways there are: posix_spawn, fork, and a
 // child that runs in this process's memory on a small stack, of a program, a script and a path
 // that leads nowhere, all by the same few strings.  Each child must have been the program asked
-// for, and every string must read as it did.  Then threads of one process exec at once, of which
-// one does.  usage: spawnstorm DIR
+// for, and every string must read as it did.  Then threads of one process exec two programs at
+// once, of which one runs, with the arguments that go with it.  usage: spawnstorm DIR
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -17,10 +17,10 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-enum { THREADS = 16, ROUNDS = 50, RACES = 30, STACK = 65536 };
+enum { THREADS = 16, ROUNDS = 50, RACES = 60, STACK = 65536 };
 
 extern char **environ;
-static char self[4096], script[4096], missing[4096];
+static char self[4096], other[4096], script[4096], missing[4096];
 static int wrong;
 static pthread_barrier_t start;
 
@@ -69,19 +69,30 @@ static void *spawn(void *seed) {
 }
 
 static void *exec(void *n) {
-    char *argv[] = {"spawnstorm", "--exit", (long)n & 1 ? "11" : "10", NULL};
+    char *argv[] = {"spawnstorm", "--exit", (long)n & 1 ? "11" : "10", (long)n & 1 ? "other" : "spawnstorm", NULL};
+    char path[4096];
+    strcpy(path, (long)n & 1 ? other : self);
     pthread_barrier_wait(&start);
-    execv(self, argv);
+    execv(path, argv);
     return NULL;
+}
+
+/* Whether this program has the name it was to be started by. */
+static int is_named(const char *name) {
+    char exe[4096] = "";
+    if (readlink("/proc/self/exe", exe, sizeof exe - 1) < 0)
+        return 0;
+    return !strcmp(strrchr(exe, '/') + 1, name);
 }
 
 int main(int argc, char **argv) {
     pthread_t t[THREADS];
     for (int i = 1; i + 1 < argc; i++)
         if (!strcmp(argv[i], "--exit"))
-            return atoi(argv[i + 1]);
+            return i + 2 < argc && !is_named(argv[i + 2]) ? 99 : atoi(argv[i + 1]);
     self[readlink("/proc/self/exe", self, sizeof self - 1)] = 0;
     snprintf(script, sizeof script, "%s/script", argv[1]);
+    snprintf(other, sizeof other, "%s/other", argv[1]);
     snprintf(missing, sizeof missing, "%s/missing", argv[1]);
     char was[3][4096];
     memcpy(was[0], self, sizeof self);
@@ -97,7 +108,9 @@ int main(int argc, char **argv) {
     usleep(20000);
     int changed = memcmp(was[0], self, sizeof self) || memcmp(was[1], script, sizeof script) ||
                   memcmp(was[2], missing, sizeof missing);
-    int lost = 0;
+    char copy[9000];
+    snprintf(copy, sizeof copy, "cp '%s' '%s'", self, other);
+    int lost = 0, mixed = system(copy) != 0;
     for (int i = 0; i < RACES; i++) {
         int st;
         fflush(stdout);
@@ -110,9 +123,10 @@ int main(int argc, char **argv) {
             pause();
         }
         waitpid(p, &st, 0);
-        lost += !WIFEXITED(st) || (WEXITSTATUS(st) != 10 && WEXITSTATUS(st) != 11);
+        mixed += WIFEXITED(st) && WEXITSTATUS(st) == 99;
+        lost += !WIFEXITED(st) || (WEXITSTATUS(st) != 10 && WEXITSTATUS(st) != 11 && WEXITSTATUS(st) != 99);
     }
-    printf("programs that were not the one asked for: %d, strings changed: %d, races no exec won: %d\n",
-           wrong, changed, lost);
+    printf("programs that were not the one asked for: %d, strings changed: %d, races no exec won: %d, two won: %d\n",
+           wrong, changed, lost, mixed);
     return 0;
 }
