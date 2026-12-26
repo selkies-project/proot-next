@@ -818,6 +818,9 @@ lookups.
 
 * Hosts: x86_64 (x86_64 + i386 tracees) and aarch64 (aarch64 + 32-bit ARM
   tracees).  x32 gets `ENOSYS`.
+* In the guest-stub mode a program with more than a page of program headers, 73
+  of a 64-bit one's, is `ENOEXEC`, as it was from every kernel until they began
+  to read 64 KB.  Linkers write about a dozen.
 * `sendto`, `sendmsg` and `sendmmsg` to a unix address with a path (a
   datagram to `systemd`'s notification socket, say) reach the host's path:
   the address is in memory, where the filter cannot see it, and stopping every
