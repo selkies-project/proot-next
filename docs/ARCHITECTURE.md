@@ -822,6 +822,12 @@ lookups.
   datagram to `systemd`'s notification socket, say) reach the host's path:
   the address is in memory, where the filter cannot see it, and stopping every
   `sendmsg` would cost each Wayland, X11 and D-Bus message.
+* `bind` and `connect` to a unix address whose last name has more than about 80
+  bytes fail with `ENAMETOOLONG` where its host path does not fit an address:
+  the directory is named through `/proc`, which leaves the name that much.
+* Without ptrace a process made with `CLONE_FS` but not `CLONE_VM` or
+  `CLONE_THREAD` has a working directory of its own from its first `chdir`,
+  where the kernel changes it for both.
 * `getpeername` and `recvfrom` name a unix socket by its host path, or by the
   supervisor's descriptor it was bound through; so does `getsockname` through
   i386's `socketcall`, which elsewhere gives the path the guest bound.
