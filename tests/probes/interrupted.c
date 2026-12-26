@@ -111,11 +111,12 @@ static void *waits_in_a_thread(void *how) {
 static int thread_waits(enum wait how) {
     pthread_t thread;
     void *ok = NULL;
-    pthread_create(&thread, NULL, waits_in_a_thread, (void *)(long)how);
     sigset_t alrm;
     sigemptyset(&alrm);
     sigaddset(&alrm, SIGALRM);
+    /* Before the thread is there: the alarm is for whichever has it unblocked. */
     pthread_sigmask(SIG_BLOCK, &alrm, NULL);
+    pthread_create(&thread, NULL, waits_in_a_thread, (void *)(long)how);
     pthread_join(thread, &ok);
     return ok != NULL;
 }
