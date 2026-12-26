@@ -49,9 +49,9 @@ pub fn run(ctx: &Arc<Ctx>, root: i32) -> i32 {
     // Tracees whose last traced syscall had its arguments replaced.
     let mut moved: std::collections::HashMap<i32, Moved> = std::collections::HashMap::new();
     let mut execs = Execs::default();
+    let mut events = Events::default();
     loop {
-        let mut status = 0;
-        let pid = unsafe { libc::waitpid(-1, &mut status, libc::__WALL) };
+        let (pid, status) = events.next();
         if pid < 0 {
             match errno() {
                 libc::EINTR => continue,
@@ -87,7 +87,7 @@ pub fn run(ctx: &Arc<Ctx>, root: i32) -> i32 {
                 }
                 waits
             });
-            if tracees.is_empty() {
+            if tracees.is_empty() && !events.has_stops() {
                 break;
             }
             continue;
@@ -97,6 +97,11 @@ pub fn run(ctx: &Arc<Ctx>, root: i32) -> i32 {
         }
         let sig = libc::WSTOPSIG(status);
         let event = (status >> 16) & 0xff;
+        // The stop of a leader that another thread's exec has replaced since: the program that has
+        // its id now is served at its own.
+        if event != libc::PTRACE_EVENT_EXEC && ptrace::is_at_exec(pid) {
+            continue;
+        }
         let mut deliver = 0;
         note!(
             ctx,
@@ -302,6 +307,49 @@ pub fn run(ctx: &Arc<Ctx>, root: i32) -> i32 {
         cont(ctx, pid, deliver);
     }
     exit_code
+}
+
+/// What the tracees report, in turn.
+///
+/// `waitpid` for any of them gives the first in the kernel's list that has something to report: a
+/// few threads that make one traced call after another would have the tracer to themselves, and the
+/// stops of all behind them would never be served.  So all there is gets collected before any is
+/// served, and each tracee is let go on once.
+#[derive(Default)]
+struct Events {
+    /// Thread and wait status of each, oldest first.
+    waiting: std::collections::VecDeque<(i32, i32)>,
+}
+
+impl Events {
+    /// The next event, waited for if there is none; the id is negative where `waitpid` failed.
+    fn next(&mut self) -> (i32, i32) {
+        if let Some(event) = self.waiting.pop_front() {
+            return event;
+        }
+        let first = Self::wait(0);
+        if first.0 > 0 {
+            loop {
+                let event = Self::wait(libc::WNOHANG);
+                if event.0 <= 0 {
+                    break;
+                }
+                self.waiting.push_back(event);
+            }
+        }
+        first
+    }
+
+    fn wait(flags: i32) -> (i32, i32) {
+        let mut status = 0;
+        let pid = unsafe { libc::waitpid(-1, &mut status, libc::__WALL | flags) };
+        (pid, status)
+    }
+
+    /// Whether a tracee that has stopped is still to be served.
+    fn has_stops(&self) -> bool {
+        self.waiting.iter().any(|&(_, status)| libc::WIFSTOPPED(status))
+    }
 }
 
 /// Resumes a stopped tracee, delivering `sig` (0 for none).

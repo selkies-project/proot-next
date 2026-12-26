@@ -17,6 +17,10 @@ filter with `SECCOMP_FILTER_FLAG_NEW_LISTENER`, passes the listener fd back
 over a socketpair with `SCM_RIGHTS`, raises `SIGSTOP`, then `chdir`s and
 `execve`s.  Both of those last calls are already traced.
 
+The tracer collects the stops of all tracees before it serves any.  `waitpid`
+for whichever is first gives the same few again and again while they make one
+traced call after another, and the rest would stay stopped for good.
+
 ## Directories of its own
 
 A launch makes an alias directory for the trampolines and program names and, in

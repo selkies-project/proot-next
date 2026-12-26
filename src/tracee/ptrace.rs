@@ -114,6 +114,11 @@ pub fn setregset(pid: i32, nt: u32, buf: *mut u8, len: usize) -> Result<()> {
     check(unsafe { libc::ptrace(libc::PTRACE_SETREGSET, pid, nt as usize, &mut iov as *mut _) }).map(|_| ())
 }
 
+/// Whether `pid` is stopped at its exec event.
+pub fn is_at_exec(pid: i32) -> bool {
+    getsiginfo(pid).is_ok_and(|si| si.si_code == libc::SIGTRAP | libc::PTRACE_EVENT_EXEC << 8)
+}
+
 /// The audit architecture of the syscall `pid` is entering, stopped at its seccomp event.
 #[cfg(target_arch = "x86_64")]
 pub fn syscall_arch(pid: i32) -> Result<u32> {
