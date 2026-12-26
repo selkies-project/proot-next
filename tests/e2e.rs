@@ -1564,6 +1564,14 @@ fn execs_the_kernel_refuses_hold_up_no_other_process() {
     probe_is_ok("execrefused");
 }
 
+/// The child of a signal handler that forks while its parent execs starts the program too.  In the
+/// guest-stub mode there was no record of it, and it ended with a message
+/// (`tests/probes/execforks.c`).
+#[test]
+fn a_fork_by_a_handler_during_an_exec_starts_the_program_twice() {
+    probe_is_ok("execforks");
+}
+
 /// The trampoline finds a place whatever the environment says, which is as often the guest's as
 /// the host's: with a `TMPDIR` only the guest has, and no home, nothing started without ptrace.
 #[test]

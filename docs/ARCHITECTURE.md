@@ -382,8 +382,10 @@ libc.  It runs with every signal but `SIGSYS` blocked, which costs nothing, as
 the kernel sets the mask with the frame.  A handler of the program's that forked
 while a path is copied into the slot would leave a child that goes on copying
 into it when its parent has long made another call from there.  The program's
-own mask is set again around an open and a `connect`, once all is staged, and
-before an exec.
+own mask is set again around an open and a `connect`, once all is staged.  An
+exec is made with signals blocked, and the trampoline sets the mask, which its
+record has: the child of a handler that forks after the answer would exec
+without a record of its own.
 
 `SIGSYS` must never be blocked when a trap fires: the kernel then resets
 the handler and kills the process.  Programs block every signal routinely

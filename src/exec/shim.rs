@@ -272,6 +272,9 @@ pub fn write_record(tgid: i32, plan: &ExecPlan, trapped: Option<&Trapped>) -> Re
     if let Some(t) = trapped {
         rec.text(b'm', t.mailbox.to_string().as_bytes());
         rec.text(b'n', &t.name);
+        if let Some(mask) = t.mask {
+            rec.text(b'M', mask.to_string().as_bytes());
+        }
         if t.narrow {
             rec.text(b'w', b"");
         }
@@ -364,6 +367,8 @@ pub struct Trapped {
     pub mailbox: i32,
     /// The process name the kernel would give, at most 15 bytes.
     pub name: Vec<u8>,
+    /// The signal mask to start the program with; the stub execs with signals blocked.
+    pub mask: Option<u64>,
     /// The program is 32-bit: `e` hands the record to `e32`.
     pub narrow: bool,
 }

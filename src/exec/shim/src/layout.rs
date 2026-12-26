@@ -160,10 +160,13 @@ pub const HELLO: i64 = HELLO64;
 #[cfg(target_pointer_width = "32")]
 pub const HELLO: i64 = HELLO32;
 
-/// Argument of a staged `execve` or `execveat` that is 1 when the argument
-/// and environment vectors did not fit in the slot and only `argv[0]` was
-/// staged.
-pub const EXEC_TRUNCATED_ARG: usize = 5;
+/// Argument of a staged `execve` or `execveat` with the address of the program's
+/// signal mask, a `u64` in the slot, plus [`EXEC_TRUNCATED`].
+pub const EXEC_MASK_ARG: usize = 5;
+
+/// Set in [`EXEC_MASK_ARG`] when the argument and environment vectors did not
+/// fit in the slot and only `argv[0]` was staged.
+pub const EXEC_TRUNCATED: usize = 1;
 
 /// Flag of `execveat` by which it only says whether the exec could be made (Linux 6.14), which the
 /// supervisor then answers with 0 instead of a descriptor.

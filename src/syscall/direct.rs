@@ -362,7 +362,9 @@ fn do_execve_trapped(r: &Req, is_at: bool) -> Result<Outcome> {
     } else {
         (libc::AT_FDCWD, 0, 1, 0)
     };
-    let truncated = r.arg(layout::EXEC_TRUNCATED_ARG) != 0;
+    let truncated = r.arg(layout::EXEC_MASK_ARG) & layout::EXEC_TRUNCATED as u64 != 0;
+    let mask = r.read(r.arg(layout::EXEC_MASK_ARG) & !(layout::EXEC_TRUNCATED as u64), 8)?;
+    let mask = u64::from_ne_bytes(mask.try_into().map_err(|_| libc::EFAULT)?);
     let user_path = r.path(path_idx)?;
     let named = Named {
         dirfd,
@@ -395,7 +397,8 @@ fn do_execve_trapped(r: &Req, is_at: bool) -> Result<Outcome> {
         return Err(errno());
     }
     let fd = addfd(r.listener, r.id, copy, false)?;
-    commit_trapped(r.ctx, r.tgid(), r.pid as i32, &plan, fd, narrow)?;
+    let trapped = trapped(&plan, fd, Some(mask), narrow);
+    commit_trapped(r.ctx, r.tgid(), r.pid as i32, &plan, &trapped)?;
     Ok(Outcome::Value(Ok(fd as i64)))
 }
 
@@ -428,31 +431,42 @@ pub fn plan_first_trapped(
     )?;
     let narrow = check_loadable(ctx, &plan)?;
     exec::debug_exec(pid as u32, &plan);
-    commit_trapped(ctx, pid, pid, &plan, ctx.mailbox.ok_or(libc::ENOSYS)?, narrow)
+    let trapped = trapped(&plan, ctx.mailbox.ok_or(libc::ENOSYS)?, None, narrow);
+    commit_trapped(ctx, pid, pid, &plan, &trapped)
+}
+
+/// What the trampoline is told in the guest-stub mode.
+///
+/// # Arguments
+/// * `plan` - The exec; its `user_path` becomes `AT_EXECFN` and the name.
+/// * `mailbox` - The mailbox's descriptor number in the process.
+/// * `mask` - The program's signal mask, where it is not the process's at the exec.
+/// * `narrow` - The program is 32-bit, for the 32-bit trampoline.
+fn trapped(plan: &ExecPlan, mailbox: i32, mask: Option<u64>, narrow: bool) -> Trapped {
+    let mut name = exec::exec_name(&plan.user_path, &plan.guest_prog).to_vec();
+    name.truncate(15);
+    Trapped {
+        mailbox,
+        name,
+        mask,
+        narrow,
+    }
 }
 
 /// Writes the trampoline's record for a planned exec in the guest-stub mode
-/// and marks the process as about to run it.
+/// and marks the process as execing.
 ///
 /// # Arguments
 /// * `ctx` - Shared supervisor state.
 /// * `tgid` - The process.
 /// * `by` - Its thread that execs.
-/// * `plan` - Its exec; its `user_path` becomes `AT_EXECFN` and the name.
-/// * `mailbox` - The mailbox's descriptor number in the process.
-/// * `narrow` - The program is 32-bit, for the 32-bit trampoline.
+/// * `plan` - Its exec.
+/// * `trapped` - What else the trampoline is told.
 ///
 /// # Errors
 /// Errno from writing the record.
-fn commit_trapped(ctx: &Ctx, tgid: i32, by: i32, plan: &ExecPlan, mailbox: i32, narrow: bool) -> Result<()> {
-    let mut name = exec::exec_name(&plan.user_path, &plan.guest_prog).to_vec();
-    name.truncate(15);
-    let trapped = Trapped {
-        mailbox,
-        name,
-        narrow,
-    };
-    shim::write_record(tgid, plan, Some(&trapped))?;
+fn commit_trapped(ctx: &Ctx, tgid: i32, by: i32, plan: &ExecPlan, trapped: &Trapped) -> Result<()> {
+    shim::write_record(tgid, plan, Some(trapped))?;
     let mut pending = exec::pending_of(plan, by);
     if plan.trampoline.is_none() && plan.prefix > 1 {
         pending.cmdline_prefix = Some(plan.argv[..plan.prefix].to_vec());

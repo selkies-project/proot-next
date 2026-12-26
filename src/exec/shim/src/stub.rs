@@ -939,7 +939,7 @@ fn may_wait(nr: isize) -> bool {
 ///
 /// # Arguments
 /// * `mask` - The mask.
-fn set_mask(mask: u64) {
+pub fn set_mask(mask: u64) {
     sys(
         libc::SYS_rt_sigprocmask as isize,
         [
@@ -1694,7 +1694,7 @@ unsafe fn stage_vector(
 /// then the stub execs the shim with the caller's own vectors.
 ///
 /// Vectors too large for the slot are staged as `argv[0]` alone with
-/// [`layout::EXEC_TRUNCATED_ARG`] set, which is enough for an ordinary exec
+/// [`layout::EXEC_TRUNCATED`] set, which is enough for an ordinary exec
 /// since the shim receives the vectors from the kernel.
 ///
 /// # Arguments
@@ -1714,7 +1714,8 @@ unsafe fn exec(frame: Frame, nr: isize, a: [usize; 6]) -> isize {
     let mut room = Bump::new(slot);
     let mut from = Reader::new();
     let mut b = a;
-    b[layout::EXEC_TRUNCATED_ARG] = 0;
+    b[layout::EXEC_MASK_ARG] = room.take(16).unwrap_or(0);
+    unsafe { (b[layout::EXEC_MASK_ARG] as *mut u64).write(frame.mask) };
     if a[path] != 0 {
         let dst = room.take(layout::PATH_AREA).unwrap_or(0);
         if let Err(e) = unsafe { from.copy_str(a[path], dst, layout::PATH_AREA) } {
@@ -1735,7 +1736,7 @@ unsafe fn exec(frame: Frame, nr: isize, a: [usize; 6]) -> isize {
     let staged = match full {
         Err(Unstaged::Full) => {
             room.cur = mark;
-            b[layout::EXEC_TRUNCATED_ARG] = 1;
+            b[layout::EXEC_MASK_ARG] |= layout::EXEC_TRUNCATED;
             unsafe { stage_vector(&mut room, &mut from, a[argv], true) }.map(|v| (v, 0))
         }
         staged => staged,
@@ -1761,13 +1762,19 @@ unsafe fn exec(frame: Frame, nr: isize, a: [usize; 6]) -> isize {
     if mail < 0 || checked {
         return mail;
     }
-    // What it runs inherits the mask.
+    // The signals held back so far are handled here.  The child of a handler that forked goes on too,
+    // and the answer was its parent's.  From here until the exec they wait once more, for the
+    // program the trampoline starts, which gets the mask from the record.
     set_mask(frame.mask);
+    set_mask(HELD_BACK);
+    if FORKS.load(Ordering::Relaxed) != slot.forks {
+        sys(libc::SYS_close as isize, [mail as usize, 0, 0, 0, 0, 0]);
+        return unsafe { exec(frame, nr, a) };
+    }
     let rc = sys(
         libc::SYS_execve as isize,
         [layout::SHIM_PATH.as_ptr() as usize, a[argv], a[envp], 0, 0, 0],
     );
-    set_mask(HELD_BACK);
     sys(libc::SYS_close as isize, [mail as usize, 0, 0, 0, 0, 0]);
     rc
 }

@@ -27,7 +27,8 @@
 //! In the guest-stub restricted mode (x86_64 and aarch64, with an i386 or
 //! 32-bit ARM build as `e32`) `p` is the program's guest path and `x` its
 //! `AT_EXECFN`; the record also carries `m`, the number of the mailbox
-//! descriptor the supervisor installed, `n`, the process name, `k` when the
+//! descriptor the supervisor installed, `n`, the process name, `M`, the
+//! signal mask to start the program with, `k` when the
 //! arguments start with this program's own `argv[0]` rather than after it,
 //! and `w` when the program is 32-bit: the 64-bit build then execs `e32`
 //! with its own vectors, leaving the record for it.
@@ -445,6 +446,8 @@ struct Plan {
     exit: Option<(i32, *const u8, usize, bool)>,
     /// `m`: the mailbox descriptor, or -1 outside the guest-stub mode.
     mailbox: i32,
+    /// `M`: the signal mask to start the program with, or none for the present one.
+    mask: Option<u64>,
     /// `x`: the program as the guest named it, for messages and `AT_EXECFN`, or null.
     execfn: *const c_char,
     /// `n`: the process name, or null.
@@ -629,6 +632,7 @@ extern "C" fn main(argc: i32, argv: *const *const c_char, envp: *const *const c_
             umask: -1,
             exit: None,
             mailbox: -1,
+            mask: None,
             identity: None,
             execfn: core::ptr::null(),
             comm: core::ptr::null(),
@@ -688,6 +692,7 @@ extern "C" fn main(argc: i32, argv: *const *const c_char, envp: *const *const c_
                 }
                 b'p' => plan.path = text,
                 b'm' => plan.mailbox = atoi(value).0 as i32,
+                b'M' => plan.mask = Some(atoi(value).0),
                 b'i' => {
                     let (dev, n) = atoi(value);
                     if value.get(n) == Some(&b':') {
@@ -771,6 +776,9 @@ extern "C" fn main(argc: i32, argv: *const *const c_char, envp: *const *const c_
                 return 126;
             }
             stub::hello();
+            if let Some(mask) = plan.mask {
+                stub::set_mask(mask);
+            }
         }
         if let Some((code, msg, mlen, to_stdout)) = plan.exit {
             say_to(
