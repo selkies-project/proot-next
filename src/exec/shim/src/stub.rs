@@ -867,9 +867,14 @@ pub fn install(mail_fd: i32) -> Result<(), i32> {
 
 /// Tells the supervisor that the exec it planned for this process happened.
 pub fn hello() {
+    tell(layout::HELLO_RUNS);
+}
+
+/// Tells the supervisor `what` became of the exec it planned last for this process.
+fn tell(what: u64) {
     notify(
         layout::HELLO as isize,
-        [layout::HELLO_MARK as usize, 0, 0, 0, 0, 0],
+        [layout::HELLO_MARK as usize, what as usize, 0, 0, 0, 0],
     );
 }
 
@@ -1775,6 +1780,8 @@ unsafe fn exec(frame: Frame, nr: isize, a: [usize; 6]) -> isize {
         libc::SYS_execve as isize,
         [layout::SHIM_PATH.as_ptr() as usize, a[argv], a[envp], 0, 0, 0],
     );
+    // No other call says so: a handler that ran meanwhile may have made some.
+    tell(layout::HELLO_REFUSED);
     sys(libc::SYS_close as isize, [mail as usize, 0, 0, 0, 0, 0]);
     rc
 }

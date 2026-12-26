@@ -127,13 +127,14 @@ pub fn dispatch(r: &Req, nr: i64) -> Option<Result<Outcome>> {
 /// # Returns
 /// `Some(Continue)` for the trampoline, `None` otherwise.
 pub fn shim_passthrough(r: &Req, nr: i64) -> Option<Outcome> {
-    if matches!(nr, EXECVE | EXECVEAT) {
+    // In the guest-stub mode the trampoline's calls do not come here, and the stub says what became
+    // of an exec: a signal handler that runs before it is made may make others.
+    if matches!(nr, EXECVE | EXECVEAT) || r.ctx.trap_mode() {
         return None;
     }
     let tgid = r.tgid();
     let pending = r.ctx.procs.shim_pending(tgid)?;
-    // In the guest-stub mode the trampoline's calls do not come here.
-    if !r.ctx.trap_mode() && shim::running(r.pid) {
+    if shim::running(r.pid) {
         // The exec took the path.  The program behind a `vfork` gets it back now, as it goes
         // to wait, not when the trampoline of a nested launch with nothing to run has exited:
         // a shell builds its next command in that memory then.
@@ -145,7 +146,8 @@ pub fn shim_passthrough(r: &Req, nr: i64) -> Option<Outcome> {
         return Some(Outcome::Continue);
     }
     // The exec failed where the thread that made it calls again: the path is the program's.
-    if pending.by == r.pid as i32 {
+    // Under ptrace the thread may still be on its way to it.
+    if pending.by == r.pid as i32 && !r.ctx.procs.is_detoured(pending.by) {
         r.ctx.procs.shim_leave(tgid);
         for place in pending.restore {
             release(r, place);
@@ -533,14 +535,17 @@ fn check_loadable(ctx: &Ctx, plan: &ExecPlan) -> Result<bool> {
     }
 }
 
-/// Answers the trampoline's [`layout::HELLO`]: the exec planned for the
-/// process has happened, so it now runs the program, in the view the plan
-/// named.
+/// Answers a [`layout::HELLO`].  The trampoline's: the exec planned for the process has happened, so
+/// it now runs the program, in the view the plan named.  Or the stub's: the kernel refused it.
 ///
 /// # Arguments
 /// * `ctx` - Shared supervisor state.
 /// * `tid` - The calling thread.
-pub fn hello(ctx: &Ctx, tid: u32) {
+/// * `what` - [`layout::HELLO_RUNS`] or [`layout::HELLO_REFUSED`].
+pub fn hello(ctx: &Ctx, tid: u32, what: u64) {
+    if what == layout::HELLO_REFUSED {
+        return end_pending(ctx, tid as i32);
+    }
     let tgid = ctx.tgid(tid as i32);
     if let Some(p) = ctx.procs.shim_pending(tgid) {
         ctx.procs.shim_leave(tgid);

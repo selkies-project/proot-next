@@ -22,7 +22,7 @@ use crate::state::View;
 use crate::sys::{Result, SeccompNotif, errno};
 use crate::syscall::rewrites::{Place, Rewrites};
 use crate::syscall::undelivered::Undelivered;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -257,6 +257,8 @@ pub struct ProcTable {
     /// The execs of each process that wait for another thread's to be over, oldest first; there is
     /// an entry as long as a thread serves them.
     pub exec_queues: Mutex<HashMap<i32, VecDeque<SeccompNotif>>>,
+    /// Threads that make another call before their exec, for the tracer.
+    detoured: Mutex<HashSet<i32>>,
     /// Threads whose call is not to be made again (see [`ProcTable::taken`]).
     taken: Mutex<HashMap<i32, (u64, Call)>>,
     /// Answers that signals kept from their threads.
@@ -298,6 +300,7 @@ impl ProcTable {
             umask_open: AtomicUsize::new(0),
             held: Mutex::new(HashMap::new()),
             exec_queues: Mutex::new(HashMap::new()),
+            detoured: Mutex::new(HashSet::new()),
             taken: Mutex::new(HashMap::new()),
             undelivered: Undelivered::default(),
             nested: AtomicBool::new(false),
@@ -737,6 +740,21 @@ impl ProcTable {
             .and_then(|t| t.pending.as_mut())
             .map(|pending| std::mem::take(&mut pending.restore))
             .unwrap_or_default()
+    }
+
+    /// Notes whether thread `tid` has another call to make before its exec.
+    pub fn detour(&self, tid: i32, on: bool) {
+        let mut detoured = self.detoured.lock().unwrap();
+        if on {
+            detoured.insert(tid);
+        } else {
+            detoured.remove(&tid);
+        }
+    }
+
+    /// Whether the exec of thread `tid` is still to be made.
+    pub fn is_detoured(&self, tid: i32) -> bool {
+        self.detoured.lock().unwrap().contains(&tid)
     }
 
     /// Clears the shim mark of process `tgid`.

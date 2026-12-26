@@ -352,7 +352,7 @@ fn serve(ctx: &Arc<Ctx>, listener: i32, req: &SeccompNotif, waited: bool) {
         Abi::I386 | Abi::Arm => crate::guest_stub::layout::HELLO32,
     };
     if ctx.trap_mode() && raw_nr == hello && req.data.args[0] == crate::guest_stub::layout::HELLO_MARK {
-        direct::hello(ctx, req.pid);
+        direct::hello(ctx, req.pid, req.data.args[1]);
         reply(listener, req.id, Ok(0));
         return;
     }

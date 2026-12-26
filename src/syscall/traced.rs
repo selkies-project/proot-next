@@ -43,7 +43,7 @@ pub fn handle(ctx: &Ctx, regs: &mut Regs) -> Option<Answer> {
             }
             return None;
         }
-        if pending.by == pid {
+        if pending.by == pid && !ctx.procs.is_detoured(pid) {
             ctx.procs.shim_leave(tgid);
         }
     }

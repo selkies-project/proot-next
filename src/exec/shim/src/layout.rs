@@ -152,6 +152,13 @@ pub const HELLO32: i64 = 20;
 /// Argument 0 of the hello, small enough for a 32-bit register.
 pub const HELLO_MARK: u64 = 0x7072_6e68;
 
+/// Second argument of the hello: the trampoline runs.
+pub const HELLO_RUNS: u64 = 0;
+
+/// Second argument of the hello: the kernel refused the trampoline, and the
+/// program goes on.
+pub const HELLO_REFUSED: u64 = 1;
+
 /// This build's hello syscall.
 #[cfg(target_pointer_width = "64")]
 pub const HELLO: i64 = HELLO64;

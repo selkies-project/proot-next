@@ -77,7 +77,7 @@ pub fn run(ctx: &Arc<Ctx>, root: i32) -> i32 {
             ctx.forget(pid);
             tracees.remove(&pid);
             moved.remove(&pid);
-            execs.gone(pid);
+            execs.gone(ctx, pid);
             // A creator killed in its fork stop never reports the event: a
             // child left waiting for it goes on with no state copied.
             unregistered.retain(|&child| {
@@ -111,7 +111,7 @@ pub fn run(ctx: &Arc<Ctx>, root: i32) -> i32 {
         match event {
             libc::PTRACE_EVENT_SECCOMP => match Regs::fetch(pid) {
                 Ok(mut regs) => {
-                    if execs.entering(pid, &regs) {
+                    if execs.entering(ctx, pid, &regs) {
                         cont(ctx, pid, 0);
                         continue;
                     }
@@ -352,6 +352,15 @@ impl Events {
     }
 }
 
+/// Whether the syscall of `regs` is an exec.
+fn is_exec(regs: &Regs) -> bool {
+    use crate::syscall::nr::{EXECVE, EXECVEAT};
+    matches!(
+        regs.abi().to_canonical(regs.sysnum()),
+        Some((EXECVE | EXECVEAT, _))
+    )
+}
+
 /// Resumes a stopped tracee, delivering `sig` (0 for none).
 fn cont(ctx: &Ctx, pid: i32, sig: i32) {
     if let Err(e) = ptrace::cont(pid, sig)
@@ -383,9 +392,18 @@ impl Execs {
     }
 
     /// Whether the traced syscall thread `pid` enters is the exec it was sent back to make.
-    /// Any other ends what the thread's last exec left.
-    fn entering(&mut self, pid: i32, regs: &Regs) -> bool {
-        if self.ready.remove(&pid) == Some(Self::args(regs)) {
+    /// Another one ends what the thread's last exec left, but for a call a signal handler makes
+    /// before the thread is back at its exec.
+    fn entering(&mut self, ctx: &Ctx, pid: i32, regs: &Regs) -> bool {
+        let ready = self.ready.get(&pid);
+        let made = ready == Some(&Self::args(regs));
+        if ready.is_some() && !made && !is_exec(regs) {
+            return false;
+        }
+        if self.ready.remove(&pid).is_some() {
+            ctx.procs.detour(pid, false);
+        }
+        if made {
             return true;
         }
         self.scratch.release(pid);
@@ -450,6 +468,7 @@ impl Execs {
             note!(ctx, 1, "pid {pid}: setregs: {}", strerror(e));
         }
         self.mapping.insert(pid, (entry, exec));
+        ctx.procs.detour(pid, true);
         true
     }
 
@@ -480,7 +499,10 @@ impl Execs {
                     self.ready.insert(pid, Self::args(&entry));
                     regs.make_again(&entry);
                 }
-                Err(e) => regs.fail_instead(&entry, e),
+                Err(e) => {
+                    ctx.procs.detour(pid, false);
+                    regs.fail_instead(&entry, e);
+                }
             }
             regs.commit()
         });
@@ -505,15 +527,16 @@ impl Execs {
     /// have had execs of their own under way.
     fn done(&mut self, ctx: &Ctx, pid: i32, former: i32) -> Option<(u64, u64)> {
         let exe = self.loading.remove(&former);
-        self.gone(former);
-        self.gone(pid);
+        self.gone(ctx, former);
+        self.gone(ctx, pid);
         let expected = exe.as_ref()?.identity;
         exe?.record(ctx, pid);
         expected
     }
 
     /// Forgets a thread or process that is gone, or whose memory an exec replaced.
-    fn gone(&mut self, pid: i32) {
+    fn gone(&mut self, ctx: &Ctx, pid: i32) {
+        ctx.procs.detour(pid, false);
         self.mapping.remove(&pid);
         if self.waiting.remove(&pid).is_some() {
             crate::exec::nested::forget_partial(pid as u32);

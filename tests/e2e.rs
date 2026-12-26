@@ -1572,6 +1572,49 @@ fn a_fork_by_a_handler_during_an_exec_starts_the_program_twice() {
     probe_is_ok("execforks");
 }
 
+/// A signal handler that makes calls while its process execs changes nothing about the exec: not the
+/// name the program has, nor that a nested launch runs it in its own view.  The call was taken to say
+/// that the exec had failed (`tests/probes/execcalls.c`).
+#[test]
+fn calls_by_a_handler_during_an_exec_do_not_undo_it() {
+    let tmp = tmpdir("execcalls");
+    let d = tmp.path().canonicalize().unwrap();
+    let bin = compile_probe("execcalls", &d);
+    let inner = d.join("inner");
+    std::fs::create_dir(&inner).unwrap();
+    std::fs::copy(&bin, inner.join("other")).unwrap();
+    let (bin, other) = (bin.to_str().unwrap(), inner.join("other"));
+    let direct = [bin, "200", other.to_str().unwrap(), "ran"];
+    let native = Command::new(bin).args(&direct[1..]).output().unwrap();
+    assert_eq!(stdout(&native), "ok", "natively");
+    // Only the inner view has the program there.
+    let bind = format!("{}:/pn-inner", inner.display());
+    let program = proot();
+    let program = program.to_str().unwrap();
+    let nested = [
+        bin,
+        "60",
+        program,
+        "-r",
+        "/",
+        "-b",
+        &bind,
+        "/pn-inner/other",
+        "ran",
+    ];
+    for command in [&direct[..], &nested[..]] {
+        let args: Vec<&str> = ["-r", "/"].iter().chain(command).copied().collect();
+        for (mode, o) in [
+            ("ptrace", run(&args)),
+            ("no ptrace", run_no_ptrace(&args)),
+            ("guest stub", run_guest_stub(&args)),
+        ] {
+            let e = String::from_utf8_lossy(&o.stderr).into_owned();
+            assert_eq!(stdout(&o), "ok", "{mode} {command:?}: {e}");
+        }
+    }
+}
+
 /// The trampoline finds a place whatever the environment says, which is as often the guest's as
 /// the host's: with a `TMPDIR` only the guest has, and no home, nothing started without ptrace.
 #[test]
