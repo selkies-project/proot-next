@@ -1,6 +1,7 @@
 /* Eight threads ask for a program with an argument longer than the kernel takes, over and over,
- * which only the kernel refuses, while another process looks at a file.  Prints "ok" when each
- * exec failed with E2BIG and the other process could go on looking. */
+ * which only the kernel refuses, while another process looks at a file.  Then their first thread
+ * execs a program too.  Prints "ok" when each of theirs failed with E2BIG, the other process could
+ * go on looking, and the program ran. */
 #include <errno.h>
 #include <pthread.h>
 #include <signal.h>
@@ -26,7 +27,12 @@ static void *ask(void *unused) {
     return unused;
 }
 
-int main(void) {
+enum { RAN = 7 };
+
+int main(int argc, char **argv) {
+    (void)argv;
+    if (argc > 1)
+        return RAN;
     struct stat st;
     pthread_t thread;
     int status, looks = 0;
@@ -36,7 +42,11 @@ int main(void) {
         for (int i = 0; i < 8; i++)
             pthread_create(&thread, NULL, ask, NULL);
         sleep(2);
-        _exit(wrong || refused < 8);
+        if (wrong || refused < 8)
+            _exit(1);
+        alarm(10);
+        execl("/proc/self/exe", "execrefused", "ran", NULL);
+        _exit(2);
     }
     usleep(200000);
     for (time_t end = time(NULL) + 2; time(NULL) < end; looks++) {
@@ -45,6 +55,6 @@ int main(void) {
     }
     waitpid(pid, &status, 0);
     fprintf(stderr, "%d looks, status %#x\n", looks, status);
-    puts(status == 0 && looks > 50 ? "ok" : "wrong");
+    puts(WIFEXITED(status) && WEXITSTATUS(status) == RAN && looks > 50 ? "ok" : "wrong");
     return 0;
 }

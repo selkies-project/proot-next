@@ -170,7 +170,7 @@ pub fn do_socketcall(r: &Req) -> Result<Outcome> {
 
 /// How long a thread's exec that was let through is taken for under way without a look at it, and
 /// at most: on a crowded machine it can take a tenth of a second and more.
-const EXEC_TIME: (Duration, Duration) = (Duration::from_millis(5), Duration::from_secs(3));
+const EXEC_TIME: (Duration, Duration) = (Duration::from_millis(1), Duration::from_secs(3));
 
 /// One lock for the execs of a process, shared with those of others.
 static EXECS: [Mutex<()>; 64] = [const { Mutex::new(()) }; 64];
@@ -215,10 +215,17 @@ fn may_be_execing(tgid: i32, tid: i32) -> bool {
 /// # Errors
 /// `DROPPED` for a caller that is gone.
 fn exec_turn(r: &Req) -> Result<Option<MutexGuard<'static, ()>>> {
-    let tgid = r.tgid();
-    let turn = EXECS[tgid as usize % EXECS.len()].lock().unwrap();
+    let turn = EXECS[r.tgid() as usize % EXECS.len()].lock().unwrap();
     r.valid()?;
-    Ok((!exec_under_way(r.ctx, tgid, r.pid as i32)).then_some(turn))
+    Ok((!has_to_wait(r)).then_some(turn))
+}
+
+/// Whether the caller's exec is to wait: for another thread's that is under way, or for those that
+/// wait already.  A thread that has one refused again and again would otherwise always be first.
+fn has_to_wait(r: &Req) -> bool {
+    let tgid = r.tgid();
+    !r.waited && r.ctx.procs.exec_queues.lock().unwrap().contains_key(&tgid)
+        || exec_under_way(r.ctx, tgid, r.pid as i32)
 }
 
 /// Whether process `tgid` has one thread: `/proc` counts them as links of the directory.
@@ -259,6 +266,9 @@ fn do_execve(r: &Req, is_at: bool) -> Result<Outcome> {
             exec::finish_pending(r.ctx, tgid, p);
             return Ok(Outcome::Continue);
         }
+    }
+    if has_to_wait(r) {
+        return Ok(Outcome::Later);
     }
     let (dirfd, path_idx, argv_idx, at_flags) = if is_at {
         (r.arg(0) as i32, 1, 2, r.arg(4) as i32)
@@ -357,6 +367,11 @@ fn do_execve(r: &Req, is_at: bool) -> Result<Outcome> {
 /// large to stage when the plan needs them, or the error of reading the
 /// arguments or installing the mailbox.
 fn do_execve_trapped(r: &Req, is_at: bool) -> Result<Outcome> {
+    // One that execs again is through with its last.
+    end_pending(r.ctx, r.pid as i32);
+    if has_to_wait(r) {
+        return Ok(Outcome::Later);
+    }
     let (dirfd, path_idx, argv_idx, at_flags) = if is_at {
         (r.arg(0) as i32, 1, 2, r.arg(4) as i32)
     } else {
@@ -530,6 +545,14 @@ pub fn hello(ctx: &Ctx, tid: u32) {
     if let Some(p) = ctx.procs.shim_pending(tgid) {
         ctx.procs.shim_leave(tgid);
         exec::finish_pending(ctx, tgid, p);
+    }
+}
+
+/// Ends the exec thread `tid` had under way, which was not carried out.
+fn end_pending(ctx: &Ctx, tid: i32) {
+    let tgid = ctx.tgid(tid);
+    if ctx.procs.shim_pending(tgid).is_some_and(|p| p.by == tid) {
+        ctx.procs.shim_leave(tgid);
     }
 }
 

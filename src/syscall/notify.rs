@@ -34,6 +34,7 @@ use crate::syscall::nr::*;
 use crate::syscall::undelivered::{Answer, Made};
 use crate::syscall::{direct, names};
 use std::cell::OnceCell;
+use std::collections::VecDeque;
 use std::ffi::{CStr, CString};
 use std::io::Read;
 use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
@@ -107,6 +108,8 @@ pub(crate) struct Req<'a> {
     /// Syscall number as the tracee issued it, in its own ABI.
     pub raw_nr: i32,
     /// ABI the request came through; 32-bit pointers are already zero-extended.
+    /// Whether an exec has waited for its turn, and has it unless one is under way.
+    pub waited: bool,
     pub abi: Abi,
     /// How an i386 request differs from the x86_64 number it was mapped to.
     pub variant: Variant,
@@ -328,6 +331,11 @@ impl<'a> Req<'a> {
 /// * `listener` - Listener descriptor to answer on.
 /// * `req` - The notification as received.
 pub fn handle(ctx: &Arc<Ctx>, listener: i32, req: &SeccompNotif) {
+    serve(ctx, listener, req, false);
+}
+
+/// As [`handle`]; `waited` is set for an exec that has waited for its turn.
+fn serve(ctx: &Arc<Ctx>, listener: i32, req: &SeccompNotif, waited: bool) {
     // A thread's notification comes after its previous call, which what it held was for.
     ctx.procs.called_again(req.pid as i32, Some(req.id));
     if !ctx.procs.admit(req.pid as i32) {
@@ -373,6 +381,7 @@ pub fn handle(ctx: &Arc<Ctx>, listener: i32, req: &SeccompNotif) {
         raw_nr: req.data.nr,
         abi,
         variant,
+        waited,
         view: OnceCell::new(),
     };
     if crate::syscall::WAITING_SYSCALLS.contains(&nr) {
@@ -437,24 +446,47 @@ fn carry_out(r: &Req, nr: i64, req: &SeccompNotif) -> Option<Answer> {
     }
 }
 
-/// Serves an exec anew once no other thread of its process has one under way, on a thread of its own:
-/// a few that wait would otherwise hold every worker, and the call that ends the wait with them.
+/// Puts an exec in the queue of its process, to be served anew when it is its turn, which one thread
+/// of its own sees to: a few that wait would otherwise hold every worker, and the call that ends the
+/// wait with them.
 ///
 /// # Errors
 /// `EAGAIN` where no thread can be started.
 fn serve_later(r: &Req, req: SeccompNotif) -> Result<()> {
     let (ctx, listener, tgid) = (r.ctx.clone(), r.listener, r.tgid());
-    let wait = move || {
-        while direct::exec_under_way(&ctx, tgid, req.pid as i32) {
-            std::thread::sleep(Duration::from_micros(250));
-            if !still_valid(listener, req.id) {
-                return;
-            }
+    let mut queues = r.ctx.procs.exec_queues.lock().unwrap();
+    if let Some(queue) = queues.get_mut(&tgid) {
+        if r.waited {
+            queue.push_front(req);
+        } else {
+            queue.push_back(req);
         }
-        handle(&ctx, listener, &req);
-    };
-    let started = std::thread::Builder::new().name("exec".into()).spawn(wait);
-    started.map(drop).map_err(|_| libc::EAGAIN)
+        return Ok(());
+    }
+    let started = std::thread::Builder::new()
+        .name("exec".into())
+        .spawn(move || serve_queue(&ctx, listener, tgid));
+    started.map_err(|_| libc::EAGAIN)?;
+    queues.insert(tgid, VecDeque::from([req]));
+    Ok(())
+}
+
+/// Serves the execs that wait in process `tgid`, the oldest first, until none is left.
+fn serve_queue(ctx: &Arc<Ctx>, listener: i32, tgid: i32) {
+    loop {
+        let mut queues = ctx.procs.exec_queues.lock().unwrap();
+        let Some(req) = queues.get_mut(&tgid).and_then(VecDeque::pop_front) else {
+            queues.remove(&tgid);
+            return;
+        };
+        drop(queues);
+        while still_valid(listener, req.id) && direct::exec_under_way(ctx, tgid, req.pid as i32) {
+            std::thread::sleep(Duration::from_micros(250));
+        }
+        if still_valid(listener, req.id) {
+            serve(ctx, listener, &req, true);
+        }
+    }
 }
 
 /// Answers a call; returns the answer where the thread was no longer waiting for it.

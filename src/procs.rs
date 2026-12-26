@@ -19,7 +19,7 @@
 use crate::fs::canon::fd_path;
 use crate::fs::translate::{Base, detranslate_path, read_link, unmarked};
 use crate::state::View;
-use crate::sys::{Result, errno};
+use crate::sys::{Result, SeccompNotif, errno};
 use crate::syscall::rewrites::{Place, Rewrites};
 use crate::syscall::undelivered::Undelivered;
 use std::collections::{HashMap, VecDeque};
@@ -254,6 +254,9 @@ pub struct ProcTable {
     /// Objects a thread's rewritten call names through `/proc/<supervisor>/fd`, held open
     /// until the thread's next stop or notification, by when that call was made, or its end.
     held: Mutex<HashMap<i32, Vec<Arc<OwnedFd>>>>,
+    /// The execs of each process that wait for another thread's to be over, oldest first; there is
+    /// an entry as long as a thread serves them.
+    pub exec_queues: Mutex<HashMap<i32, VecDeque<SeccompNotif>>>,
     /// Threads whose call is not to be made again (see [`ProcTable::taken`]).
     taken: Mutex<HashMap<i32, (u64, Call)>>,
     /// Answers that signals kept from their threads.
@@ -294,6 +297,7 @@ impl ProcTable {
             umask_calls: Mutex::new(HashMap::new()),
             umask_open: AtomicUsize::new(0),
             held: Mutex::new(HashMap::new()),
+            exec_queues: Mutex::new(HashMap::new()),
             taken: Mutex::new(HashMap::new()),
             undelivered: Undelivered::default(),
             nested: AtomicBool::new(false),
