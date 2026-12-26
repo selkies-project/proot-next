@@ -1264,12 +1264,12 @@ fn proot_options_read_as_proot_reads_them() {
     let ok = |text: &str| (text.to_string(), String::new());
     assert_eq!(run(&["-b", "src:/mnt!", "cat", "/mnt/f"]), ok("bound"));
     assert_eq!(run(&["-b", "src:rel", "cat", "rel/f"]), ok("bound"));
-    assert_eq!(
-        run(&[
-            "-r", "src", "-b", "/usr", "-b", "/bin", "-b", "/lib", "-b", "/lib64", "-b", ".", "cat", "own"
-        ]),
-        ok("own")
-    );
+    let mut args = vec!["-r", "src", "-b", "/usr", "-b", "/bin", "-b", "/lib"];
+    if Path::new("/lib64").exists() {
+        args.extend(["-b", "/lib64"]);
+    }
+    args.extend(["-b", ".", "cat", "own"]);
+    assert_eq!(run(&args), ok("own"));
     let (out, err) = run(&[
         "-b",
         "/missing:own",
