@@ -829,7 +829,7 @@ except OSError: print("locked")'; wait
 $B $S --json-status-fd 5 /nosuch 5> j 2> /dev/null; grep -c exit-code j
 umask 022; $B $S --umask 0027 sh -c umask
 files=; for i in {10..49}; do eval "exec $i< /dev/null"; files="$files --file $i /f$i"; done
-$B $S $files sh -c 'ls /proc/self/fd | grep -c ^[1-4].'; for i in {10..49}; do eval "exec $i<&-"; done
+$B $S $files sh -c 'ls /proc/self/fd | grep -c "^[1-4].$"'; for i in {10..49}; do eval "exec $i<&-"; done
 "#;
     for (out, err) in bwrap_script(&d, script) {
         let want = "9\n{ \"child-pid\": N }\n{ \"exit-code\": N }\ninfo\ncommand\nsync\nreleased\nran\nlocked\n0\n0027\n0";
