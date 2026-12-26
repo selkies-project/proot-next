@@ -215,7 +215,14 @@ mod tests {
         assert!(left.exists(), "it may be a launch about to lock it");
         age(&held);
         age(&left);
-        sweep(tmp.path(), is_created);
+        // A program another test starts just now has the lock too until its exec.
+        for _ in 0..100 {
+            sweep(tmp.path(), is_created);
+            if !left.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
         assert!(!left.exists() && held.exists() && other.exists());
         remove(&held);
         assert!(!held.exists());
