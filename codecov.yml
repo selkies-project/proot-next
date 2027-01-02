@@ -1,0 +1,11 @@
+# Codecov: https://docs.codecov.com/docs/codecov-yaml
+# The tests upload their coverage from .github/workflows/tests.yml.
+
+coverage:
+  status:
+    project:
+      default:
+        # Which side of a race between two processes a test reaches differs from run
+        # to run of the same code, by a few hundredths of a percent: less than this is
+        # no change
+        threshold: 0.5%
